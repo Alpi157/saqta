@@ -243,6 +243,58 @@ pub fn fs_type(fd: i32) -> io::Result<i64> {
     cv(unsafe { libc::fstatfs(fd, &mut st) })?;
     Ok(st.f_type)
 }
+pub fn inotify() -> io::Result<OwnedFd> {
+    // SAFETY: inotify_init1 takes value flags and returns a fresh descriptor.
+    let fd = cv(unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) })?;
+    // SAFETY: ownership of the successful descriptor is transferred here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+pub fn watch_directory(fd: i32, path: &CStr, mask: u32) -> io::Result<()> {
+    // SAFETY: path is terminated and the kernel validates the inotify descriptor.
+    cv(unsafe {
+        libc::inotify_add_watch(
+            fd,
+            path.as_ptr(),
+            mask | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW | libc::IN_MASK_ADD,
+        )
+    })
+    .map(|_| ())
+}
+pub fn entry_stayed_missing(fd: i32, name: &[u8]) -> bool {
+    let mut buffer = [0; 4096];
+    // SAFETY: buffer is writable and fd is a nonblocking inotify descriptor.
+    let len = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+    if len < 0 {
+        return io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
+    }
+    let mut events = &buffer[..len as usize];
+    while let Some((header, rest)) = events.split_first_chunk::<16>() {
+        // Linux inotify_event starts with four native-endian 32-bit fields.
+        let mask = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
+        let len = u32::from_ne_bytes([header[12], header[13], header[14], header[15]]) as usize;
+        let Some((entry, tail)) = rest.split_at_checked(len) else {
+            return false;
+        };
+        if mask
+            & (libc::IN_DELETE_SELF
+                | libc::IN_MOVE_SELF
+                | libc::IN_UNMOUNT
+                | libc::IN_IGNORED
+                | libc::IN_Q_OVERFLOW)
+            != 0
+            || entry.split(|&byte| byte == 0).next() == Some(name)
+        {
+            return false;
+        }
+        events = tail;
+    }
+    let mut watch = [libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    events.is_empty() && super::poll(&mut watch, 0) == 0
+}
 pub fn link_at(from: i32, name: &CStr, to: i32, dest: &CStr) -> io::Result<()> {
     // SAFETY: both names are terminated. Zero flags preserves the final symlink itself.
     cv(unsafe { libc::linkat(from, name.as_ptr(), to, dest.as_ptr(), 0) }).map(|_| ())
@@ -279,6 +331,20 @@ pub fn mkdir_at(base: i32, name: &CStr, mode: u32) -> io::Result<()> {
 pub fn symlink_at(target: &CStr, base: i32, name: &CStr) -> io::Result<()> {
     // SAFETY: target and name are terminated; symlinkat does not dereference target.
     cv(unsafe { libc::symlinkat(target.as_ptr(), base, name.as_ptr()) }).map(|_| ())
+}
+pub fn read_pinned_symlink(fd: i32) -> io::Result<Vec<u8>> {
+    let mut target = vec![0; libc::PATH_MAX as usize];
+    // SAFETY: fd is a pinned symlink, the empty name is terminated, and target is writable.
+    let len =
+        unsafe { libc::readlinkat(fd, c"".as_ptr(), target.as_mut_ptr().cast(), target.len()) };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize == target.len() {
+        return Err(io::Error::other("symlink target too long"));
+    }
+    target.truncate(len as usize);
+    Ok(target)
 }
 pub fn metadata_fd(fd: i32, mode: u32, sec: i64, nsec: i64) -> io::Result<()> {
     let times = [

@@ -29,8 +29,8 @@ pub fn regenerable(p: &Path) -> bool {
     p.components()
         .any(|c| COMPONENTS.iter().any(|name| c.as_os_str() == *name))
 }
-fn cached(p: &Path) -> bool {
-    if regenerable(p) {
+fn cached(p: &Path, temp_root: &Path) -> bool {
+    if p.starts_with(temp_root) || regenerable(p) {
         return true;
     }
     p.ancestors().skip(1).any(cache_marker)
@@ -166,7 +166,7 @@ fn qpath(home: &Path, id: u64) -> PathBuf {
 pub fn expired(folder: &Path) -> Result<BTreeSet<String>> {
     Ok(journal::read_json_optional(&folder.join("expired.json"))?.unwrap_or_default())
 }
-fn collect_content(home: &Path, c: &Candidate, dry: bool) -> Result<Collection> {
+fn collect_content(home: &Path, c: &Candidate, dry: bool, temp_root: &Path) -> Result<Collection> {
     let effects = journal::read_effects(&c.folder)?;
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for e in effects.iter().filter(|e| !e.quarantine.is_empty()) {
@@ -194,8 +194,9 @@ fn collect_content(home: &Path, c: &Candidate, dry: bool) -> Result<Collection> 
     for (q, names) in groups {
         if expired.contains(&q)
             || !names.iter().all(|s| {
-                journal::path(s)
-                    .is_ok_and(|p| cached(&p) || tagged.iter().any(|dir| p.starts_with(dir)))
+                journal::path(s).is_ok_and(|p| {
+                    cached(&p, temp_root) || tagged.iter().any(|dir| p.starts_with(dir))
+                })
             })
         {
             continue;
@@ -363,9 +364,10 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         }
         eligible.push(c);
     }
+    let temp_root = paths::temp_root();
     for c in &eligible {
         if now.saturating_sub(c.meta.start_ns) > DAY {
-            let item = collect_content(home, c, dry)?;
+            let item = collect_content(home, c, dry, &temp_root)?;
             if !item.paths.is_empty() {
                 collections.push(item);
             }

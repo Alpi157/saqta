@@ -94,6 +94,7 @@ pub fn release_without_terminal() -> io::Result<bool> {
 pub struct Policy {
     pub project: PathBuf,
     pub user_home: Option<PathBuf>,
+    temp_root: PathBuf,
     max_files: usize,
     max_bytes: u64,
     max_irreplaceable: usize,
@@ -111,6 +112,7 @@ impl Policy {
         let mut policy = Self {
             project,
             user_home,
+            temp_root: paths::temp_root(),
             max_files: 200,
             max_bytes: 1_000_000_000,
             max_irreplaceable: 20,
@@ -167,7 +169,8 @@ impl Policy {
 
     pub fn regenerable(&self, path: &Path) -> bool {
         let local = self.relative(path);
-        gc::regenerable(local)
+        path.starts_with(&self.temp_root)
+            || gc::regenerable(local)
             || path.file_name().is_some_and(|p| p == "CACHEDIR.TAG")
             || path
                 .ancestors()

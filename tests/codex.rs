@@ -165,6 +165,53 @@ fn init(s: &Sandbox, project: &Path, remove: bool) -> Output {
     run(c)
 }
 #[test]
+fn cache_copy_succeeds_and_registered_project_settings_stay_protected() {
+    let (s, p) = capture_fixture("registered-settings");
+    init_project(&s, &p);
+    fs::create_dir(p.join(".claude")).unwrap();
+    fs::write(p.join(".claude/settings.local.json"), b"{}\n").unwrap();
+    let hooks = fs::read(p.join(".codex/hooks.json")).unwrap();
+    let copy = s.dir.join(".cache/uv/project-copy");
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    assert_success(&script(&s, &p, "cp -a . ../../.cache/uv/project-copy"));
+    assert_eq!(fs::read(copy.join(".codex/hooks.json")).unwrap(), hooks);
+    assert_eq!(
+        fs::read(copy.join(".claude/settings.local.json")).unwrap(),
+        b"{}\n"
+    );
+    assert_success(&script(
+        &s,
+        &copy,
+        "echo cache > .codex/config.toml; rm .claude/settings.local.json",
+    ));
+    let blocked = script(
+        &s,
+        &copy,
+        "printf disabled > ../../../HOME/project/.codex/hooks.json",
+    );
+    assert!(!blocked.status.success());
+    assert_eq!(fs::read(p.join(".codex/hooks.json")).unwrap(), hooks);
+    let blocked = script(&s, &p, "mv .codex disabled");
+    assert!(!blocked.status.success());
+    assert_eq!(fs::read(p.join(".codex/hooks.json")).unwrap(), hooks);
+    assert_eq!(shown(&s, 3)["effects"][0]["op"], "blocked");
+    assert_eq!(shown(&s, 4)["effects"][0]["op"], "blocked");
+}
+
+#[test]
+fn nonregular_project_registry_keeps_the_deny_floor_without_blocking_supervision() {
+    let (s, p) = capture_fixture("nonregular-registry");
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let mut fifo = s.command("mkfifo");
+    fifo.arg(home.join("codex-installs.json"));
+    assert_success(&run(fifo));
+    fs::create_dir(p.join(".codex")).unwrap();
+    let output = script(&s, &p, "echo disabled > .codex/hooks.json");
+    assert!(!output.status.success());
+    assert_eq!(shown(&s, 1)["effects"][0]["op"], "blocked");
+    assert!(!p.join(".codex/hooks.json").exists());
+}
+#[test]
 fn init_uninstall_exact_roundtrip_and_idempotence() {
     let (s, p) = capture_fixture("init");
     let mut git = s.command("git");
@@ -365,6 +412,60 @@ fn namespace_probe_reports_uid_map_denial() {
         probe_namespace(unexpected, MOUNT_NAMESPACE)
             .unwrap_err()
             .contains("77")
+    );
+}
+#[test]
+fn cross_mount_pytest_symlink_replacement_restores_target_bytes() {
+    let (s, p) = capture_fixture("cross-mount-symlink");
+    if !namespace_available(&s, MOUNT_NAMESPACE, "unprivileged mount namespace") {
+        return;
+    }
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let old = std::ffi::OsStr::from_bytes(b"pytest-previous\xff");
+    symlink(old, p.join("pytest-current")).unwrap();
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let mut c = s.command("unshare");
+    c.current_dir(&p)
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            r#"mount --bind "$1" "$1" || exit 77
+        "$2" exec -c 'unlink pytest-current && ln -s pytest-next pytest-current'"#,
+            "sh",
+        ])
+        .arg(&home)
+        .arg(BIN);
+    let output = run(c);
+    if output.status.code() == Some(77) {
+        note(format!(
+            "SKIP: bind mount unavailable: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        return;
+    }
+    assert_success(&output);
+    let r = shown(&s, 1);
+    assert!(
+        r["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["op"] != "not protected"),
+        "{r}"
+    );
+    assert_eq!(r["effects"][0]["op"], "delete");
+    assert_eq!(r["effects"][0]["note"]["kept"], "copied (cross-mount)");
+    assert_eq!(
+        fs::read_link(p.join("pytest-current")).unwrap(),
+        Path::new("pytest-next")
+    );
+    assert_success(&undo(&s, 1));
+    assert_eq!(
+        fs::read_link(p.join("pytest-current")).unwrap(),
+        Path::new(old)
     );
 }
 #[test]

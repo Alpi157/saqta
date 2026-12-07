@@ -39,7 +39,7 @@ Undo labels collected paths as `expired (collected by gc)` and restores the rest
 Log, show, status and undo can schedule GC after output, at most once per day.
 `saqta status` shows retained size and the last successful GC.
 
-The default store is `$XDG_DATA_HOME/saqta` or `$HOME/.local/share/saqta`. `SAQTA_HOME` overrides it. `SAQTA_MAX_COPY` limits individual copies in bytes, defaulting to 256 MiB. Hard-linked captures have no size limit. Failed captures are reported in the journal as not protected. Kernel and volatile filesystems are skipped. Append opens are captured too.
+The default store is `$XDG_DATA_HOME/saqta` or `$HOME/.local/share/saqta`. `SAQTA_HOME` overrides it. `SAQTA_MAX_COPY` limits individual copies in bytes, defaulting to 256 MiB. Hard-linked captures have no size limit. The journal reports uncaptured changes that could need undo as `not protected`. Saqta skips kernel and volatile filesystems, including tmpfs. When system `/tmp` is on a disk filesystem, its files are captured and classified as regenerable. A tmpfs `/tmp` is skipped like any other tmpfs. Append opens are captured too.
 
 Two hard links modified in place may return as separate files. Capture does not promise power-loss durability or protect against hostile filesystem races. Status: pre-alpha. Don't rely on it yet.
 

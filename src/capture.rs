@@ -6,7 +6,9 @@ use crate::{
     rules::{Breaker, Policy},
     sys,
 };
-use context::{NotificationResolver, ResolutionRoot, TaskCache, resolve};
+use context::{
+    MissingParent, NotificationResolver, ResolutionRoot, TaskCache, requested_path, resolve,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{CString, OsStr, OsString},
@@ -48,6 +50,12 @@ const SKIPPED_FILESYSTEMS: &[i64] = &[
     libc::HUGETLBFS_MAGIC,
     BINFMTFS_MAGIC,
 ];
+// The decision depends on the filesystem only. tmpfs stays skipped under the
+// temp root too: capturing there would copy across mounts, and a move into a
+// tmpfs /tmp unlinks the originals where capture already keeps them.
+fn skip_filesystem(fs_type: i64) -> bool {
+    SKIPPED_FILESYSTEMS.contains(&fs_type)
+}
 fn cstr(p: &OsStr) -> io::Result<CString> {
     CString::new(p.as_bytes()).map_err(io::Error::other)
 }
@@ -56,6 +64,16 @@ fn relocated(base: &Path, tail: &Path) -> PathBuf {
         base.to_owned()
     } else {
         base.join(tail)
+    }
+}
+fn agent_setting(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(OsStr::as_bytes) else {
+        return false;
+    };
+    match path.parent().and_then(Path::file_name).map(OsStr::as_bytes) {
+        Some(b".codex") => matches!(name, b"config.toml" | b"hooks.json"),
+        Some(b".claude") => name.starts_with(b"settings") && name.ends_with(b".json"),
+        _ => false,
     }
 }
 pub struct Resolved {
@@ -114,6 +132,24 @@ struct Call {
     size: u64,
     follow: bool,
 }
+struct Unresolved {
+    requested: PathBuf,
+    error: io::Error,
+}
+type Target = Result<Resolved, Unresolved>;
+fn target_path(target: &Target) -> &Path {
+    match target {
+        Ok(p) => &p.path,
+        Err(p) => &p.requested,
+    }
+}
+
+struct CallTargets {
+    call: Call,
+    first: Target,
+    second: Option<Target>,
+}
+
 impl Call {
     fn decode(n: &sys::Notification) -> io::Result<Self> {
         let a = n.data.args;
@@ -257,6 +293,8 @@ pub struct Capture {
     pub journal: Journal,
     qfd: OwnedFd,
     deny_roots: Vec<PathBuf>,
+    settings_roots: Vec<PathBuf>,
+    registry_unreadable: bool,
     pub policy: Option<Policy>,
     pub prior_created: std::collections::HashSet<crate::classify::Birth>,
     pub(crate) breaker: Breaker,
@@ -273,8 +311,9 @@ pub struct Capture {
     copied: HashMap<(u64, u64), (String, State)>,
     original_links: HashMap<(u64, u64), PathBuf>,
     created: BTreeSet<OsString>,
-    filesystems: HashMap<u64, (bool, OwnedFd)>,
+    filesystems: HashMap<u64, (i64, OwnedFd)>,
     pending: HashMap<u32, Pending>,
+    unresolved: HashMap<u32, (u64, MissingParent)>,
     linked: BTreeMap<String, State>,
 }
 impl Capture {
@@ -286,6 +325,18 @@ impl Capture {
             0,
         )?;
         let home = fs::canonicalize(&journal.home)?;
+        let (projects, registry_unreadable) = match crate::codex::registered_projects(&home) {
+            Ok(projects) => (projects, false),
+            Err(_) => (Vec::new(), true),
+        };
+        let settings_roots = projects
+            .into_iter()
+            .chain(crate::paths::user_home())
+            .flat_map(|root| {
+                let canonical = fs::canonicalize(&root).ok().filter(|p| *p != root);
+                std::iter::once(root).chain(canonical)
+            })
+            .collect();
         let max_copy = match std::env::var("SAQTA_MAX_COPY") {
             Ok(s) => s.parse().map_err(io::Error::other)?,
             Err(_) => DEFAULT_MAX_COPY,
@@ -296,6 +347,8 @@ impl Capture {
             deny_roots: std::iter::once(home)
                 .chain(crate::paths::protected_configs())
                 .collect(),
+            settings_roots,
+            registry_unreadable,
             policy: None,
             prior_created: Default::default(),
             breaker: Breaker::default(),
@@ -317,6 +370,7 @@ impl Capture {
             created: BTreeSet::new(),
             filesystems: HashMap::new(),
             pending: HashMap::new(),
+            unresolved: HashMap::new(),
             linked: BTreeMap::new(),
         })
     }
@@ -434,6 +488,7 @@ impl Capture {
                     | libc::SYS_unshare
             ) {
                 self.filesystems.clear();
+                self.unresolved.clear();
                 // Release observation pins too. Mount changes use M4's pathname
                 // observation rather than making an otherwise idle mount busy.
                 for pending in self.pending.values_mut() {
@@ -447,37 +502,94 @@ impl Capture {
         }
         let result = self.read_call(listener, n);
         match result {
-            Ok(Some((call, p, p2))) => {
-                let deny = self.denied(&p, call.kind)
-                    || p2.as_ref().is_some_and(|p| self.denied(p, call.kind));
-                if deny {
-                    let mut e = self.effect(n, "blocked", &p, p2.as_ref(), call.flags);
-                    e.note.message = "deny floor: protected path".into();
-                    if let Err(err) = self.journal.append(e) {
-                        self.journal.error(&err);
-                    }
-                    return sys::answer(listener, n.id, true);
-                }
-                if let Err(e) = self.capture(n, &call, &p, p2.as_ref()) {
-                    self.failure(n, Some(&p), &e);
-                }
-                sys::answer(listener, n.id, false)
-            }
+            Ok(Some(targets)) => self.handle_targets(listener, n, targets),
             Ok(None) => false, // ID is stale. Never act on its arguments.
             Err(e) => {
                 if sys::valid(listener, n.id) {
-                    self.failure(n, None, &e);
+                    self.failure(n, "not protected", Path::new(""), None, 0, &e.to_string());
                     return sys::answer(listener, n.id, false);
                 }
                 false
             }
         }
     }
+    fn handle_targets(
+        &mut self,
+        listener: i32,
+        n: &sys::Notification,
+        targets: CallTargets,
+    ) -> bool {
+        let CallTargets {
+            call,
+            first,
+            second,
+        } = targets;
+        let denied = |p: &Target| match p {
+            Ok(p) => self.denied(p, call.kind),
+            Err(p) => self.denied_path(&crate::hook::normalize(&p.requested), call.kind, false),
+        };
+        let first_path = target_path(&first);
+        let second_path = second.as_ref().map(target_path);
+        if denied(&first) || second.as_ref().is_some_and(denied) {
+            let message = "deny floor: protected path";
+            if let Ok(p) = &first
+                && !second.as_ref().is_some_and(Result::is_err)
+            {
+                let mut e = self.effect(
+                    n,
+                    "blocked",
+                    p,
+                    second.as_ref().and_then(|p| p.as_ref().ok()),
+                    call.flags,
+                );
+                e.note.message = message.into();
+                if let Err(err) = self.journal.append(e) {
+                    self.journal.error(&err);
+                }
+            } else {
+                self.failure(n, "blocked", first_path, second_path, call.flags, message);
+            }
+            return sys::answer(listener, n.id, true);
+        }
+        let missing = first
+            .as_ref()
+            .err()
+            .or_else(|| second.as_ref()?.as_ref().err());
+        if let Some(missing) = missing {
+            let watch = (missing.error.kind() == io::ErrorKind::NotFound)
+                .then(|| MissingParent::watch(n.pid, &missing.requested))
+                .flatten();
+            if !sys::valid(listener, n.id) {
+                return false;
+            }
+            if let Some(seq) = self.failure(
+                n,
+                "not protected",
+                first_path,
+                second_path,
+                call.flags,
+                &missing.error.to_string(),
+            ) && let Some(watch) = watch
+            {
+                self.unresolved.insert(n.pid, (seq, watch));
+            }
+        } else if let Ok(p) = &first {
+            let p2 = second.as_ref().and_then(|p| p.as_ref().ok());
+            if let Err(error) = self.capture(n, &call, p, p2) {
+                let mut effect = self.effect(n, "not protected", p, p2, call.flags);
+                effect.note.message = error.to_string();
+                if let Err(error) = self.journal.append(effect) {
+                    self.journal.error(&error);
+                }
+            }
+        }
+        sys::answer(listener, n.id, false)
+    }
     fn read_call(
         &mut self,
         listener: i32,
         n: &sys::Notification,
-    ) -> io::Result<Option<(Call, Resolved, Option<Resolved>)>> {
+    ) -> io::Result<Option<CallTargets>> {
         let call = Call::decode(n)?;
         let mut task = self.tasks.take(n.pid)?;
         let mut reader = sys::PathReader::new(
@@ -486,8 +598,8 @@ impl Capture {
             &mut self.vm_unavailable,
             &mut task.mem,
         );
-        let p = reader.read(call.address)?;
-        let p2 = call.address2.map(|a| reader.read(a)).transpose()?;
+        let p = reader.read(call.address);
+        let p2 = call.address2.map(|a| reader.read(a));
         if !sys::valid(listener, n.id) {
             return Ok(None);
         }
@@ -515,17 +627,31 @@ impl Capture {
             root_display,
             base: task.cwd.take(),
         };
-        let p = resolver.resolve(call.dir, &p, call.follow)?;
-        let p2 = p2
-            .map(|p| resolver.resolve(call.dir2, &p, false))
-            .transpose()?;
+        let mut target = |dir, path: io::Result<OsString>, follow| {
+            let path = path.map_err(|error| Unresolved {
+                requested: PathBuf::new(),
+                error,
+            })?;
+            resolver
+                .resolve(dir, &path, follow)
+                .map_err(|error| Unresolved {
+                    requested: requested_path(n.pid, dir, &path),
+                    error,
+                })
+        };
+        let first = target(call.dir, p, call.follow);
+        let second = p2.map(|p| target(call.dir2, p, false));
         task.root = resolver.root;
         task.cwd = resolver.base.filter(|base| base.dir == libc::AT_FDCWD);
         self.tasks.put(task);
         if !sys::valid(listener, n.id) {
             return Ok(None);
         }
-        Ok(Some((call, p, p2)))
+        Ok(Some(CallTargets {
+            call,
+            first,
+            second,
+        }))
     }
     fn denied(&self, p: &Resolved, kind: Kind) -> bool {
         std::iter::once(&p.path)
@@ -541,22 +667,28 @@ impl Capture {
             })
     }
     fn denied_path(&self, path: &Path, kind: Kind, directory: bool) -> bool {
-        if self.deny_roots.iter().any(|root| {
-            path.starts_with(root)
-                || (matches!(kind, Kind::Rmdir | Kind::Rename | Kind::Exchange)
-                    && directory
-                    && root.starts_with(path))
-        }) {
-            return true;
-        }
-        let name = path.file_name().and_then(OsStr::to_str);
-        if matches!(name, Some("settings.json" | "settings.local.json"))
-            && path.parent().and_then(Path::file_name) == Some(OsStr::new(".claude"))
+        let moves_directory =
+            directory && matches!(kind, Kind::Rmdir | Kind::Rename | Kind::Exchange);
+        if self
+            .deny_roots
+            .iter()
+            .any(|root| path.starts_with(root) || (moves_directory && root.starts_with(path)))
         {
             return true;
         }
-        matches!(name, Some("config.toml" | "hooks.json"))
-            && path.parent().and_then(Path::file_name) == Some(OsStr::new(".codex"))
+        if self.settings_roots.iter().any(|root| {
+            if moves_directory && root.starts_with(path) {
+                return true;
+            }
+            path.strip_prefix(root).is_ok_and(|p| {
+                p == Path::new(".codex")
+                    || p == Path::new(".claude")
+                    || (p.components().count() == 2 && agent_setting(p))
+            })
+        }) {
+            return true;
+        }
+        self.registry_unreadable && agent_setting(path)
     }
     fn effect(
         &self,
@@ -592,31 +724,48 @@ impl Capture {
             },
         }
     }
-    fn failure(&mut self, n: &sys::Notification, p: Option<&Resolved>, err: &io::Error) {
+    fn failure(
+        &mut self,
+        n: &sys::Notification,
+        op: &str,
+        path: &Path,
+        path2: Option<&Path>,
+        flags: u64,
+        message: &str,
+    ) -> Option<u64> {
         let e = Effect {
             seq: 0,
             time_ns: journal::now(),
             pid: n.pid,
-            op: "not protected".into(),
-            path: p.map(|p| journal::display(&p.path)).unwrap_or_default(),
-            path2: String::new(),
+            op: op.into(),
+            path: if path.as_os_str().is_empty() {
+                format!("<pathname unavailable for syscall {}>", n.data.nr)
+            } else {
+                journal::display(path)
+            },
+            path2: path2.map(journal::display).unwrap_or_default(),
             quarantine: String::new(),
-            flags: 0,
+            flags,
             note: Detail {
-                message: err.to_string(),
+                lookup_failed: true,
+                message: message.into(),
                 ..Detail::default()
             },
         };
-        if let Err(e) = self.journal.append(e) {
-            self.journal.error(&e);
+        match self.journal.append(e) {
+            Ok(seq) => Some(seq),
+            Err(e) => {
+                self.journal.error(&e);
+                None
+            }
         }
     }
     fn skipped(&mut self, p: &Resolved) -> io::Result<bool> {
         let dev = p.stat.as_ref().map_or(p.parent_dev, |st| st.st_dev);
         if let Some(mount) = p.mount
-            && let Some((skip, _pin)) = self.filesystems.get(&mount)
+            && let Some((fs_type, _pin)) = self.filesystems.get(&mount)
         {
-            return Ok(*skip);
+            return Ok(skip_filesystem(*fs_type));
         }
         let fd = if p.stat.is_some() {
             sys::open_at(
@@ -632,12 +781,12 @@ impl Capture {
         if actual.st_dev != dev || p.mount.is_some() && mount != p.mount {
             return Err(io::Error::other("filesystem changed during classification"));
         }
-        let skip = SKIPPED_FILESYSTEMS.contains(&sys::fs_type(fd.as_raw_fd())?);
+        let fs_type = sys::fs_type(fd.as_raw_fd())?;
         // Pin the mount, not st_dev: stacked filesystems can report a backing device.
         if let Some(mount) = mount {
-            self.filesystems.insert(mount, (skip, fd));
+            self.filesystems.insert(mount, (fs_type, fd));
         }
-        Ok(skip)
+        Ok(skip_filesystem(fs_type))
     }
     fn capture(
         &mut self,
@@ -705,7 +854,12 @@ impl Capture {
                 }
             }
             Kind::Delete => {
-                if p.stat.is_some() {
+                // unlink without AT_REMOVEDIR cannot remove a directory. Some
+                // callers use it as a probe before retrying with rmdir.
+                if p.stat
+                    .as_ref()
+                    .is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFDIR)
+                {
                     let mut e = self.effect(n, "delete", p, None, c.flags);
                     self.keep_link(p, &mut e)?;
                     effects.push(e);
@@ -963,7 +1117,7 @@ impl Capture {
             }
             Err(err) => {
                 self.keep_copy(p, e, false)?;
-                if err.raw_os_error() == Some(libc::EXDEV) {
+                if err.raw_os_error() == Some(libc::EXDEV) && !e.quarantine.is_empty() {
                     e.note.kept = "copied (cross-mount)".into();
                 }
                 Ok(())
@@ -975,6 +1129,9 @@ impl Capture {
             .stat
             .as_ref()
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return self.copy_symlink(p, &CString::new(q).map_err(io::Error::other)?, st);
+        }
         if st.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(io::Error::other("only regular files can be copied"));
         }
@@ -1001,6 +1158,26 @@ impl Capture {
             0o600,
         )?;
         sys::copy_regular(File::from(src), File::from(dst), st)
+    }
+    fn copy_symlink(&self, p: &Resolved, dest: &std::ffi::CStr, st: &libc::stat) -> io::Result<()> {
+        let fd = sys::open_at(
+            p.parent.as_raw_fd(),
+            &p.name,
+            libc::O_PATH | libc::O_NOFOLLOW,
+            0,
+        )?;
+        let actual = sys::stat_fd(fd.as_raw_fd())?;
+        if actual.st_dev != st.st_dev
+            || actual.st_ino != st.st_ino
+            || actual.st_mode & libc::S_IFMT != libc::S_IFLNK
+        {
+            return Err(io::Error::other("symlink changed during capture"));
+        }
+        let target =
+            CString::new(sys::read_pinned_symlink(fd.as_raw_fd())?).map_err(io::Error::other)?;
+        let qfd = self.qfd.as_raw_fd();
+        sys::symlink_at(&target, qfd, dest)?;
+        sys::symlink_mtime(qfd, dest, st.st_mtime, st.st_mtime_nsec)
     }
     fn freeze_links(&mut self, p: &Resolved) -> io::Result<()> {
         let st = p
@@ -1151,6 +1328,12 @@ impl Capture {
         }
     }
     pub fn complete(&mut self, pid: u32) {
+        if let Some((seq, watch)) = self.unresolved.remove(&pid)
+            && watch.failed()
+            && let Err(e) = self.journal.outcome(seq, false)
+        {
+            self.journal.error(&e);
+        }
         let Some(p) = self.pending.remove(&pid) else {
             return;
         };
@@ -1339,6 +1522,17 @@ impl Capture {
         for pid in pids {
             self.complete(pid);
         }
+        // A journal can be sealed before a live background task continues.
+        // A missing component only proves failure after the call has returned.
+        let pids: Vec<_> = self
+            .unresolved
+            .keys()
+            .copied()
+            .filter(|pid| !journal::process_live(*pid as i32))
+            .collect();
+        for pid in pids {
+            self.complete(pid);
+        }
         self.check_git_deletions(true);
     }
     pub fn snapshot(&mut self) {
@@ -1353,6 +1547,28 @@ impl Capture {
         self.settle();
         if let Err(e) = self.journal.finish(status) {
             self.journal.error(&e);
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::skip_filesystem;
+
+    // skip_filesystem takes no path, so the temp root cannot change the answer.
+    // tests/capture.rs tmpfs_under_system_temp_is_skipped checks it end to end.
+    #[test]
+    fn tmpfs_is_always_skipped() {
+        assert!(skip_filesystem(libc::TMPFS_MAGIC));
+    }
+
+    #[test]
+    fn disk_filesystems_are_not_skipped() {
+        for fs_type in [
+            libc::EXT4_SUPER_MAGIC,
+            libc::BTRFS_SUPER_MAGIC,
+            libc::XFS_SUPER_MAGIC,
+        ] {
+            assert!(!skip_filesystem(fs_type), "{fs_type:#x}");
         }
     }
 }

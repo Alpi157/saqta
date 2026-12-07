@@ -93,6 +93,40 @@ fn logical_paths(s: &Sandbox, id: u64, p: &Path) -> Vec<u8> {
     original
 }
 #[test]
+#[cfg(debug_assertions)]
+fn system_temp_preimages_are_collected_before_ordinary_content() {
+    let (mut s, p) = capture_fixture("gc-system-temp");
+    let temp = p.join("system-temp");
+    fs::create_dir(&temp).unwrap();
+    fs::write(temp.join("database.sqlite"), "temp file").unwrap();
+    fs::write(p.join("source"), "project file").unwrap();
+    s.env
+        .insert("SAQTA_TEST_TEMP_ROOT".into(), temp.into_os_string());
+    assert_success(&script(&s, &p, "rm system-temp/database.sqlite source"));
+    age(&s, 1, 2);
+    pad(&s, &p);
+
+    // The fixture's physical path already contains the regenerable component
+    // "target". Use synthetic paths to isolate the effect of the temp prefix.
+    let original = logical_paths(&s, 1, &p);
+    s.env.insert(
+        "SAQTA_TEST_TEMP_ROOT".into(),
+        "/saqta-fixture-project/system-temp".into(),
+    );
+    let plan = gc(
+        &s,
+        &["--dry-run", "--older-than", "100d", "--max-size", "5GB"],
+    );
+    assert_eq!(plan["collections"].as_array().unwrap().len(), 1, "{plan}");
+    assert_eq!(plan["collections"][0]["kind"], "regenerable");
+    assert_eq!(
+        plan["collections"][0]["paths"],
+        json!(["/saqta-fixture-project/system-temp/database.sqlite"])
+    );
+    fs::write(home(&s).join("cmd/1/effects.log"), original).unwrap();
+    assert_success(&undo(&s, 1));
+}
+#[test]
 fn regenerable_content_expires_first_and_undo_restores_other_content() {
     let (s, p) = capture_fixture("gc-content");
     fs::create_dir(p.join("node_modules")).unwrap();

@@ -36,12 +36,32 @@ Plain `git stash` preserves tracked changes. `git stash -u` also preserves
 untracked changes.
 
 Regenerable paths include `node_modules`, `target`, `dist`, `build`, `.venv`,
-`venv`, `__pycache__`, `.cache`, `.pytest_cache`, and directories marked by a
-valid `CACHEDIR.TAG`. They are exempt from R2 through R6 and do not count toward
-R1. Irreplaceable home folders include Documents, Desktop, Downloads, Pictures,
+`venv`, `__pycache__`, `.cache`, `.pytest_cache`, directories marked by a
+valid `CACHEDIR.TAG`, and paths under the resolved system `/tmp` directory.
+Saqta keeps their pre-images for manual undo and collects eligible pre-images
+in the first GC pass. These paths are exempt from R1 through R6. When `/tmp`
+is on tmpfs, capture skips it like any other tmpfs, so it holds no pre-images.
+`/var/tmp` and `$TMPDIR` follow the ordinary path rules. Irreplaceable home folders include
+Documents, Desktop, Downloads, Pictures,
 Music, Videos, Dropbox, OneDrive, and Google Drive. On WSL they also include
 Documents, Desktop, Downloads, and Pictures under `/mnt/c/Users/<user>`. Other
 home configuration files can be reported by R7.
+
+The deny floor covers `SAQTA_HOME`, the Saqta config directory, and
+`.codex/config.toml`, `.codex/hooks.json` and `.claude/settings*.json` directly
+under the user's home or a project recorded by `saqta init`. It also protects
+the settings directories and refuses moves that would move an installation
+out of its registered location. A build that copies the project into a cache
+can write its own copies of the settings.
+
+`saqta show` and the GAPS column in `saqta log` report `not protected` when
+existing data could have been lost without a retained copy. Failed path
+lookups keep the requested path in the journal. When observation establishes
+that a required component stayed
+missing through the call, the journal records a failed outcome and skips
+the attempt in the gap count. An uncertain outcome stays visible. An empty
+directory can be restored from its recorded mode and timestamps. A symlink
+can be restored from a quarantined link with the original target bytes.
 
 Use `saqta exec --session ID -c 'command'` to associate commands with one
 session. The Codex Bash hook supplies the tool payload's session ID. Without a

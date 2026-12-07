@@ -307,6 +307,9 @@ pub fn evaluate(
         .count();
     for c in changes {
         let regenerable = c.effect.note.regenerable || policy.regenerable(&c.path);
+        if regenerable {
+            continue;
+        }
         let database = git_database(&c.path);
         let candidates = [
             (
@@ -336,7 +339,7 @@ pub fn evaluate(
         ];
         let rule = candidates
             .into_iter()
-            .find_map(|(rule, applies)| (!regenerable && applies).then_some(rule));
+            .find_map(|(rule, applies)| applies.then_some(rule));
         if let Some(breaker) = breaker {
             if (c.removed && !c.agent && c.git_has != Some(true))
                 || breaker.counted(&c.path)
@@ -346,8 +349,7 @@ pub fn evaluate(
             }
         } else if let Some(rule) = rule {
             decision.groups.entry(rule).or_default().insert(c.path);
-        } else if !regenerable
-            && !c.agent
+        } else if !c.agent
             && !c.in_stash
             && !database
             && !c.clean

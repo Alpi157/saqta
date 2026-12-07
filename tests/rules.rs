@@ -55,6 +55,84 @@ fn held(o: &Output, prefix: &str) {
     assert_eq!(err(o).lines().count(), 4, "{}", err(o));
 }
 
+#[cfg(debug_assertions)]
+fn temp_fixture(name: &str) -> (Sandbox, PathBuf, PathBuf) {
+    let (mut s, p) = fixture(name);
+    let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+    let temp = home.join("system-temp");
+    fs::create_dir(&temp).unwrap();
+    let alias = home.join("temp-alias");
+    std::os::unix::fs::symlink(&temp, &alias).unwrap();
+    s.env
+        .insert("SAQTA_TEST_TEMP_ROOT".into(), alias.into_os_string());
+    (s, p, temp)
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn pytest_garbage_cleanup_under_system_temp_causes_no_hold() {
+    let (s, p, temp) = temp_fixture("pytest-temp");
+    fs::write(p.join(".saqta.toml"), "max_files = 0\n").unwrap();
+    let old = temp.join("pytest-of-fixture/pytest-1");
+    fs::create_dir_all(&old).unwrap();
+    for i in 0..10 {
+        fs::write(
+            old.join(format!("{i}.sqlite")),
+            format!("old database {i}\0"),
+        )
+        .unwrap();
+    }
+    let before = tree_hash(&temp);
+    silent(script(
+        &s,
+        &p,
+        r#"
+        dir="$HOME/temp-alias/pytest-of-fixture"
+        mv "$dir/pytest-1" "$dir/garbage-fixture" &&
+        rm -r "$dir/garbage-fixture"
+    "#,
+    ));
+    assert!(!old.exists());
+    let shown = shown(&s, 1);
+    let databases: Vec<_> = shown["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "delete" && e["path"].as_str().unwrap().ends_with(".sqlite"))
+        .collect();
+    assert_eq!(databases.len(), 10, "{shown}");
+    assert!(
+        databases
+            .iter()
+            .all(|e| e["note"]["regenerable"] == true && e["quarantine"] != "")
+    );
+    assert_success(&undo(&s, 1));
+    assert_tree(&before, &temp);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn moving_project_file_into_system_temp_then_deleting_it_undoes_exactly() {
+    let (s, p, temp) = temp_fixture("project-to-temp");
+    fs::write(p.join(".saqta.toml"), "max_files = 0\n").unwrap();
+    let bytes = b"preexisting\0project bytes\xff\n";
+    fs::write(p.join("user.sqlite"), bytes).unwrap();
+    let before = tree_hash(&p);
+    silent(script(
+        &s,
+        &p,
+        r#"
+        mv user.sqlite "$HOME/temp-alias/user.sqlite" &&
+        rm "$HOME/temp-alias/user.sqlite"
+    "#,
+    ));
+    assert!(!p.join("user.sqlite").exists());
+    assert!(!temp.join("user.sqlite").exists());
+    assert_success(&undo(&s, 1));
+    assert_tree(&before, &p);
+    assert_eq!(fs::read(p.join("user.sqlite")).unwrap(), bytes);
+}
+
 #[test]
 fn checkout_restores_edits_and_records_hold() {
     let (s, p) = fixture("rules-checkout");
