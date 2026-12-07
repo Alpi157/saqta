@@ -19,6 +19,12 @@ pub fn home() -> io::Result<PathBuf> {
 pub fn user_home() -> Option<PathBuf> {
     std::path::absolute(env::var_os("HOME")?).ok()
 }
+pub fn temp_root() -> PathBuf {
+    let root = PathBuf::from("/tmp");
+    #[cfg(debug_assertions)]
+    let root = env::var_os("SAQTA_TEST_TEMP_ROOT").map_or(root, PathBuf::from);
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
 pub fn user_config() -> Option<PathBuf> {
     Some(user_home()?.join(".config/saqta"))
 }

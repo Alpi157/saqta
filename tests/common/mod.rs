@@ -82,6 +82,7 @@ impl Sandbox {
             "SAQTA_TEST_ABORT_AFTER",
             "SAQTA_TEST_STOP_UNDO",
             "SAQTA_TEST_ABORT_UNDO_FINALIZE",
+            "SAQTA_TEST_TEMP_ROOT",
         ] {
             env.remove(OsStr::new(key));
         }
@@ -474,6 +475,15 @@ pub fn capture_fixture(name: &str) -> (Sandbox, PathBuf) {
     let project = PathBuf::from(&s.env[OsStr::new("HOME")]).join("project");
     fs::create_dir(&project).unwrap();
     (s, project)
+}
+pub fn init_project(s: &Sandbox, project: &Path) {
+    let mut git = s.command("git");
+    git.current_dir(project)
+        .args(["--no-optional-locks", "init", "-q"]);
+    assert_success(&run(git));
+    let mut init = s.saqta(&["init", "--codex"]);
+    init.current_dir(project);
+    assert_success(&run(init));
 }
 pub fn script(s: &Sandbox, project: &Path, text: &str) -> Output {
     let mut c = s.exec(&["-c", text]);

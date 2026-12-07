@@ -953,15 +953,17 @@ impl Summary {
     }
 }
 
-fn report_unrestored(output: &mut Progress<io::Stdout>, effects: &[Effect]) {
+fn report_unrestored(output: &mut Progress<io::Stdout>, record: &journal::Record) {
     // Report every unprotected item before starting, even if a later restore
     // fails. These diagnostics are never limited by the example-path budget.
-    for e in effects {
+    for e in &record.effects {
         match e.op.as_str() {
-            "not protected" => output.line(format_args!(
-                "could not restore {}: not protected: {}",
-                e.path, e.note.message
-            )),
+            "not protected" if record.outcomes.get(&e.seq) != Some(&false) => {
+                output.line(format_args!(
+                    "could not restore {}: not protected: {}",
+                    e.path, e.note.message
+                ))
+            }
             "expired" => output.line(format_args!("{}: expired (collected by gc)", e.path)),
             "blocked" => output.line(format_args!("blocked {}: {}", e.path, e.note.message)),
             _ => {}
@@ -1164,7 +1166,9 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
     let mut conflicts = Vec::new();
     let mut inaccessible = HashSet::new();
     for e in r.effects.iter().filter(|_| !resuming) {
-        if matches!(e.op.as_str(), "blocked" | "expired") || r.outcomes.get(&e.seq) == Some(&false)
+        if matches!(e.op.as_str(), "blocked" | "expired")
+            || e.note.lookup_failed
+            || r.outcomes.get(&e.seq) == Some(&false)
         {
             continue;
         }
@@ -1309,7 +1313,7 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
                 journal::display(&backup_path)
             ));
         }
-        report_unrestored(&mut output, &r.effects);
+        report_unrestored(&mut output, &r);
         let mut summary = Summary::default();
         for e in r
             .effects
@@ -1494,7 +1498,7 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
         undo.output.line(format_args!("{note}"));
     }
     undo.prepare_sizes(&r)?;
-    report_unrestored(&mut undo.output, &r.effects);
+    report_unrestored(&mut undo.output, &r);
     let mut summary = Summary::default();
     let result = restore_effects(&mut undo, &r, verbose, &mut summary).and_then(|()| {
         let restored = restored_origins(&r)?;

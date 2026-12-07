@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    io::{self, BufReader},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -24,6 +28,31 @@ struct Install {
 }
 fn installs(home: &Path) -> Result<Vec<Install>> {
     Ok(journal::read_json_optional(&home.join("codex-installs.json"))?.unwrap_or_default())
+}
+pub fn registered_projects(home: &Path) -> std::io::Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Project {
+        project: String,
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.join("codex-installs.json"))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(
+            "Codex install registry must be a regular file",
+        ));
+    }
+    let rows: Vec<Project> =
+        serde_json::from_reader(BufReader::new(file)).map_err(io::Error::other)?;
+    rows.into_iter()
+        .map(|row| journal::path(&row.project))
+        .collect()
 }
 fn save(home: &Path, rows: &[Install]) -> Result<()> {
     journal::json_write(&home.join("codex-installs.json"), &rows)?;

@@ -817,6 +817,7 @@ fn renamed_then_deleted_working_directory() {
 #[test]
 fn agent_settings_and_store_writes_are_blocked() {
     let (s, p) = capture_fixture("deny_floor");
+    init_project(&s, &p);
     let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
     for dir in [home.join(".claude"), home.join(".codex"), p.join(".claude")] {
         fs::create_dir(&dir).unwrap();
@@ -856,6 +857,108 @@ fn agent_settings_and_store_writes_are_blocked() {
             >= 9
     );
 }
+
+#[test]
+fn missing_parent_delete_and_create_are_failed_attempts() {
+    let (s, p) = capture_fixture("missing-parent");
+    if !python(&s) {
+        return;
+    }
+    fs::write(p.join("source"), "keep").unwrap();
+    let code = r#"
+import os
+for fn, args in [
+    (os.unlink, ('missing/deep/deleted',)),
+    (os.mkdir, ('missing/new-directory',)),
+    (open, ('missing/new-file', 'wb')),
+    (os.replace, ('source', 'missing/rename-target')),
+]:
+    try:
+        fn(*args)
+    except FileNotFoundError:
+        continue
+    raise AssertionError(args)
+"#;
+    let mut command = s.exec(&["--", "python3", "-c", code]);
+    command.current_dir(&p);
+    assert_success(&run(command));
+    let store = PathBuf::from(&s.env[OsStr::new("SAQTA_HOME")]);
+    let log = fs::read_to_string(store.join("cmd/1/effects.log")).unwrap();
+    let outcomes = fs::read_to_string(store.join("cmd/1/outcomes.log")).unwrap();
+    let show = shown(&s, 1);
+    for path in [
+        "missing/deep/deleted",
+        "missing/new-directory",
+        "missing/new-file",
+        "missing/rename-target",
+    ] {
+        let requested = encoded_path(&p.join(path));
+        let fields: Vec<_> = log
+            .lines()
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .find(|f| f[4] == requested || f[5] == requested)
+            .unwrap_or_else(|| panic!("missing requested path {requested} in {log}"));
+        assert!(
+            outcomes
+                .lines()
+                .any(|line| line == format!("{}\t0", fields[0])),
+            "{outcomes}"
+        );
+    }
+    assert!(
+        !show["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["op"] == "not protected"),
+        "{show}"
+    );
+    let log = run(s.saqta(&["log", "--json"]));
+    assert_success(&log);
+    let log: serde_json::Value = serde_json::from_slice(&log.stdout).unwrap();
+    assert_eq!(log[0]["counts"]["not_protected"], 0);
+    assert_eq!(fs::read(p.join("source")).unwrap(), b"keep");
+}
+
+#[test]
+fn directory_and_symlink_replacements_undo_without_capture_gaps() {
+    let (s, p) = capture_fixture("replace-dir-link");
+    if !python(&s) {
+        return;
+    }
+    fs::create_dir(p.join("empty")).unwrap();
+    fs::set_permissions(p.join("empty"), fs::Permissions::from_mode(0o751)).unwrap();
+    fs::create_dir(p.join("replacement-dir")).unwrap();
+    fs::write(p.join("replacement-dir/retained"), "moves back").unwrap();
+    symlink(
+        OsString::from_vec(b"missing\xff\n".to_vec()),
+        p.join("current"),
+    )
+    .unwrap();
+    symlink("new", p.join("replacement-link")).unwrap();
+    let before = tree_hash(&p);
+    let code = r#"
+import os
+try:
+    os.unlink('empty')
+except IsADirectoryError:
+    pass
+else:
+    raise AssertionError('unlink removed a directory')
+os.replace('replacement-dir', 'empty')
+os.replace('replacement-link', 'current')
+"#;
+    let mut command = s.exec(&["--", "python3", "-c", code]);
+    command.current_dir(&p);
+    assert_success(&run(command));
+    assert!(p.join("empty/retained").exists());
+    assert_eq!(fs::read_link(p.join("current")).unwrap(), Path::new("new"));
+    restore_exact(&s, &p, &before);
+    assert_eq!(
+        fs::metadata(p.join("empty")).unwrap().permissions().mode() & 0o7777,
+        0o751
+    );
+}
 #[test]
 fn tmpfs_mount_is_skipped() {
     let (s, p) = capture_fixture("tmpfs");
@@ -892,6 +995,51 @@ fn tmpfs_mount_is_skipped() {
     assert!(!mount.join("victim").exists());
     let shown = shown(&s, last_id(&s));
     assert!(shown["effects"].as_array().unwrap().is_empty());
+}
+#[test]
+#[cfg(debug_assertions)]
+fn tmpfs_under_system_temp_is_skipped() {
+    let (mut s, p) = capture_fixture("tmpfs-temp");
+    let temp = p.join("system-temp");
+    fs::create_dir(&temp).unwrap();
+    s.env
+        .insert("SAQTA_TEST_TEMP_ROOT".into(), temp.into_os_string());
+    let mut probe = s.command("unshare");
+    probe.args(["--user", "--map-root-user", "--mount", "true"]);
+    if !probe.output().is_ok_and(|o| o.status.success()) {
+        note("SKIP: user and mount namespaces unavailable");
+        return;
+    }
+    // The mount lives only in this namespace, so nothing needs unmounting.
+    // Saqta never exits 99; 77 would collide with its automatic restore code.
+    let text = r#"
+        mount -t tmpfs -o size=1m tmpfs system-temp ||
+            { echo "SKIP: cannot mount tmpfs in a user namespace"; exit 99; }
+        printf volatile > system-temp/victim &&
+        "$1" exec -c 'rm system-temp/victim; touch system-temp/new' &&
+        test ! -e system-temp/victim &&
+        "$1" show 1 --json
+    "#;
+    let mut c = s.command("unshare");
+    c.args([
+        "--user",
+        "--map-root-user",
+        "--mount",
+        "sh",
+        "-c",
+        text,
+        "sh",
+        BIN,
+    ])
+    .current_dir(&p);
+    let o = run(c);
+    if o.status.code() == Some(99) && o.stdout.starts_with(b"SKIP:") {
+        note(String::from_utf8_lossy(&o.stdout));
+        return;
+    }
+    assert_success(&o);
+    let shown: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(shown["effects"].as_array().unwrap().is_empty(), "{shown}");
 }
 #[test]
 fn unsupported_interfaces_return_enosys() {
@@ -1193,6 +1341,7 @@ fn writing_new_hard_link_restores_original_name() {
 #[test]
 fn settings_symlink_to_plain_file_still_blocks_write() {
     let (s, p) = capture_fixture("settings_alias");
+    init_project(&s, &p);
     fs::create_dir(p.join(".claude")).unwrap();
     fs::write(p.join("plain"), "keep").unwrap();
     symlink("../plain", p.join(".claude/settings.json")).unwrap();

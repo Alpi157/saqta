@@ -1,6 +1,6 @@
 //! Task identity, memory and filesystem context. Every context call starts a new epoch.
 use super::*;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 pub(super) struct ResolutionRoot {
     pub(super) fd: Rc<OwnedFd>,
@@ -146,6 +146,27 @@ pub(super) struct NotificationResolver {
     pub(super) root: Option<ResolutionRoot>,
     pub(super) root_display: Option<PathBuf>,
     pub(super) base: Option<Base>,
+}
+pub(super) fn requested_path(pid: u32, dir: i32, path: &OsStr) -> PathBuf {
+    if path.is_empty() {
+        return PathBuf::from("<empty pathname>");
+    }
+    let anchor = if Path::new(path).is_absolute() {
+        format!("/proc/{pid}/root")
+    } else if dir == libc::AT_FDCWD {
+        format!("/proc/{pid}/cwd")
+    } else {
+        format!("/proc/{pid}/fd/{dir}")
+    };
+    let Ok(base) = fs::read_link(anchor) else {
+        return PathBuf::from(path);
+    };
+    let bytes = path.as_bytes();
+    let start = bytes
+        .iter()
+        .position(|&byte| byte != b'/')
+        .unwrap_or(bytes.len());
+    base.join(OsStr::from_bytes(&bytes[start..]))
 }
 impl NotificationResolver {
     pub(super) fn new(pid: u32) -> Self {
@@ -310,4 +331,106 @@ fn resolve_from(
         return Ok(followed);
     }
     Ok(result)
+}
+
+pub(super) struct MissingParent {
+    watch: OwnedFd,
+    missing: PathBuf,
+    name: OsString,
+}
+impl MissingParent {
+    pub(super) fn watch(pid: u32, requested: &Path) -> Option<Self> {
+        // Seccomp CONTINUE does not return the syscall result. A watched missing
+        // component can establish ENOENT even for an unlink, which leaves no
+        // target entry to observe. Leave ambiguous lookups as possible loss.
+        if !requested.is_absolute()
+            || fs::read_link(format!("/proc/{pid}/ns/mnt")).ok()?
+                != fs::read_link("/proc/self/ns/mnt").ok()?
+        {
+            return None;
+        }
+        let mut missing = requested.parent()?;
+        let (parent, original) = loop {
+            if !Self::absent(missing) {
+                return None;
+            }
+            let parent = missing.parent()?;
+            match fs::symlink_metadata(parent) {
+                Ok(meta) if meta.is_dir() => break (parent, meta),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => missing = parent,
+                _ => return None,
+            }
+        };
+        if fs::canonicalize(parent).ok()? != parent {
+            return None;
+        }
+        let name = missing.file_name()?.to_owned();
+        let watch = sys::inotify().ok()?;
+        let changes = libc::IN_MOVE_SELF | libc::IN_DELETE_SELF;
+        for ancestor in parent.ancestors() {
+            let mask = if ancestor == parent {
+                changes | libc::IN_CREATE | libc::IN_MOVED_TO
+            } else {
+                changes
+            };
+            sys::watch_directory(watch.as_raw_fd(), &cstr(ancestor.as_os_str()).ok()?, mask)
+                .ok()?;
+        }
+        // Close the window between discovering the missing component and
+        // registering the watches, before answering the notification.
+        let current = fs::symlink_metadata(parent).ok()?;
+        if !Self::absent(missing)
+            || fs::canonicalize(parent).ok()? != parent
+            || original.dev() != current.dev()
+            || original.ino() != current.ino()
+        {
+            return None;
+        }
+        Some(Self {
+            watch,
+            missing: missing.to_owned(),
+            name,
+        })
+    }
+
+    fn absent(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        Self::absent(&self.missing)
+            && sys::entry_stayed_missing(self.watch.as_raw_fd(), self.name.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_parent_observation_keeps_a_transient_race_visible() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/saqta-tests");
+        fs::create_dir_all(&fixtures).unwrap();
+        let fixture = fixtures.join(format!(
+            "missing-race-{}-{}",
+            std::process::id(),
+            journal::now()
+        ));
+        fs::create_dir(&fixture).unwrap();
+        let missing = fixture.join("missing");
+        let target = missing.join("file");
+
+        let observed = MissingParent::watch(std::process::id(), &target).unwrap();
+        fs::write(fixture.join("unrelated"), "unrelated").unwrap();
+        assert!(observed.failed());
+
+        let observed = MissingParent::watch(std::process::id(), &target).unwrap();
+        fs::create_dir(&missing).unwrap();
+        fs::write(&target, "raced in").unwrap();
+        fs::remove_file(&target).unwrap();
+        fs::remove_dir(&missing).unwrap();
+        assert!(!observed.failed());
+        fs::remove_file(fixture.join("unrelated")).unwrap();
+        fs::remove_dir(fixture).unwrap();
+    }
 }

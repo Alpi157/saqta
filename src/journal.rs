@@ -217,6 +217,8 @@ pub struct Meta {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Detail {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lookup_failed: bool,
     pub before: Option<State>,
     pub before2: Option<State>,
     pub kept: String,
@@ -486,6 +488,9 @@ impl Journal {
     fn prepare_effect(&mut self, e: &mut Effect) -> io::Result<()> {
         self.seq += 1;
         e.seq = self.seq;
+        if e.note.lookup_failed {
+            return Ok(());
+        }
         for p in [&e.path, &e.path2] {
             if !p.is_empty() {
                 self.touched.insert(path(p)?);
@@ -904,7 +909,7 @@ fn recover_posts(folder: &Path, r: &Record) -> Result<()> {
     let recorded = post_states(folder)?;
     let mut missing = BTreeSet::new();
     for e in &r.effects {
-        if e.op != "blocked" {
+        if e.op != "blocked" && !e.note.lookup_failed {
             for p in [&e.path, &e.path2] {
                 if !p.is_empty() && !recorded.contains_key(p) {
                     missing.insert(p.clone());
@@ -929,8 +934,15 @@ fn recover_posts(folder: &Path, r: &Record) -> Result<()> {
     Ok(())
 }
 fn summary(r: &Record) -> serde_json::Value {
-    let count = |op: &str| r.effects.iter().filter(|e| e.op == op).count();
-    serde_json::json!({"id":r.meta.id,"start_ns":r.meta.start_ns,"end_ns":r.end_ns,"duration_ns":r.end_ns.map(|end| end.saturating_sub(r.meta.start_ns)),"exit_status":r.exit_status,"status":r.status,"undone":r.undone,"held":r.held,"released":r.released,"cwd":r.meta.cwd,"command":r.meta.command,"counts":{"deleted":count("delete")+count("rmdir"),"modified":count("modify")+count("size")+count("rename")+count("exchange"),"created":count("create"),"blocked":count("blocked"),"not_protected":count("not protected")+usize::from(r.warning.is_some())}})
+    let count = |op: &str| {
+        r.effects
+            .iter()
+            .filter(|e| {
+                e.op == op && (op != "not protected" || r.outcomes.get(&e.seq) != Some(&false))
+            })
+            .count()
+    };
+    serde_json::json!({"id":r.meta.id,"start_ns":r.meta.start_ns,"end_ns":r.end_ns,"duration_ns":r.end_ns.map(|end| end.saturating_sub(r.meta.start_ns)),"exit_status":r.exit_status,"status":r.status,"undone":r.undone,"held":r.held,"released":r.released,"cwd":r.meta.cwd,"command":r.meta.command,"counts":{"deleted":count("delete")+count("rmdir"),"modified":count("modify")+count("size")+count("rename")+count("exchange"),"created":count("create"),"blocked":count("blocked"),"not_protected":count("not protected")}})
 }
 fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
@@ -962,7 +974,8 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
             Err(e) => return Err(e),
         }
     }
-    serde_json::to_vec(&stamp).map_err(io::Error::other)
+    // Include a summary version so existing SQLite rows pick up new counting rules.
+    serde_json::to_vec(&(2, stamp)).map_err(io::Error::other)
 }
 pub fn refresh(home: &Path, id: u64) -> Result<Record> {
     prepare(home)?;
@@ -1156,7 +1169,9 @@ fn one_line(text: &str, width: usize) -> String {
 }
 pub fn show(id: u64, json: bool) -> Result<i32> {
     let home = paths::home()?;
-    let r = refresh(&home, id)?;
+    let mut r = refresh(&home, id)?;
+    r.effects
+        .retain(|e| e.op != "not protected" || r.outcomes.get(&e.seq) != Some(&false));
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
@@ -1175,7 +1190,7 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
                 .filter(|e| !e.quarantine.is_empty())
                 .count(),
             count("blocked"),
-            count("not protected") + usize::from(r.warning.is_some())
+            count("not protected")
         );
         if let Some(rule) = r.hold_rule {
             println!("automatic restore rule {rule:?}");
@@ -1187,7 +1202,7 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
             println!("{note}");
         }
         if let Some(warning) = r.warning {
-            println!("not protected: {warning}");
+            println!("journal warning: {warning}");
         }
         let path_width = r
             .effects
