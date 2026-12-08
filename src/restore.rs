@@ -1037,7 +1037,27 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
         bail!("run undo in your own terminal");
     }
     let home = paths::home()?;
-    let r = journal::refresh(&home, id)?;
+    let mut r = journal::refresh(&home, id)?;
+    if r.status == "pending" {
+        // A call whose Claude Code process is gone is over: record it first.
+        // A dry run changes nothing, so it only says so.
+        if !dry_run {
+            crate::claude::calls::close_gone(&home, Some(id));
+            r = journal::refresh(&home, id)?;
+        }
+        if r.status == "pending" {
+            let hint = if crate::claude::calls::is_gone(&home, id) {
+                format!(
+                    ". Claude Code has exited, so `saqta undo {id}` without --dry-run records it first"
+                )
+            } else {
+                String::new()
+            };
+            bail!(
+                "command {id} is a Claude Code file edit that is still open; Saqta records it when Claude Code reports the call finished{hint}"
+            );
+        }
+    }
     if journal::running(&home, &r.meta)
         || (r.status == "incomplete"
             && (journal::process_live(r.meta.child)
@@ -1082,7 +1102,6 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
     if crate::hold::pending(&home, id) {
         bail!("an automatic restore stopped partway. Run `saqta undo {id} --resume`");
     }
-    let mut r = r;
     let mut posts = journal::post_states(&folder)?;
     crate::hold::exclude_restored(&home, &mut r, &mut posts)?;
     let backup_path = home

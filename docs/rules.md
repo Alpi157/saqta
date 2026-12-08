@@ -76,6 +76,8 @@ agent marker. Saqta captures and journals it as `! <command>` and keeps R0, so
 it can't change protected settings. R1 through R7 never stop, restore or hold
 it, and its new files don't count as agent-created for R4. Use `saqta undo ID`
 from your own terminal to reverse it. See [Claude Code](claude-code.md).
+Edits by Claude's file tools (Edit, Write, MultiEdit, NotebookEdit) are
+journaled for undo, and R1 through R7 don't apply to them.
 
 ## Configuration
 

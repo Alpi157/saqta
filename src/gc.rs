@@ -488,6 +488,11 @@ pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
         sys::flock_exclusive(f.as_raw_fd(), true)?;
         Some(f)
     };
+    if !dry {
+        // A Claude Code call whose process is gone can't write any more.
+        // Record it, so its journal ends and its unused copy goes.
+        crate::claude::calls::close_gone(&home, None);
+    }
     let report = match collect(&home, dry, age, max) {
         Ok(report) => report,
         Err(e) => {

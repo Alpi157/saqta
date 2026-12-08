@@ -80,6 +80,7 @@ impl Sandbox {
             "SAQTA_TEST_RUN_DIR",
             "SAQTA_DEBUG",
             "SAQTA_TEST_ABORT_AFTER",
+            "SAQTA_TEST_ABORT_CLOSE",
             "SAQTA_TEST_STOP_UNDO",
             "SAQTA_TEST_ABORT_UNDO_FINALIZE",
             "SAQTA_TEST_TEMP_ROOT",

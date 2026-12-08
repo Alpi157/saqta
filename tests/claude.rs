@@ -409,19 +409,29 @@ fn init_writes_script_settings_and_registration() {
         json!(c.script().to_str().unwrap())
     );
     let hook = our_hook(BIN);
-    assert_eq!(
-        v["hooks"]["PreToolUse"],
-        json!([{"matcher":"Bash|Edit|MultiEdit|Write|NotebookEdit","hooks":[hook.clone()]}])
-    );
-    assert_eq!(
-        v["hooks"]["PostToolUse"],
-        json!([{"matcher":"Bash","hooks":[hook.clone()]}])
-    );
-    assert_eq!(
-        v["hooks"]["PostToolUseFailure"],
-        json!([{"matcher":"Bash","hooks":[hook.clone()]}])
-    );
-    assert_eq!(v["hooks"]["PostToolBatch"], json!([{"hooks":[hook]}]));
+    for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
+        assert_eq!(
+            v["hooks"][event],
+            json!([{"matcher":"Bash|Edit|MultiEdit|Write|NotebookEdit","hooks":[hook.clone()]}]),
+            "{event}"
+        );
+    }
+    for event in [
+        "PostToolBatch",
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "SubagentStop",
+        "SessionStart",
+        "SessionEnd",
+    ] {
+        assert_eq!(
+            v["hooks"][event],
+            json!([{"hooks":[hook.clone()]}]),
+            "{event}"
+        );
+    }
+    assert_eq!(v["hooks"].as_object().unwrap().len(), 10);
     assert_eq!(v["permissions"]["deny"], json!(expected_rules(&c)));
 
     let exclude = fs::read_to_string(c.project.join(".git/info/exclude")).unwrap();
@@ -436,7 +446,7 @@ fn init_writes_script_settings_and_registration() {
     assert_success(&status);
     let status = String::from_utf8_lossy(&status.stdout);
     assert!(
-        status.contains("Claude Code shell prefix set; script current; hooks 4/4"),
+        status.contains("Claude Code shell prefix set; script current; hooks 10/10"),
         "{status}"
     );
 }
@@ -465,7 +475,9 @@ fn init_merges_existing_settings_and_hooks() {
         v["permissions"]["deny"].as_array().unwrap().len(),
         1 + expected_rules(&c).len()
     );
-    assert_eq!(v["hooks"]["Stop"], existing["hooks"]["Stop"]);
+    // Saqta's own Stop hook follows the existing one.
+    assert_eq!(v["hooks"]["Stop"][0], existing["hooks"]["Stop"][0]);
+    assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
     assert_eq!(
         v["hooks"]["PreToolUse"][0],
         existing["hooks"]["PreToolUse"][0]
@@ -1864,5 +1876,180 @@ fn doctor_reports_the_claude_code_installation() {
             .unwrap()
             .contains("can't protect its own repository"),
         "{check}"
+    );
+}
+
+// What the M7a binary wrote: four hook groups, with PostToolUse and
+// PostToolUseFailure for Bash only. Built from this binary's install by M7a's
+// rule and serializer, with the registry's recorded bytes to match, as if the
+// M7a binary had run init.
+fn make_m7a_install(c: &Claude) {
+    assert_success(&c.init());
+    let mut v = c.settings_json();
+    let hook = our_hook(BIN);
+    v["hooks"] = json!({
+        "PreToolUse": [{"matcher":"Bash|Edit|MultiEdit|Write|NotebookEdit","hooks":[hook.clone()]}],
+        "PostToolUse": [{"matcher":"Bash","hooks":[hook.clone()]}],
+        "PostToolUseFailure": [{"matcher":"Bash","hooks":[hook.clone()]}],
+        "PostToolBatch": [{"hooks":[hook]}],
+    });
+    let mut bytes = serde_json::to_vec_pretty(&v).unwrap();
+    bytes.push(b'\n');
+    fs::write(c.settings(), &bytes).unwrap();
+    let registry_path = c.home.join("claude-installs.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&registry_path).unwrap()).unwrap();
+    let changes = registry[0]["changes"].as_array_mut().unwrap();
+    let change = changes
+        .iter_mut()
+        .find(|ch| {
+            ch["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(".claude/settings.local.json")
+        })
+        .unwrap();
+    change["after"] = json!(bytes);
+    fs::write(&registry_path, serde_json::to_vec(&registry).unwrap()).unwrap();
+}
+
+#[test]
+fn uninstall_removes_an_m7a_install() {
+    let c = setup("claude-uninstall-m7a");
+    // Unchanged since the M7a install: the exact original bytes return.
+    fs::create_dir(c.project.join(".claude")).unwrap();
+    let original = b"{ \"model\" : \"x\" }\n";
+    fs::write(c.settings(), original).unwrap();
+    make_m7a_install(&c);
+    assert_success(&c.uninstall());
+    assert_eq!(fs::read(c.settings()).unwrap(), original);
+    assert!(!c.script().exists());
+
+    // Edited since: only Saqta's own entries go.
+    fs::remove_file(c.settings()).unwrap();
+    make_m7a_install(&c);
+    let mut v = c.settings_json();
+    v["permissions"]["allow"] = json!(["Bash(npm test:*)"]);
+    fs::write(c.settings(), serde_json::to_vec(&v).unwrap()).unwrap();
+    assert_success(&c.uninstall());
+    assert_eq!(
+        c.settings_json(),
+        json!({"permissions": {"allow": ["Bash(npm test:*)"]}})
+    );
+    assert!(!c.script().exists());
+}
+
+#[test]
+fn init_on_old_install_advises_reinstall() {
+    const ADVICE: &str = "Its Claude Code hooks are from an older Saqta. Run saqta uninstall --claude, then saqta init --claude.";
+    let c = setup("claude-old-install");
+    make_m7a_install(&c);
+    let settings = fs::read(c.settings()).unwrap();
+    let o = c.init();
+    assert_success(&o);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("Already configured"), "{out}");
+    assert!(out.lines().any(|l| l == ADVICE), "{out}");
+    // Never upgraded in place.
+    assert_eq!(fs::read(c.settings()).unwrap(), settings);
+    let status = String::from_utf8_lossy(&c.saqta(&["status"]).stdout).into_owned();
+    assert!(status.contains("hooks 2/10"), "{status}");
+    let doctor: Value = serde_json::from_slice(&c.saqta(&["doctor", "--json"]).stdout).unwrap();
+    let check = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Claude Code settings")
+        .unwrap()
+        .clone();
+    assert_eq!(check["status"], "fail");
+    assert!(
+        check["advice"]
+            .as_str()
+            .unwrap()
+            .ends_with("exec-form hooks 2/10; deny rules 9/9; run saqta uninstall --claude, then saqta init --claude"),
+        "{check}"
+    );
+    // After reinstalling, init says nothing more.
+    assert_success(&c.uninstall());
+    assert_success(&c.init());
+    let o = c.init();
+    assert!(!String::from_utf8_lossy(&o.stdout).contains(ADVICE));
+}
+
+// A subagent's rejected call is recorded in its own transcript. Its marker must
+// still never claim the person's identical `!` command.
+#[test]
+fn subagent_rejected_bash_call_is_never_claimed() {
+    let c = setup("claude-subagent-rejected");
+    assert_success(&c.init());
+    fs::write(c.project.join("src/app.ts"), "local edit\n").unwrap();
+    let transcript = c.s.dir.join("session.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut p = payload("pre-bash-subagent.json");
+    p["tool_input"]["command"] = json!("git checkout -- src/app.ts");
+    p["tool_use_id"] = json!("toolu_subagent_rejected");
+    p["transcript_path"] = json!(transcript);
+    p["cwd"] = json!(c.project);
+    assert!(c.hook(&p).stdout.is_empty());
+    let agent =
+        c.s.dir
+            .join("session/subagents/agent-a0fixture0subagent.jsonl");
+    fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    append(
+        &agent,
+        &format!("{}\n", rejected_records("toolu_subagent_rejected")[1]),
+    );
+    person_runs_after_rejection(&c);
+}
+
+#[test]
+fn subagent_stop_clears_its_markers() {
+    let c = setup("claude-subagent-stop");
+    assert_success(&c.init());
+    let mark = |id: &str, agent: Option<&str>, background: bool| {
+        let mut p = payload("pre-bash-subagent.json");
+        p["tool_use_id"] = json!(id);
+        p["cwd"] = json!(c.project);
+        p["transcript_path"] = json!(c.s.dir.join("session.jsonl"));
+        match agent {
+            Some(agent) => p["agent_id"] = json!(agent),
+            None => {
+                p.as_object_mut().unwrap().remove("agent_id");
+            }
+        }
+        if background {
+            p["tool_input"]["run_in_background"] = json!(true);
+        }
+        assert!(c.hook(&p).stdout.is_empty());
+    };
+    mark("toolu_fore", Some("a0fixture0subagent"), false);
+    mark("toolu_back", Some("a0fixture0subagent"), true);
+    mark("toolu_other", Some("a0other"), false);
+    mark("toolu_main", None, false);
+    let stop = json!({
+        "session_id": SESSION,
+        "transcript_path": c.s.dir.join("session.jsonl"),
+        "cwd": c.project,
+        "hook_event_name": "SubagentStop",
+        "agent_id": "a0fixture0subagent",
+        "agent_type": "general-purpose",
+        "agent_transcript_path": c.s.dir.join("session/subagents/agent-a0fixture0subagent.jsonl"),
+        "stop_hook_active": false,
+    });
+    assert!(c.hook(&stop).stdout.is_empty());
+    let left: Vec<String> = c
+        .markers("pending")
+        .iter()
+        .map(|n| n[21..n.len() - 5].to_owned())
+        .collect();
+    let mut left = left;
+    left.sort();
+    assert_eq!(left, ["toolu_back", "toolu_main", "toolu_other"]);
+    let log = fs::read_to_string(c.home.join("logs/hook.log")).unwrap();
+    assert_eq!(
+        log.matches("cleared marker of a subagent that stopped")
+            .count(),
+        1,
+        "{log}"
     );
 }

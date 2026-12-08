@@ -897,6 +897,9 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         "finished"
     } else if active {
         "running"
+    } else if folder.join("claude-call.json").exists() {
+        // A Claude Code file-tool call that could still write.
+        "pending"
     } else {
         "incomplete"
     }
@@ -1035,6 +1038,7 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
         "expired.json",
         "tail-recovery.json",
         "inode-pins.json",
+        "claude-call.json",
     ]
     .into_iter()
     .map(|name| folder.join(name))
@@ -1050,7 +1054,7 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
         }
     }
     // Include a summary version so existing SQLite rows pick up new counting rules.
-    serde_json::to_vec(&(3, stamp)).map_err(io::Error::other)
+    serde_json::to_vec(&(4, stamp)).map_err(io::Error::other)
 }
 pub fn refresh(home: &Path, id: u64) -> Result<Record> {
     prepare(home)?;
