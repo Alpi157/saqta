@@ -34,11 +34,12 @@ Every Bash tool call, a subagent's included, runs under `saqta exec` with your
 automatic rules in [rules.md](rules.md) apply, including exit code 77 after an
 automatic restore. `saqta log` shows the agent's command, not Claude Code's
 wrapper around it. The journal keeps the first 4 KiB of a longer command.
-Commands with a heredoc or an input redirect are not covered yet. See Limits.
 
 Claude Code quotes a command only when it needs quoting, so `ls` or
 `./build.sh` arrives as `eval ls`. Saqta reads such a word only at the fixed end
-of the invocation. This was checked against Claude Code 2.1.337 and 2.1.339.
+of the invocation. It also leaves out `< /dev/null` when a command has its own
+input, such as a heredoc or `< file`. Saqta reads the command at the fixed end
+either way. This was checked against Claude Code 2.1.337 and 2.1.339.
 
 If a Bash call starts but Saqta never saw it as Claude's command, you see one
 line asking for `saqta doctor`. Calls that were denied before they ran, and
@@ -67,7 +68,11 @@ supervised and is journaled as `! <command>`, so `saqta undo` works for it. The
 rules never stop, restore or hold it. Protected settings stay protected.
 
 When Claude Code ends a tool batch, Saqta clears the marker of any call that
-never ran. A command Claude was denied stays yours when you type it with `!`.
+never ran. Claude Code sends no such event when your rejection ends the turn, so
+before matching, Saqta also checks Claude Code's session transcript. A call that
+already has a result (you rejected it, auto mode denied it, or it was stopped
+before it started) is never matched. Typing the same command with `!` keeps it
+yours.
 
 # Uninstall
 
@@ -88,15 +93,11 @@ run supervised as your commands for their whole life. `/exit` with background
 jobs is unmeasured. A plugin hook runs outside Saqta. Run `saqta release` in a
 separate terminal. A `!` release runs inside the session, and Saqta refuses it.
 
-Claude Code 2.1.339 leaves out `< /dev/null` when a command has a heredoc or an
-input redirect, even a quoted `"a < b"`. Saqta doesn't read that shape yet. Such
-a command from Claude runs as yours, without the rules, and you see the one line
-about `saqta doctor` unless it ran in the background. Yours or Claude's, `saqta
-log` shows the whole invocation, and its undo needs `--force`.
-
-If a call is stopped before it starts and Claude Code never ends the batch, its
-marker can stay for up to an hour. A `!` command with exactly the same text in
-that time is treated as Claude's.
+The check for calls that never ran reads only the main session transcript. If a
+subagent's call is rejected and its result is written elsewhere, its marker can
+stay for up to an hour, and a `!` command with exactly the same text in that
+time is treated as Claude's. The check relies on Claude Code's transcript
+records, a `tool_result` with the call's `tool_use_id`, as seen in 2.1.339.
 
 Only `/tmp/claude-<hex>-cwd` has been seen as the cwd file. If Claude Code ever
 writes it elsewhere, Saqta records it like any file, and undo of that command

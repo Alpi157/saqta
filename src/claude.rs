@@ -3,24 +3,28 @@
 //! Claude Code runs every shell command through `CLAUDE_CODE_SHELL_PREFIX` with
 //! one argument: its whole invocation, which contains the agent's command as
 //! `eval '<command>' < /dev/null`, or as `eval <word> < /dev/null` when one
-//! word needs no quoting. The PreToolUse hook leaves a marker with the
-//! agent's command, and the prefix claims it to tell Claude's commands from the
+//! word needs no quoting. A command with its own input, such as a heredoc, has
+//! no ` < /dev/null`. The PreToolUse hook leaves a marker with the agent's
+//! command, and the prefix claims it to tell Claude's commands from the
 //! person's own `!` commands, which fire no hook.
 pub mod hook;
 pub mod install;
 pub mod shell;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     fs, io,
+    io::{Read, Seek},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
 /// Markers older than this are pruned by the hook.
 pub const MARKER_TTL_NS: u64 = 3600 * 1_000_000_000;
 
-/// What Claude Code appends after the command, before its cwd file path.
-const TAIL: &[u8] = b" < /dev/null && pwd -P >| ";
+/// The most transcript text read to see whether a call was answered.
+const TRANSCRIPT_CAP: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Marker {
@@ -28,6 +32,13 @@ pub struct Marker {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Claude Code's session transcript, and its length when the hook ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 pub fn pending_root(home: &Path) -> PathBuf {
@@ -92,39 +103,12 @@ pub fn needle(command: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A command Claude Code passed without quotes: the one word right before its
-/// fixed tail. Reading it off the end works whatever characters Claude Code
-/// leaves unquoted. The word has no whitespace and no quote, so it is never a
-/// piece of a longer or quoted command.
-pub fn bare(invocation: &[u8]) -> Option<&[u8]> {
-    let path = cwd_file(invocation)?;
-    let rest = invocation[..invocation.len() - path.len()].strip_suffix(TAIL)?;
-    let space = rest.iter().rposition(u8::is_ascii_whitespace)?;
-    let (head, word) = rest.split_at(space + 1);
-    let plain = !word.is_empty() && !word.contains(&b'\'') && !word.contains(&b'"');
-    (plain && head.ends_with(b"&& eval ")).then_some(word)
-}
-
-/// True when the invocation runs exactly this command, bare or quoted. The
-/// full needle is compared only where `eval '` starts, so a long command costs
-/// one linear scan, not a quadratic one.
-pub fn matches(invocation: &[u8], command: &str) -> bool {
-    if bare(invocation) == Some(command.as_bytes()) {
-        return true;
-    }
-    let needle = needle(command.as_bytes());
-    let open = &needle[..6];
-    invocation
-        .windows(open.len())
-        .enumerate()
-        .any(|(i, w)| w == open && invocation[i..].starts_with(&needle))
-}
-
-/// The file Claude Code names in its fixed invocation tail,
-/// ` < /dev/null && pwd -P >| /tmp/claude-<hex>-cwd`. Claude Code appends the
-/// tail after the agent's command, so the agent can't produce it. The
-/// shape is strict: anything else is None, and the file is recorded as usual.
-pub fn cwd_file(invocation: &[u8]) -> Option<String> {
+/// Claude Code's fixed end of an invocation: ` && pwd -P >| /tmp/claude-<hex>-cwd`,
+/// with ` < /dev/null` before it unless the command has its own input. Returns
+/// where the eval word ends and the cwd file. Claude Code appends all of this
+/// after the agent's command, so the agent can't produce it. The shape is
+/// strict: anything else is None.
+fn fixed_end(invocation: &[u8]) -> Option<(usize, String)> {
     const PREFIX: &[u8] = b"/tmp/claude-";
     let rest = invocation.strip_suffix(b"-cwd")?;
     let digits = rest
@@ -136,19 +120,67 @@ pub fn cwd_file(invocation: &[u8]) -> Option<String> {
         return None;
     }
     let head = rest[..rest.len() - digits].strip_suffix(PREFIX)?;
-    if !head.ends_with(TAIL) {
-        return None;
-    }
+    let head = head.strip_suffix(b" && pwd -P >| ")?;
+    let end = head.strip_suffix(b" < /dev/null").unwrap_or(head).len();
     let path = &invocation[invocation.len() - (PREFIX.len() + digits + 4)..];
-    String::from_utf8(path.to_vec()).ok()
+    Some((end, String::from_utf8(path.to_vec()).ok()?))
 }
 
-/// The command in an invocation: the bare word at the fixed end, else the last
-/// `eval '...' < /dev/null` with Claude Code's quoting undone. None when
-/// neither parses.
+/// The file Claude Code names in its fixed end. Without one, every file is
+/// recorded as usual.
+pub fn cwd_file(invocation: &[u8]) -> Option<String> {
+    fixed_end(invocation).map(|(_, path)| path)
+}
+
+/// A command Claude Code passed without quotes: the one word that ends its
+/// eval. Reading it off the end works whatever characters Claude Code leaves
+/// unquoted. The word has no whitespace and no quote, so it is never a piece of
+/// a longer or quoted command.
+pub fn bare(invocation: &[u8]) -> Option<&[u8]> {
+    let (end, _) = fixed_end(invocation)?;
+    let rest = &invocation[..end];
+    let space = rest.iter().rposition(u8::is_ascii_whitespace)?;
+    let (head, word) = rest.split_at(space + 1);
+    let plain = !word.is_empty() && !word.contains(&b'\'') && !word.contains(&b'"');
+    (plain && head.ends_with(b"&& eval ")).then_some(word)
+}
+
+/// True when the quoted command is the eval word at the fixed end.
+fn quoted_at_end(invocation: &[u8], command: &[u8]) -> bool {
+    fixed_end(invocation).is_some_and(|(end, _)| {
+        invocation[..end]
+            .strip_suffix(quote(command).as_slice())
+            .is_some_and(|head| head.ends_with(b"&& eval "))
+    })
+}
+
+/// True when the invocation runs exactly this command: bare or quoted at the
+/// fixed end, or anywhere as the full needle. The needle is compared only where
+/// `eval '` starts, so a long command costs one linear scan, not a quadratic one.
+pub fn matches(invocation: &[u8], command: &str) -> bool {
+    if bare(invocation) == Some(command.as_bytes()) || quoted_at_end(invocation, command.as_bytes())
+    {
+        return true;
+    }
+    let needle = needle(command.as_bytes());
+    let open = &needle[..6];
+    invocation
+        .windows(open.len())
+        .enumerate()
+        .any(|(i, w)| w == open && invocation[i..].starts_with(&needle))
+}
+
+/// The command in an invocation: the bare or quoted word at the fixed end, else
+/// the last `eval '...' < /dev/null`. Claude Code's quoting is undone. None
+/// when nothing parses.
 pub fn extract(invocation: &[u8]) -> Option<Vec<u8>> {
     if let Some(word) = bare(invocation) {
         return Some(word.to_vec());
+    }
+    if let Some((end, _)) = fixed_end(invocation)
+        && let Some(command) = quoted_ending_at(invocation, end)
+    {
+        return Some(command);
     }
     const OPEN: &[u8] = b"eval '";
     let starts: Vec<usize> = invocation
@@ -163,7 +195,24 @@ pub fn extract(invocation: &[u8]) -> Option<Vec<u8>> {
         .find_map(|start| unquote_until_redirect(&invocation[start..]))
 }
 
-fn unquote_until_redirect(rest: &[u8]) -> Option<Vec<u8>> {
+/// The command of the leftmost `&& eval '` whose closing quote is the last byte
+/// before `end`.
+fn quoted_ending_at(invocation: &[u8], end: usize) -> Option<Vec<u8>> {
+    const OPEN: &[u8] = b"&& eval '";
+    invocation[..end]
+        .windows(OPEN.len())
+        .enumerate()
+        .filter(|(_, w)| *w == OPEN)
+        .find_map(|(i, _)| {
+            let start = i + OPEN.len();
+            let (command, close) = unquote(&invocation[start..end])?;
+            (start + close + 1 == end).then_some(command)
+        })
+}
+
+/// Undo Claude Code's quoting from just inside an opening quote. Returns the
+/// command and the index of its closing quote.
+fn unquote(rest: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
     loop {
@@ -178,12 +227,83 @@ fn unquote_until_redirect(rest: &[u8]) -> Option<Vec<u8>> {
             i += 5;
             continue;
         }
-        return rest[i + 1..].starts_with(b" < /dev/null").then_some(out);
+        return Some((out, i));
     }
 }
 
-/// Claim the oldest pending marker whose command occurs in the invocation.
-/// Without a session, every session's markers are candidates.
+fn unquote_until_redirect(rest: &[u8]) -> Option<Vec<u8>> {
+    let (out, close) = unquote(rest)?;
+    rest[close + 1..]
+        .starts_with(b" < /dev/null")
+        .then_some(out)
+}
+
+/// True when the transcript already holds a result for the marker's call, so
+/// that call can't be the command starting now. A background call's first
+/// result only says it started, so for one only an error counts. Anything that
+/// can't be read is not an answer.
+fn answered(marker: &Marker) -> bool {
+    let (Some(path), Some(offset)) = (&marker.transcript, marker.offset) else {
+        return false;
+    };
+    let id = marker.tool_use_id.as_str();
+    let Ok(written) = written_since(Path::new(path), offset) else {
+        return false;
+    };
+    // An unparsable line is skipped, not trusted. The first one can be the end
+    // of a record Claude Code was still writing when the hook ran.
+    written.split(|&b| b == b'\n').any(|line| {
+        std::str::from_utf8(line)
+            .ok()
+            .filter(|line| line.contains(id))
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .is_some_and(|record| has_result(&record, id, marker.background))
+    })
+}
+
+fn written_since(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
+    // Non-blocking, so a path that turns out to be a pipe can't stall the command.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let mut written = Vec::new();
+    if file.metadata()?.is_file() {
+        file.seek(io::SeekFrom::Start(offset))?;
+        file.take(TRANSCRIPT_CAP).read_to_end(&mut written)?;
+    }
+    Ok(written)
+}
+
+/// A `tool_result` for this call, at any depth. serde_json limits the depth.
+fn has_result(value: &Value, id: &str, errors_only: bool) -> bool {
+    match value {
+        Value::Object(map) => {
+            let here = value["type"] == "tool_result"
+                && value["tool_use_id"] == id
+                && (!errors_only || value["is_error"] == true);
+            here || map.values().any(|v| has_result(v, id, errors_only))
+        }
+        Value::Array(items) => items.iter().any(|v| has_result(v, id, errors_only)),
+        _ => false,
+    }
+}
+
+/// A marker whose call was answered can never be claimed. Remove it.
+fn drop_answered(marker: &Path) {
+    let what = match fs::remove_file(marker) {
+        Ok(()) => "dropped marker of a call that already has a result".to_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => format!("cannot remove an answered marker ({e})"),
+    };
+    crate::hook::log(&format!(
+        "claude prefix: {what} {}",
+        crate::journal::display(marker)
+    ));
+}
+
+/// Claim the oldest pending marker whose command occurs in the invocation and
+/// whose call has no result yet. Without a session, every session's markers are candidates.
 pub fn claim(home: &Path, session: Option<&str>, invocation: &[u8]) -> io::Result<Option<Marker>> {
     let pending = pending_root(home);
     let sessions = match session {
@@ -225,6 +345,10 @@ pub fn claim(home: &Path, session: Option<&str>, invocation: &[u8]) -> io::Resul
             Err(e) => return Err(e),
         };
         if !matches(invocation, &marker.command) {
+            continue;
+        }
+        if answered(&marker) {
+            drop_answered(&from);
             continue;
         }
         let claimed = claimed_root(home).join(&dir);
@@ -332,9 +456,13 @@ mod tests {
         ] {
             assert_eq!(with(bad), None, "{bad:?}");
         }
+        // Claude Code leaves out ` < /dev/null` when a command has its own input.
+        assert_eq!(
+            cwd_file(b"x && eval 'true' && pwd -P >| /tmp/claude-0d8c-cwd").as_deref(),
+            Some("/tmp/claude-0d8c-cwd")
+        );
         for bad in [
             b"x && eval 'true' < /dev/null && pwd -P > /tmp/claude-0d8c-cwd".as_slice(),
-            b"x && eval 'true' && pwd -P >| /tmp/claude-0d8c-cwd",
             b"x && eval 'true' < /dev/null >| /tmp/claude-0d8c-cwd",
             b"/tmp/claude-0d8c-cwd",
             // The pattern only inside the agent's quoted command.
@@ -343,6 +471,178 @@ mod tests {
         ] {
             assert_eq!(cwd_file(bad), None, "{:?}", String::from_utf8_lossy(bad));
         }
+    }
+
+    // Protects claiming every live shape, with and without ` < /dev/null`.
+    #[test]
+    fn fixed_end_reads_every_live_shape() {
+        let shapes: [(&[u8], &str, &str); 4] = [
+            (
+                include_bytes!("../tests/fixtures/claude-code/bash-invocation-heredoc.txt"),
+                "cat <<'EOF' > heredoc.txt\nhello\nEOF",
+                "/tmp/claude-0e59-cwd",
+            ),
+            (
+                include_bytes!("../tests/fixtures/claude-code/bash-invocation-redirect.txt"),
+                "wc -l < story.txt",
+                "/tmp/claude-74af-cwd",
+            ),
+            (
+                include_bytes!("../tests/fixtures/claude-code/bash-invocation-bare.txt"),
+                "ls",
+                "/tmp/claude-a6cb-cwd",
+            ),
+            (
+                include_bytes!("../tests/fixtures/claude-code/bash-invocation.txt"),
+                r#"printf '%s|' "a b" 'c$d' "e'f" && echo"#,
+                "/tmp/claude-f1a7-cwd",
+            ),
+        ];
+        for (invocation, command, cwd) in shapes {
+            let (end, path) = fixed_end(invocation).unwrap();
+            assert_eq!(path, cwd);
+            let word = if command == "ls" {
+                b"ls".to_vec()
+            } else {
+                quote(command.as_bytes())
+            };
+            assert!(invocation[..end].ends_with(&word), "{command}");
+            assert_eq!(cwd_file(invocation).as_deref(), Some(cwd));
+            assert_eq!(extract(invocation).as_deref(), Some(command.as_bytes()));
+            assert!(matches(invocation, command), "{command}");
+        }
+        let hook = include_bytes!("../tests/fixtures/claude-code/hook-invocation.txt");
+        assert!(fixed_end(hook).is_none());
+    }
+
+    // Protects every claim: a match always means the same command.
+    #[test]
+    fn quoted_matching_never_confuses_two_commands() {
+        const PIECES: [&str; 15] = [
+            "a",
+            "ls",
+            "'",
+            "\"",
+            " ",
+            "<",
+            "<<",
+            "eval ",
+            "&& ",
+            "&& eval '",
+            "'\"'\"'",
+            "\n",
+            "\\",
+            " < /dev/null",
+            " && pwd -P >| /tmp/claude-ab-cwd",
+        ];
+        const TAILS: [&str; 2] = [
+            " < /dev/null && pwd -P >| /tmp/claude-0d8c-cwd",
+            " && pwd -P >| /tmp/claude-0d8c-cwd",
+        ];
+        // xorshift: the same pairs on every run.
+        let mut state = 0x5a97a_u64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let build = |below: &mut dyn FnMut(usize) -> usize| -> String {
+            (0..below(7)).map(|_| PIECES[below(PIECES.len())]).collect()
+        };
+        for pair in 0..60_000 {
+            let ran = build(&mut below);
+            // Half the time, cut the other command out of the one that ran,
+            // where a confusion would hide.
+            let other = if pair % 2 == 0 {
+                build(&mut below)
+            } else {
+                let from = below(ran.len() + 1);
+                let to = from + below(ran.len() - from + 1);
+                ran[from..to].to_owned()
+            };
+            let plain = !ran.is_empty()
+                && !ran
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b == b'\'' || b == b'"');
+            let mut words = vec![quote(ran.as_bytes())];
+            if plain {
+                words.push(ran.clone().into_bytes());
+            }
+            for word in &words {
+                for (tail, end) in TAILS.iter().enumerate() {
+                    let mut invocation = b"source s || true && eval ".to_vec();
+                    invocation.extend_from_slice(word);
+                    invocation.extend_from_slice(end.as_bytes());
+                    if matches(&invocation, &other) {
+                        assert_eq!(other, ran, "tail {tail}");
+                    }
+                    // Claude Code sends a bare word only with ` < /dev/null`.
+                    if tail == 0 || word != ran.as_bytes() {
+                        assert!(matches(&invocation, &ran), "{ran:?} tail {tail}");
+                        assert_eq!(extract(&invocation).as_deref(), Some(ran.as_bytes()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Protects claiming: only a later result for this very call drops a marker.
+    #[test]
+    fn only_a_later_result_for_this_call_answers_it() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/saqta-tests")
+            .join(format!("answered-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let _ = fs::remove_file(&path);
+        let result = |id: &str, error: bool| {
+            format!(
+                "{{\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"is_error\":{error}}}]}}}}\n"
+            )
+        };
+        // An older marker has none of the new fields.
+        let old: Marker =
+            serde_json::from_str(r#"{"tool_use_id":"toolu_a","command":"x"}"#).unwrap();
+        assert!(old.transcript.is_none() && old.offset.is_none() && !old.background);
+        assert!(!answered(&old));
+        let marker = |offset: u64, background: bool| Marker {
+            transcript: Some(path.to_str().unwrap().to_owned()),
+            offset: Some(offset),
+            background,
+            tool_use_id: "toolu_a".into(),
+            command: "x".into(),
+            agent_id: None,
+        };
+        assert!(!answered(&marker(0, false)), "no transcript yet");
+        let call = "{\"type\":\"tool_use\",\"id\":\"toolu_a\"}\n";
+        let mention = "{\"type\":\"text\",\"text\":\"tool_result toolu_a\"}\n";
+        let unanswered = [
+            call,
+            mention,
+            &result("toolu_b", true),
+            "not json toolu_a\n",
+        ]
+        .concat();
+        fs::write(&path, &unanswered).unwrap();
+        assert!(!answered(&marker(0, false)));
+        let running = [unanswered.as_str(), &result("toolu_a", false)].concat();
+        fs::write(&path, &running).unwrap();
+        assert!(answered(&marker(0, false)));
+        assert!(!answered(&marker(0, true)), "background only started");
+        let length = running.len() as u64;
+        assert!(
+            !answered(&marker(length, false)),
+            "written before the marker"
+        );
+        assert!(!answered(&marker(length + 100, false)), "a shorter file");
+        fs::write(&path, [running, result("toolu_a", true)].concat()).unwrap();
+        assert!(answered(&marker(0, true)));
+        let mut folder = marker(0, false);
+        folder.transcript = Some(dir.to_str().unwrap().to_owned());
+        assert!(!answered(&folder));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

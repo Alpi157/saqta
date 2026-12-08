@@ -1,13 +1,14 @@
 //! `saqta hook claude`: Claude Code's exec-form hooks.
 //!
-//! PreToolUse Bash leaves a marker for the shell prefix. PreToolUse on a file
-//! tool denies edits to protected files. PostToolUse and PostToolUseFailure
-//! for Bash, the events that mean the command started, warn about a marker no
-//! prefix claimed. PostToolBatch also lists calls that never ran (denied or
-//! blocked). It removes claimed copies, and silently clears the pending marker
-//! of every foreground call, so a call that never ran can't claim a later
-//! command of the person's. On any error the hook prints nothing, logs to
-//! logs/hook.log and exits 0.
+//! PreToolUse Bash leaves a marker for the shell prefix, noting where the
+//! session transcript ends so the prefix can see a later result. PreToolUse on
+//! a file tool denies edits to protected files. PostToolUse and
+//! PostToolUseFailure for Bash, the events that mean the command started, warn
+//! about a marker no prefix claimed. PostToolBatch also lists calls that never
+//! ran (denied or blocked). It removes claimed copies, and silently clears the
+//! pending marker of every foreground call, so a call that never ran can't claim
+//! a later command of the person's. On any error the hook prints nothing, logs
+//! to logs/hook.log and exits 0.
 use super::{Marker, claimed_root, component, marker_name, marker_tool, pending_root};
 use crate::{
     hook::{log, normalize},
@@ -83,6 +84,9 @@ fn handle(v: &Value) -> Result<Option<Value>> {
 
 /// Leave the agent's command where the shell prefix can claim it.
 fn mark(v: &Value) -> Result<()> {
+    let transcript = v["transcript_path"]
+        .as_str()
+        .filter(|p| Path::new(p).is_absolute());
     let marker = Marker {
         tool_use_id: text(v, "tool_use_id")?.to_owned(),
         command: v["tool_input"]["command"]
@@ -90,6 +94,12 @@ fn mark(v: &Value) -> Result<()> {
             .context("missing tool_input.command")?
             .to_owned(),
         agent_id: v["agent_id"].as_str().map(str::to_owned),
+        transcript: transcript.map(str::to_owned),
+        offset: transcript
+            .and_then(|p| fs::metadata(p).ok())
+            .filter(fs::Metadata::is_file)
+            .map(|m| m.len()),
+        background: background(&v["tool_input"]),
     };
     let home = paths::home()?;
     let dir = pending_root(&home).join(component(text(v, "session_id")?));
