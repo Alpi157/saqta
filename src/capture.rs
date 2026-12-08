@@ -9,6 +9,7 @@ use crate::{
 use context::{
     MissingParent, NotificationResolver, ResolutionRoot, TaskCache, requested_path, resolve,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{CString, OsStr, OsString},
@@ -64,6 +65,44 @@ fn relocated(base: &Path, tail: &Path) -> PathBuf {
         base.to_owned()
     } else {
         base.join(tail)
+    }
+}
+/// The version of one path kept before a tool replaces it, with no effect
+/// journaled yet.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Kept {
+    /// journal::display of the canonical path.
+    pub path: String,
+    /// None when the path did not exist.
+    pub before: Option<State>,
+    /// Name in q/main/<id>/, empty when nothing was copied.
+    pub quarantine: String,
+    /// "copy" when copied.
+    pub kept: String,
+    /// The path exists (or is denied) but no copy was kept.
+    pub failed: bool,
+    /// Why, when failed.
+    pub message: String,
+}
+/// The canonical form of a path whose tail may not exist yet: the deepest
+/// existing ancestor canonicalized, with the missing tail appended.
+fn canonical_target(path: &Path) -> PathBuf {
+    let mut ancestor = path.parent().unwrap_or(Path::new("/"));
+    let mut tail = path.file_name().map(PathBuf::from).unwrap_or_default();
+    loop {
+        match fs::canonicalize(ancestor) {
+            Ok(base) => return crate::hook::normalize(&base.join(&tail)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(name) = ancestor.file_name() {
+                    tail = PathBuf::from(name).join(tail);
+                }
+                match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => return crate::hook::normalize(path),
+                }
+            }
+            Err(_) => return crate::hook::normalize(path),
+        }
     }
 }
 pub struct Resolved {
@@ -355,65 +394,98 @@ impl Capture {
         self.policy.as_ref().is_some_and(|p| self.breaker.fired(p))
     }
 
-    /// Capture exactly one patch-named entry. Patches replace entries, so retain copies.
-    pub fn patch_path(&mut self, path: &Path, update: bool) -> io::Result<()> {
-        let mut ancestor = path.parent().unwrap_or(Path::new("/"));
-        let mut tail = path.file_name().map(PathBuf::from).unwrap_or_default();
-        let normalized = loop {
-            match fs::canonicalize(ancestor) {
-                Ok(base) => break crate::hook::normalize(&base.join(&tail)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if let Some(name) = ancestor.file_name() {
-                        tail = PathBuf::from(name).join(tail);
-                    }
-                    if let Some(parent) = ancestor.parent() {
-                        ancestor = parent;
-                    } else {
-                        break crate::hook::normalize(path);
-                    }
-                }
-                Err(_) => break crate::hook::normalize(path),
-            }
-        };
+    /// Keep the current version of one named entry without journaling an
+    /// effect. Codex's apply_patch and Claude Code's file tools replace
+    /// entries, so this keeps a copy, never a hard link.
+    pub fn keep_file(&mut self, path: &Path) -> Kept {
+        let normalized = canonical_target(path);
         let resolved = resolve(sys::pid() as u32, libc::AT_FDCWD, path.as_os_str(), false);
         let denied = self.denied_path(&normalized, Kind::Delete, false)
             || resolved
                 .as_ref()
                 .is_ok_and(|p| self.denied(p, Kind::Delete));
+        let mut kept = Kept {
+            path: journal::display(&normalized),
+            ..Kept::default()
+        };
+        if denied {
+            kept.failed = true;
+            kept.message = "deny floor: patch path".into();
+            return kept;
+        }
+        let p = match resolved {
+            Ok(p) => p,
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => return kept,
+            Err(err) => {
+                kept.failed = true;
+                kept.message = err.to_string();
+                return kept;
+            }
+        };
+        kept.path = journal::display(&p.path);
+        kept.before = p.state();
+        if p.stat.is_none() {
+            return kept;
+        }
         let mut e = Effect {
             seq: 0,
             time_ns: journal::now(),
             pid: sys::pid() as u32,
-            op: "create".into(),
-            path: journal::display(&normalized),
+            op: "modify".into(),
+            path: kept.path.clone(),
             path2: String::new(),
             quarantine: String::new(),
             flags: 0,
-            note: Detail::default(),
+            note: Detail {
+                before: kept.before.clone(),
+                ..Detail::default()
+            },
         };
-        if denied {
-            e.op = "not protected".into();
-            e.note.message = "deny floor: patch path".into();
-        } else {
-            match resolved {
-                Ok(p) => {
-                    e.path = journal::display(&p.path);
-                    e.note.before = p.state();
-                    if p.stat.is_some() {
-                        e.op = if update { "modify" } else { "delete" }.into();
-                        if let Err(err) = self.keep_copy(&p, &mut e, false) {
-                            e.op = "not protected".into();
-                            e.note.message = err.to_string();
-                        }
-                    }
-                }
-                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
-                Err(err) => {
-                    e.op = "not protected".into();
-                    e.note.message = err.to_string();
-                }
+        match self.keep_copy(&p, &mut e, false) {
+            Ok(()) if e.op != "not protected" => {
+                kept.quarantine = e.quarantine;
+                kept.kept = e.note.kept;
+                kept.before = e.note.before;
+            }
+            Ok(()) => {
+                kept.failed = true;
+                kept.message = e.note.message;
+            }
+            Err(err) => {
+                kept.failed = true;
+                kept.message = err.to_string();
             }
         }
+        kept
+    }
+    /// Capture exactly one patch-named entry. Patches replace entries, so retain copies.
+    pub fn patch_path(&mut self, path: &Path, update: bool) -> io::Result<()> {
+        let kept = self.keep_file(path);
+        let op = if kept.failed {
+            "not protected"
+        } else if kept.before.is_none() {
+            "create"
+        } else if update {
+            "modify"
+        } else {
+            "delete"
+        };
+        let e = Effect {
+            seq: 0,
+            time_ns: journal::now(),
+            pid: sys::pid() as u32,
+            op: op.into(),
+            path: kept.path,
+            path2: String::new(),
+            quarantine: kept.quarantine,
+            flags: 0,
+            note: Detail {
+                before: kept.before,
+                kept: kept.kept,
+                message: kept.message,
+                ..Detail::default()
+            },
+        };
         if e.op == "not protected" {
             crate::hook::log(&e.note.message);
         }

@@ -182,6 +182,7 @@ pub fn status() -> Result<i32> {
         );
     }
     crate::claude::install::status(&home)?;
+    crate::claude::calls::status(&home);
     crate::gc::status(&home)?;
     journal::log(5, false)
 }

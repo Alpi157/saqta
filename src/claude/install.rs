@@ -23,25 +23,29 @@ pub fn script_path(home: &Path) -> PathBuf {
     home.join("bin/claude-shell")
 }
 
-/// The hook groups init adds, by event.
+/// The hook groups init adds, by event. All ten run the same entry.
 fn groups(binary: &str) -> Vec<(&'static str, Value)> {
     let entry = json!({"type":"command","command":binary,"args":["hook","claude"]});
-    vec![
+    let with_matcher = ["PreToolUse", "PostToolUse", "PostToolUseFailure"].map(|event| {
         (
-            "PreToolUse",
+            event,
             json!({"matcher":FILE_MATCHER,"hooks":[entry.clone()]}),
-        ),
-        (
-            "PostToolUse",
-            json!({"matcher":"Bash","hooks":[entry.clone()]}),
-        ),
-        (
-            "PostToolUseFailure",
-            json!({"matcher":"Bash","hooks":[entry.clone()]}),
-        ),
-        ("PostToolBatch", json!({"hooks":[entry]})),
+        )
+    });
+    let without = [
+        "PostToolBatch",
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "SubagentStop",
+        "SessionStart",
+        "SessionEnd",
     ]
+    .map(|event| (event, json!({"hooks":[entry.clone()]})));
+    with_matcher.into_iter().chain(without).collect()
 }
+
+pub const REINSTALL: &str = "run saqta uninstall --claude, then saqta init --claude";
 
 fn utf8<'a>(p: &'a Path, what: &str) -> Result<&'a str> {
     p.to_str().with_context(|| {
@@ -268,6 +272,13 @@ pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
     }
     if rows.iter().any(|r| r.project == key) {
         out.line(format_args!("Already configured {key}"));
+        // Settings are never upgraded in place: uninstall's exact-byte
+        // guarantee depends on the recorded bytes.
+        if check(&home, &project).is_ok_and(|c| c.hooks < c.hooks_expected) {
+            out.line(format_args!(
+                "Its Claude Code hooks are from an older Saqta. Run saqta uninstall --claude, then saqta init --claude."
+            ));
+        }
         next_steps(&mut out);
         return Ok(0);
     }
@@ -572,12 +583,17 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
                 "Claude Code settings",
                 if settings_ok { "ok" } else { "fail" },
                 format!(
-                    "shell prefix {}; exec-form hooks {}/{}; deny rules {}/{}",
+                    "shell prefix {}; exec-form hooks {}/{}; deny rules {}/{}{}",
                     if c.prefix_ok { "set" } else { "missing" },
                     c.hooks,
                     c.hooks_expected,
                     c.rules,
-                    c.rules_expected
+                    c.rules_expected,
+                    if c.hooks < c.hooks_expected {
+                        format!("; {REINSTALL}")
+                    } else {
+                        String::new()
+                    }
                 ),
             );
         }

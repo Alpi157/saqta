@@ -7,6 +7,7 @@
 //! no ` < /dev/null`. The PreToolUse hook leaves a marker with the agent's
 //! command, and the prefix claims it to tell Claude's commands from the
 //! person's own `!` commands, which fire no hook.
+pub mod calls;
 pub mod hook;
 pub mod install;
 pub mod shell;
@@ -39,6 +40,10 @@ pub struct Marker {
     pub offset: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    /// A subagent's transcript length when the hook ran. Absent means read
+    /// it from the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_offset: Option<u64>,
 }
 
 pub fn pending_root(home: &Path) -> PathBuf {
@@ -238,16 +243,43 @@ fn unquote_until_redirect(rest: &[u8]) -> Option<Vec<u8>> {
         .then_some(out)
 }
 
+/// A subagent's own transcript, as Claude Code 2.1.339 lays it out:
+/// `<transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`. None when
+/// the transcript has another shape or the id isn't a plain name.
+pub fn agent_transcript(transcript: &str, agent_id: &str) -> Option<String> {
+    let stem = transcript.strip_suffix(".jsonl")?;
+    (component(agent_id) == agent_id).then(|| format!("{stem}/subagents/agent-{agent_id}.jsonl"))
+}
+
 /// True when the transcript already holds a result for the marker's call, so
-/// that call can't be the command starting now. A background call's first
-/// result only says it started, so for one only an error counts. Anything that
-/// can't be read is not an answer.
+/// that call can't be the command starting now. A subagent's result is in its
+/// own transcript. A background call's first result only says it started, so
+/// for one only an error counts. Anything that can't be read is not an answer.
 fn answered(marker: &Marker) -> bool {
-    let (Some(path), Some(offset)) = (&marker.transcript, marker.offset) else {
-        return false;
-    };
     let id = marker.tool_use_id.as_str();
-    let Ok(written) = written_since(Path::new(path), offset) else {
+    let main = matches!(
+        (&marker.transcript, marker.offset),
+        (Some(path), Some(offset)) if result_since(Path::new(path), offset, id, marker.background)
+    );
+    main || marker
+        .transcript
+        .as_deref()
+        .zip(marker.agent_id.as_deref())
+        .and_then(|(t, a)| agent_transcript(t, a))
+        .is_some_and(|path| {
+            result_since(
+                Path::new(&path),
+                marker.agent_offset.unwrap_or(0),
+                id,
+                marker.background,
+            )
+        })
+}
+
+/// True when a `tool_result` for this call was written to the transcript
+/// after `offset`.
+pub(crate) fn result_since(path: &Path, offset: u64, id: &str, errors_only: bool) -> bool {
+    let Ok(written) = written_since(path, offset) else {
         return false;
     };
     // An unparsable line is skipped, not trusted. The first one can be the end
@@ -257,11 +289,11 @@ fn answered(marker: &Marker) -> bool {
             .ok()
             .filter(|line| line.contains(id))
             .and_then(|line| serde_json::from_str::<Value>(line).ok())
-            .is_some_and(|record| has_result(&record, id, marker.background))
+            .is_some_and(|record| has_result(&record, id, errors_only))
     })
 }
 
-fn written_since(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn written_since(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
     // Non-blocking, so a path that turns out to be a pipe can't stall the command.
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -276,7 +308,7 @@ fn written_since(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
 }
 
 /// A `tool_result` for this call, at any depth. serde_json limits the depth.
-fn has_result(value: &Value, id: &str, errors_only: bool) -> bool {
+pub(crate) fn has_result(value: &Value, id: &str, errors_only: bool) -> bool {
     match value {
         Value::Object(map) => {
             let here = value["type"] == "tool_result"
@@ -613,6 +645,7 @@ mod tests {
             tool_use_id: "toolu_a".into(),
             command: "x".into(),
             agent_id: None,
+            agent_offset: None,
         };
         assert!(!answered(&marker(0, false)), "no transcript yet");
         let call = "{\"type\":\"tool_use\",\"id\":\"toolu_a\"}\n";
@@ -643,6 +676,19 @@ mod tests {
         assert!(!answered(&folder));
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
+    }
+
+    // Protects the subagent transcript check: only the 2.1.339 layout, only
+    // for a plain agent id.
+    #[test]
+    fn agent_transcript_follows_the_live_layout() {
+        assert_eq!(
+            agent_transcript("/t/p/0f1e.jsonl", "a0000000000000001").as_deref(),
+            Some("/t/p/0f1e/subagents/agent-a0000000000000001.jsonl")
+        );
+        assert_eq!(agent_transcript("/t/p/0f1e.json", "a1"), None);
+        assert_eq!(agent_transcript("/t/p/0f1e.jsonl", "../a1"), None);
+        assert_eq!(agent_transcript("/t/p/0f1e.jsonl", ""), None);
     }
 
     #[test]
