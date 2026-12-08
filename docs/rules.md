@@ -125,6 +125,21 @@ In a devcontainer, set `release_without_terminal = true` in the protected user
 config to allow non-terminal stdin. The supervisor ancestry and environment
 marker checks still apply.
 
+A person can also run `saqta dismiss ID` to close an open hold and leave every
+file exactly as it is now. Use it after dealing with the file yourself, or when
+release refuses because a restored path changed again. Dismiss changes no
+files, starts no journal entry, and can't be undone or reversed: the hold stays
+closed. It has the same person checks as release, so an agent can't close a
+hold the person hasn't seen. It refuses while an automatic restore or a release
+is unfinished.
+
+A hold decides how long gc keeps its command. An open hold, or a release in
+progress, keeps its command and held versions. A released hold keeps them
+while the release command is still in the store, because undoing a release
+needs the hold. A dismissed hold ages out with its command under the normal
+retention rules, so an old one goes at the next gc. gc removes the held
+versions in `$SAQTA_HOME/holds/ID/` together with the command.
+
 For a false hold, report the command, the rule message, and a redacted
 `saqta show ID --json`. Include the relevant pattern or threshold and whether
 the discarded bytes were available in Git. The store can contain secrets and

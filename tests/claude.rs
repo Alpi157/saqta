@@ -1713,6 +1713,40 @@ fn person_release_through_claude_code_is_refused() {
     );
 }
 
+#[test]
+// Protects F16: a ! dismiss runs inside the Claude Code session and is refused with the hint.
+fn person_dismiss_through_claude_code_is_refused() {
+    let c = setup("claude-dismiss-person");
+    assert_success(&c.init());
+    fs::write(c.project.join("src/app.ts"), "local edit\n").unwrap();
+    let command = "git --no-optional-locks checkout -- .";
+    c.mark(command, "toolu_01HoldForDismiss");
+    let o = c.tool(command);
+    assert_eq!(o.status.code(), Some(77), "{}", stderr(&o));
+    assert!(stderr(&o).ends_with(RELEASE_LINE), "{}", stderr(&o));
+    let mut dismiss = c.tool_command(b"saqta dismiss 1");
+    dismiss.env("CLAUDECODE", "1");
+    let o = run(dismiss);
+    assert_eq!(o.status.code(), Some(125), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains(
+            "saqta: dismiss must be run by a person in their own terminal. In Claude Code, a ! command runs inside the agent session, so use a separate terminal.\n"
+        ),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(
+        fs::read_to_string(c.project.join("src/app.ts")).unwrap(),
+        "local edit\n"
+    );
+    let status = c.saqta(&["status"]);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("open hold: 1"),
+        "{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
 mod quoting {
     use super::*;
     use proptest::prelude::*;

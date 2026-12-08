@@ -58,7 +58,12 @@ fn main() {
         return;
     }
     let undo = std::env::args_os().nth(1).is_some_and(|s| {
-        s == "undo" || s == "release" || s == "gc" || s == "init" || s == "uninstall"
+        s == "undo"
+            || s == "release"
+            || s == "dismiss"
+            || s == "gc"
+            || s == "init"
+            || s == "uninstall"
     });
     if undo {
         sys::ignore_sigpipe();
@@ -192,6 +197,15 @@ fn main() {
                         .value_parser(clap::value_parser!(u64)),
                 ),
         )
+        .subcommand(
+            clap::Command::new("dismiss")
+                .about("Close a hold and keep your files as they are")
+                .arg(
+                    clap::Arg::new("id")
+                        .required(true)
+                        .value_parser(clap::value_parser!(u64)),
+                ),
+        )
         .subcommand(clap::Command::new("status"))
         .subcommand(
             clap::Command::new("gc")
@@ -280,6 +294,7 @@ fn main() {
             m.get_flag("json"),
         ),
         Some(("release", m)) => hold::release(m.get_one::<u64>("id").copied().unwrap_or(0)),
+        Some(("dismiss", m)) => hold::dismiss(m.get_one::<u64>("id").copied().unwrap_or(0)),
         Some(("undo", m)) => restore::run(
             m.get_one::<u64>("id").copied().unwrap_or(0),
             m.get_flag("dry-run"),

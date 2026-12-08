@@ -326,3 +326,50 @@ r3's temporary replay did not create it. That replay ran at about 10:14, with a 
 - ADR 0030 states the escape claim more narrowly than the prompt: a command can't forge its own result in advance, but a process already running could.
 - `tempfile` is named in AGENTS.md but is not in Cargo.toml, so the unit test makes its own folder under `target/saqta-tests/`.
 - `transcript-rejected.jsonl` is redacted as specified (home path only). It still holds the live run's session, request and message ids and token counts.
+
+## F16: closing a hold
+
+### The problem
+
+1. A hold could stay open forever. Release refuses when a restored path changed again ("changed after automatic restore: X. Hold kept."). That is right, because it must never overwrite newer work. But nothing else closed a hold, so after the person dealt with the file themselves, the hold stayed in `saqta status`. Alpar's store has four such holds: 58, 153, 165 and 173.
+2. Held data never aged out (F8). gc kept any command with `holds/<id>/plan` (`hold::protected`), open or released, and never deleted a hold folder.
+
+### The design and why
+
+- `saqta dismiss ID` (`hold::dismiss`, `src/hold.rs`) closes an open hold and changes no files. It starts no journal entry. Under the command's `undo.lock` it writes `holds/<id>/notice-read` (if missing) and then `holds/<id>/dismissed`. It prints `dismissed hold on command ID: your files stay as they are`. It is a separate verb and not a release flag, because release overwrites files and dismiss doesn't. The two shouldn't be one forgotten flag apart.
+- Who may run it: release's person check moved into `require_person(verb)`. Dismiss refuses with `SAQTA_SUPERVISED`, under a Saqta supervisor ancestor, or without a terminal unless `release_without_terminal = true`. The Claude Code hint is included. Release's message is byte for byte the same.
+- Dismiss refuses a pending automatic restore, an unfinished release, a released or dismissed hold, and a command with no hold, using the same words undo and release use.
+- Retention: `hold::keeps_command` replaces `hold::protected`. No plan: false. Plan without ready: true. Released: true while the release command's folder is in `cmd/` (undoing a release checks `released`); unreadable `released`: true. `release/id` without `released`: true. Otherwise: true for an open hold, false for a dismissed one.
+- When gc collects a command it also removes `holds/<id>` (`gc::remove_hold`): rename to `holds/.collect-<id>`, fsync `holds/`, then delete. The command folder still goes last. A non-dry collection first removes leftover `holds/.collect-*` entries (`gc::remove_tombstones`).
+- The journal: `Record.dismissed`; `"dismissed"` in the log JSON row; `source_stamp` stamps `holds/<id>/dismissed` and its summary version goes from 2 to 3, so cached rows rebuild. The log table and show's first line say `dismissed`. `open_holds` skips dismissed holds. Show prints how to release or dismiss an open hold, and `hold dismissed: the files were left as they were` for a dismissed one.
+- Release's "changed after automatic restore" refusal now ends with " To keep your files as they are and close the hold, run saqta dismiss ID."
+- Docs: `docs/rules.md` "Holds and release", `docs/claude-code.md` Limits, `README.md`. Decision: [0031](../docs/decisions/0031-closing-a-hold.md).
+
+### Tests
+
+| # | Test | What it proves | On main |
+|---|---|---|---|
+| 1 | `dismiss_keeps_files_and_closes_the_hold` | Show names `saqta dismiss 1`; dismiss prints the line; content and inode unchanged; status, log JSON (after a cached read), log table and show JSON all report dismissed; release and a second dismiss then say "no open hold". | FAILED: `show 1` text has no `saqta dismiss 1` (rules.rs:1414) |
+| 2 | `dismiss_closes_a_hold_whose_file_changed_again` | Release's refusal names dismiss; dismiss keeps "newer edit". | FAILED: stderr is `...src/app.ts. Hold kept.` without the new sentence (rules.rs:1453) |
+| 3 | `dismiss_is_refused_outside_a_person_terminal` | No terminal, inside supervision, and supervised with the marker dropped plus the override: all 125 with the exact message; hold still open. | FAILED: `unrecognized subcommand 'dismiss'`, exit 2 |
+| 4 | `supervisor_ancestry_refuses_release_with_a_pty_and_without_the_marker` (extended) | A supervised ancestor with a PTY refuses dismiss too. | FAILED: `unrecognized subcommand 'dismiss'` (rules.rs:499) |
+| 5 | `dismiss_refuses_an_interrupted_release` | Exact incomplete-release message; release then resumes and applies the agent version. | FAILED: `unrecognized subcommand 'dismiss'` |
+| 6 | `dismiss_refuses_an_incomplete_automatic_restore` | Exact "stopped partway" message; after `undo 1 --resume`, dismiss succeeds and both files stay. | FAILED: `unrecognized subcommand 'dismiss'` |
+| 7 | `dismiss_without_a_hold_is_refused` | A command with no hold and a missing id both say "no open hold". | FAILED: `unrecognized subcommand 'dismiss'` |
+| 8 | `gc_collects_a_dismissed_hold_and_its_folder` | `cmd/1` and `holds/1` are gone, `holds/` is empty, the file is unchanged. | FAILED: `unrecognized subcommand 'dismiss'` |
+| 9 | `gc_keeps_a_released_hold_until_its_release_command_is_gone` | First gc removes `cmd/2` and keeps `cmd/1` and `holds/1/released`; second gc removes both. | FAILED at rules.rs:1588, `assertion failed: !store(&s).join("cmd/1").exists()` after the second gc. Every earlier assertion passed. This is F8. |
+| 10 | `gc_keeps_an_open_hold` | gc leaves an open hold, its command and the status line. | Passes. main already kept open holds; this guards the new rule from dropping them. |
+| 11 | `gc_removes_a_leftover_hold_tombstone` | `holds/.collect-7` is removed; no open hold. | FAILED: `assertion failed: !tombstone.exists()` (rules.rs:1620) |
+| 12 | `dismissing_a_background_hold_silences_its_notice` | After dismissing a detached hold, the session's next command prints nothing. | FAILED: `unrecognized subcommand 'dismiss'` |
+| 13 | `person_dismiss_through_claude_code_is_refused` (tests/claude.rs) | A `!` dismiss exits 125 with the message and the hint; the hold stays open. | FAILED: `left: Some(2) right: Some(125)`, `unrecognized subcommand 'dismiss'` |
+
+Evidence run: the tree before any change was copied to `target/main-snapshot`, the new tests/rules.rs and tests/claude.rs were copied in, and the tests ran with their own target directory. Result: rules 1 passed, 11 failed; claude 0 passed, 1 failed. The snapshot and its target directory are deleted. With the change, all 336 tests pass (1 ignored, as before), clippy is clean, and `cargo deny fetch` succeeded. Machine: WSL2, kernel 6.18.58.1-microsoft-standard-WSL2.
+
+### Differences from the prompt
+
+- Leftover tombstones are removed after gc's "undo in progress, collection deferred" check, not before it. A deferred gc changes nothing in the store, which seemed the safer reading. It is still before any collection.
+- `remove_hold` fsyncs `holds/` after the rename, so the rename is on disk before deletion starts. If a tombstone with the same id is already there, it is removed first. `remove_tombstones` also removes a stray `.collect-*` file, not only folders.
+- Show's first line says `dismissed` only when the command is not undone. Show never prints "undone", so an undone, dismissed command shows its status as before. This follows "keep undone ahead of dismissed".
+- Test 12 waits for the supervisor's run marker to go before dismissing. The supervisor holds `undo.lock` a moment after writing `ready`, and dismiss doesn't wait for the lock, so without this the test could fail with "another restore is in progress".
+- Test 1 sets `COLUMNS=120` for the log table so the status column is always shown. Test 4 also checks `dismissed` is false. Test 13 checks the message and hint as one exact string.
+- I did not touch Alpar's real store. To close holds 58, 153, 165 and 173 once this is installed, run `saqta dismiss ID` (or `saqta release ID`) in your own terminal. A dismissed hold's data then goes with its command under normal retention: at the next gc for a command older than 7 days, later for a recent one such as 165 or 173.

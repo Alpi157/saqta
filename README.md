@@ -17,7 +17,8 @@ edits, deleted secrets, and unusually large recursive deletes. It retains the
 agent versions in a hold. An automatic restore exits with code 77 and prints a
 reason and next action on stderr. Use `saqta status` to find open holds and
 `saqta release ID` from a separate terminal, not inside the agent session, to apply the held versions. Release
-is itself undoable. See [rules and configuration](docs/rules.md).
+is itself undoable. `saqta dismiss ID`, also from a separate terminal, closes a
+hold and keeps your files as they are. See [rules and configuration](docs/rules.md).
 
 For Claude Code, run `saqta init --claude` in the project from your own terminal
 and restart Claude Code. See [Claude Code](docs/claude-code.md) and [Codex](docs/codex.md).

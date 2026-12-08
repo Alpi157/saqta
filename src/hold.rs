@@ -51,8 +51,29 @@ pub fn pending(home: &Path, id: u64) -> bool {
     folder.join("plan").exists() && !folder.join("ready").exists()
 }
 
-pub fn protected(home: &Path, id: u64) -> bool {
-    directory(home, id).join("plan").exists()
+/// Whether a hold still needs its command kept by gc. An open hold, a pending
+/// restore and a release in progress keep it. A released hold keeps it while
+/// the release command can still be undone. A dismissed hold does not.
+pub fn keeps_command(home: &Path, id: u64) -> bool {
+    let folder = directory(home, id);
+    if !folder.join("plan").exists() {
+        return false;
+    }
+    if !folder.join("ready").exists() {
+        return true;
+    }
+    if folder.join("released").exists() {
+        // Undoing the release checks that `released` exists, so keep the hold
+        // while the release command is in the store. Unreadable means keep.
+        return read::<u64>(&folder.join("released")).map_or(true, |release| {
+            home.join("cmd").join(release.to_string()).exists()
+        });
+    }
+    folder.join("release/id").exists() || !folder.join("dismissed").exists()
+}
+
+fn closed(folder: &Path) -> bool {
+    folder.join("released").exists() || folder.join("dismissed").exists()
 }
 
 pub fn rule_for(home: &Path, id: u64) -> Result<Option<Rule>> {
@@ -142,7 +163,7 @@ pub fn open_holds(home: &Path) -> Result<Vec<u64>> {
             for entry in entries {
                 let folder = entry?.path();
                 if folder.join("ready").exists()
-                    && !folder.join("released").exists()
+                    && !closed(&folder)
                     && let Some(id) = folder
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -444,12 +465,13 @@ pub fn resume(home: &Path, mut record: Record) -> Result<()> {
     Ok(())
 }
 
-pub fn release(id: u64) -> Result<i32> {
+/// Holds are the person's decision: refuse inside supervision or without a terminal.
+fn require_person(verb: &str) -> Result<()> {
     if std::env::var_os("SAQTA_SUPERVISED").is_some()
         || crate::supervisor::in_ancestry().unwrap_or(true)
         || (!io::stdin().is_terminal() && !crate::rules::release_without_terminal()?)
     {
-        let mut message = "release must be run by a person in their own terminal".to_string();
+        let mut message = format!("{verb} must be run by a person in their own terminal");
         // Claude Code sets CLAUDECODE for every command it starts, ! commands included.
         if std::env::var_os("CLAUDECODE").is_some() {
             message.push_str(
@@ -458,12 +480,56 @@ pub fn release(id: u64) -> Result<i32> {
         }
         bail!(message);
     }
+    Ok(())
+}
+
+/// Closes an open hold and leaves every file as it is. Changes no files and
+/// starts no journal entry. The held versions go when gc collects the command.
+pub fn dismiss(id: u64) -> Result<i32> {
+    require_person("dismiss")?;
+    let home = paths::home()?;
+    let folder = directory(&home, id);
+    let original = home.join("cmd").join(id.to_string());
+    if !original.join("meta").exists() {
+        bail!("command {id} has no open hold");
+    }
+    let lock = journal::private_file(&original.join("undo.lock"))?;
+    sys::flock_exclusive(lock.as_raw_fd(), true).context("another restore is in progress")?;
+    if pending(&home, id) {
+        bail!("an automatic restore stopped partway. Run `saqta undo {id} --resume`");
+    }
+    if !folder.join("ready").exists() || closed(&folder) {
+        bail!("command {id} has no open hold");
+    }
+    if folder.join("release/id").exists() {
+        bail!("release for command {id} is incomplete. Run `saqta release {id}` to resume");
+    }
+    // A background hold's one-time notice must not appear after the person closed it.
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(folder.join("notice-read"))
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).context("could not mark the hold notice as read"),
+    }
+    journal::synced_json_write(&folder.join("dismissed"), &journal::now())?;
+    crate::output::Progress::new(io::stdout()).line(format_args!(
+        "dismissed hold on command {id}: your files stay as they are"
+    ));
+    Ok(0)
+}
+
+pub fn release(id: u64) -> Result<i32> {
+    require_person("release")?;
     let home = paths::home()?;
     let folder = directory(&home, id);
     let original = home.join("cmd").join(id.to_string());
     let lock = journal::private_file(&original.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true).context("another restore is in progress")?;
-    if !folder.join("ready").exists() || folder.join("released").exists() {
+    if !folder.join("ready").exists() || closed(&folder) {
         bail!("command {id} has no open hold");
     }
     let plan: Hold = read(&folder.join("plan"))?;
@@ -479,7 +545,9 @@ pub fn release(id: u64) -> Result<i32> {
     } else {
         for (name, state) in &restored {
             if restore::current_secure(root.as_raw_fd(), &journal::path(name)?)? != *state {
-                bail!("changed after automatic restore: {name}. Hold kept.");
+                bail!(
+                    "changed after automatic restore: {name}. Hold kept. To keep your files as they are and close the hold, run saqta dismiss {id}."
+                );
             }
         }
         let args = [OsString::from("saqta release"), id.to_string().into()];

@@ -90,8 +90,9 @@ configured", so the hooks keep the old path. Run `saqta uninstall --claude`,
 then `saqta init --claude`. If a hook can't write its marker, an agent
 command is treated as yours. MCP stdio servers started through the prefix would
 run supervised as your commands for their whole life. `/exit` with background
-jobs is unmeasured. A plugin hook runs outside Saqta. Run `saqta release` in a
-separate terminal. A `!` release runs inside the session, and Saqta refuses it.
+jobs is unmeasured. A plugin hook runs outside Saqta. Run `saqta release` or
+`saqta dismiss` in a separate terminal. A `!` release or dismiss runs inside the
+session, and Saqta refuses it.
 
 The check for calls that never ran reads only the main session transcript. If a
 subagent's call is rejected and its result is written elsewhere, its marker can

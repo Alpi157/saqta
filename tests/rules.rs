@@ -483,8 +483,24 @@ fn supervisor_ancestry_refuses_release_with_a_pty_and_without_the_marker() {
     ]);
     c.current_dir(&p);
     release_denied(run(c));
+    // The same supervised ancestor also refuses dismiss.
+    let mut c = s.exec(&[
+        "--",
+        "python3",
+        "-c",
+        PTY_LAUNCHER,
+        "drop-marker",
+        BIN,
+        "dismiss",
+        "1",
+    ]);
+    c.current_dir(&p);
+    let o = run(c);
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    assert_eq!(err(&o), DISMISS_DENIAL);
     assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
     assert_eq!(shown(&s, 1)["released"], false);
+    assert_eq!(shown(&s, 1)["dismissed"], false);
 }
 
 #[test]
@@ -1330,4 +1346,304 @@ fn breaker_checks_a_short_git_batch_when_the_tracee_goes_idle() {
     assert!(err(&o).contains("To set changes aside, use: git stash -u"));
     assert!(elapsed < Duration::from_secs(5));
     same_bytes(&paths[1..], b"dirty tracked contents\n");
+}
+
+const DISMISS_DENIAL: &str = "saqta: dismiss must be run by a person in their own terminal\n";
+const DISMISSED: &str = "dismissed hold on command 1: your files stay as they are\n";
+const NO_OPEN_HOLD: &str = "saqta: command 1 has no open hold\n";
+
+// Builds the R2 checkout hold on command 1: src/app.ts keeps "local edit\n".
+fn checkout_hold(name: &str) -> (Sandbox, PathBuf) {
+    let (s, p) = fixture(name);
+    repo(&s, &p);
+    fs::write(p.join("src/app.ts"), "local edit\n").unwrap();
+    held(
+        &script(&s, &p, "git --no-optional-locks checkout -- ."),
+        "[saqta 1] Restored 1 file with uncommitted edits",
+    );
+    (s, p)
+}
+
+fn store(s: &Sandbox) -> PathBuf {
+    PathBuf::from(&s.env[OsStr::new("SAQTA_HOME")])
+}
+
+fn dismiss(s: &Sandbox, id: &str) -> Output {
+    run(s.saqta(&["dismiss", id]))
+}
+
+fn open_hold_listed(s: &Sandbox, id: u64) -> bool {
+    let status = run(s.saqta(&["status"]));
+    assert_success(&status);
+    String::from_utf8_lossy(&status.stdout).contains(&format!("open hold: {id} "))
+}
+
+fn holds_entries(s: &Sandbox) -> Vec<String> {
+    match fs::read_dir(store(s).join("holds")) {
+        Ok(entries) => entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn gc_now(s: &Sandbox) {
+    assert_success(&run(s.saqta(&[
+        "gc",
+        "--older-than",
+        "0s",
+        "--max-size",
+        "0B",
+        "--json",
+    ])));
+}
+
+#[test]
+// Protects F16: dismiss closes an open hold and changes no file, and the log cache follows.
+fn dismiss_keeps_files_and_closes_the_hold() {
+    use std::os::unix::fs::MetadataExt;
+    let (s, p) = checkout_hold("rules-dismiss");
+    enable_release_override(&s);
+    let file = p.join("src/app.ts");
+    let inode = fs::metadata(&file).unwrap().ino();
+    // Read the log once so the cached index row exists before dismissal.
+    assert_success(&run(s.saqta(&["log", "--json"])));
+    let show = run(s.saqta(&["show", "1"]));
+    assert_success(&show);
+    let text = String::from_utf8_lossy(&show.stdout);
+    assert!(text.contains("saqta dismiss 1"), "{text}");
+    let o = dismiss(&s, "1");
+    assert_success(&o);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), DISMISSED);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "local edit\n");
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+    assert!(!open_hold_listed(&s, 1));
+    let log = run(s.saqta(&["log", "--json"]));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&log.stdout).unwrap()[0]["dismissed"],
+        true
+    );
+    let mut table = s.saqta(&["log"]);
+    table.env("COLUMNS", "120");
+    let table = run(table);
+    let row = String::from_utf8_lossy(&table.stdout)
+        .lines()
+        .find(|l| l.trim_start().starts_with("1 "))
+        .map(str::to_owned)
+        .unwrap();
+    assert!(row.contains("dismissed"), "{row}");
+    let shown = shown(&s, 1);
+    assert_eq!(shown["dismissed"], true);
+    assert_eq!(shown["released"], false);
+    for verb in ["release", "dismiss"] {
+        let o = run(s.saqta(&[verb, "1"]));
+        assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+        assert_eq!(err(&o), NO_OPEN_HOLD);
+    }
+}
+
+#[test]
+// Protects F16: a hold whose file changed again can be closed without losing the newer edit.
+fn dismiss_closes_a_hold_whose_file_changed_again() {
+    let (s, p) = checkout_hold("rules-dismiss-changed");
+    enable_release_override(&s);
+    fs::write(p.join("src/app.ts"), "newer edit").unwrap();
+    let o = run(s.saqta(&["release", "1"]));
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    assert!(
+        err(&o).contains(
+            "Hold kept. To keep your files as they are and close the hold, run saqta dismiss 1."
+        ),
+        "{}",
+        err(&o)
+    );
+    let o = dismiss(&s, "1");
+    assert_success(&o);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), DISMISSED);
+    assert_eq!(
+        fs::read_to_string(p.join("src/app.ts")).unwrap(),
+        "newer edit"
+    );
+    assert!(!open_hold_listed(&s, 1));
+}
+
+#[test]
+// Protects F16: an agent can't dismiss a hold; the same person check as release applies.
+fn dismiss_is_refused_outside_a_person_terminal() {
+    let (s, p) = checkout_hold("rules-dismiss-deny");
+    let denied = |o: Output| {
+        assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+        assert_eq!(err(&o), DISMISS_DENIAL);
+    };
+    denied(dismiss(&s, "1"));
+    denied(script(&s, &p, "saqta dismiss 1"));
+    enable_release_override(&s);
+    denied(script(&s, &p, "env -u SAQTA_SUPERVISED saqta dismiss 1"));
+    assert!(open_hold_listed(&s, 1));
+    assert_eq!(shown(&s, 1)["dismissed"], false);
+}
+
+#[test]
+// Protects F16: dismiss never closes a hold whose release is half done.
+fn dismiss_refuses_an_interrupted_release() {
+    let (s, p) = fixture("rules-dismiss-release-resume");
+    fs::write(p.join(".env"), "human").unwrap();
+    held(
+        &script(&s, &p, "echo agent > .env"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    enable_release_override(&s);
+    let mut release = s.saqta(&["release", "1"]);
+    release.env("SAQTA_TEST_ABORT_AFTER", "1");
+    assert_eq!(run(release).status.code(), Some(86));
+    let o = dismiss(&s, "1");
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    assert_eq!(
+        err(&o),
+        "saqta: release for command 1 is incomplete. Run `saqta release 1` to resume\n"
+    );
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "agent\n");
+    assert_eq!(shown(&s, 1)["dismissed"], false);
+}
+
+#[test]
+// Protects F16: dismiss waits for an interrupted automatic restore to finish first.
+fn dismiss_refuses_an_incomplete_automatic_restore() {
+    let (s, p) = fixture("rules-dismiss-pending");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "keep").unwrap();
+    fs::write(p.join("server.key"), "also keep").unwrap();
+    let mut c = s.exec(&["-c", "rm .env server.key"]);
+    c.current_dir(&p).env("SAQTA_TEST_ABORT_AFTER", "1");
+    assert_eq!(run(c).status.code(), Some(125));
+    let o = dismiss(&s, "1");
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    assert_eq!(
+        err(&o),
+        "saqta: an automatic restore stopped partway. Run `saqta undo 1 --resume`\n"
+    );
+    assert_success(&run(s.saqta(&["undo", "1", "--resume"])));
+    let o = dismiss(&s, "1");
+    assert_success(&o);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), DISMISSED);
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
+    assert_eq!(
+        fs::read_to_string(p.join("server.key")).unwrap(),
+        "also keep"
+    );
+}
+
+#[test]
+// Protects F16: dismiss only acts on a real open hold.
+fn dismiss_without_a_hold_is_refused() {
+    let (s, _p) = fixture("rules-dismiss-none");
+    enable_release_override(&s);
+    silent(run(s.exec(&["true"])));
+    let o = dismiss(&s, "1");
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    assert_eq!(err(&o), NO_OPEN_HOLD);
+    let o = dismiss(&s, "42");
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    assert_eq!(err(&o), "saqta: command 42 has no open hold\n");
+}
+
+#[test]
+// Protects F16: a dismissed hold ages out with its command, hold folder included.
+fn gc_collects_a_dismissed_hold_and_its_folder() {
+    let (s, p) = checkout_hold("rules-dismiss-gc");
+    enable_release_override(&s);
+    assert_success(&dismiss(&s, "1"));
+    for _ in 0..4 {
+        silent(run(s.exec(&["true"])));
+    }
+    gc_now(&s);
+    assert!(!store(&s).join("cmd/1").exists());
+    assert!(!store(&s).join("holds/1").exists());
+    assert_eq!(holds_entries(&s), Vec::<String>::new());
+    assert_eq!(
+        fs::read_to_string(p.join("src/app.ts")).unwrap(),
+        "local edit\n"
+    );
+}
+
+#[test]
+// Protects F8: a released hold ages out once its release command is gone, not before.
+fn gc_keeps_a_released_hold_until_its_release_command_is_gone() {
+    let (s, p) = checkout_hold("rules-release-gc");
+    enable_release_override(&s);
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert_eq!(
+        fs::read_to_string(p.join("src/app.ts")).unwrap(),
+        "committed\n"
+    );
+    for _ in 0..4 {
+        silent(run(s.exec(&["true"])));
+    }
+    gc_now(&s);
+    assert!(!store(&s).join("cmd/2").exists());
+    assert!(store(&s).join("cmd/1").exists());
+    assert!(store(&s).join("holds/1/released").exists());
+    gc_now(&s);
+    assert!(!store(&s).join("cmd/1").exists());
+    assert!(!store(&s).join("holds/1").exists());
+    assert_eq!(holds_entries(&s), Vec::<String>::new());
+}
+
+#[test]
+// Protects F16: gc never drops an open hold or its command.
+fn gc_keeps_an_open_hold() {
+    let (s, p) = checkout_hold("rules-open-gc");
+    for _ in 0..4 {
+        silent(run(s.exec(&["true"])));
+    }
+    gc_now(&s);
+    assert!(store(&s).join("cmd/1/meta").exists());
+    assert!(store(&s).join("holds/1/ready").exists());
+    assert!(open_hold_listed(&s, 1));
+    assert_eq!(
+        fs::read_to_string(p.join("src/app.ts")).unwrap(),
+        "local edit\n"
+    );
+}
+
+#[test]
+// Protects F16: gc finishes a hold removal that a crash interrupted.
+fn gc_removes_a_leftover_hold_tombstone() {
+    let (s, _p) = fixture("rules-hold-tombstone");
+    silent(run(s.exec(&["true"])));
+    let tombstone = store(&s).join("holds/.collect-7");
+    fs::create_dir_all(tombstone.join("agent")).unwrap();
+    fs::write(tombstone.join("ready"), "1").unwrap();
+    fs::write(tombstone.join("agent/version-1"), "old").unwrap();
+    assert_success(&run(s.saqta(&["gc", "--json"])));
+    assert!(!tombstone.exists());
+    let status = run(s.saqta(&["status"]));
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("open hold"));
+}
+
+#[test]
+// Protects F16: a dismissed background hold doesn't print its one-time notice later.
+fn dismissing_a_background_hold_silences_its_notice() {
+    let (s, p) = fixture("rules-dismiss-background");
+    fs::write(p.join(".env"), "keep").unwrap();
+    let mut c = s.exec(&[
+        "--session",
+        "server",
+        "-c",
+        "(sleep .15; echo ready > heartbeat; sleep .3; rm .env) </dev/null >/dev/null 2>&1 &",
+    ]);
+    c.current_dir(&p);
+    silent(run(c));
+    let marker = store(&s).join("holds/1/ready");
+    wait_until(Duration::from_secs(5), || marker.exists());
+    // The supervisor holds the undo lock until the hold is sealed; let it exit.
+    wait_until(Duration::from_secs(10), || s.run_markers().is_empty());
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
+    enable_release_override(&s);
+    let o = dismiss(&s, "1");
+    assert_success(&o);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), DISMISSED);
+    silent(run(s.exec(&["--session", "server", "true"])));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
 }
