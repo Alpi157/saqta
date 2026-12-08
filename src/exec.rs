@@ -20,6 +20,10 @@ impl Prepared {
     pub(crate) fn new(args: Vec<OsString>) -> Result<Self> {
         Self::prepare(args, true)
     }
+    /// Run without supervision: the environment passes through unchanged.
+    pub(crate) fn direct(args: Vec<OsString>) -> Result<Self> {
+        Self::prepare(args, false)
+    }
     fn prepare(args: Vec<OsString>, supervised: bool) -> Result<Self> {
         let Some(first) = args.first() else {
             bail!("exec needs a program or -c STRING");
@@ -62,6 +66,9 @@ impl Prepared {
             sys::write(2, b"saqta: cannot resolve command through PATH\n");
             sys::exit(code);
         }
+        // Rust ignores SIGPIPE at startup. Start every command with the
+        // default, as the supervised path does. sigaction is async-signal-safe.
+        sys::default_sigpipe();
         sys::exec(&self.program, &self.argv, &self.shell_argv, &self.env)
     }
 }
@@ -107,6 +114,13 @@ fn filter_mode() -> Option<u8> {
         .lines()
         .find_map(|s| s.strip_prefix("Seccomp:")?.trim().parse().ok())
 }
+/// One supervised command: what `saqta exec` parsed, or what Claude Code's
+/// shell prefix decided.
+pub struct Launch {
+    pub args: Vec<OsString>,
+    pub session: Option<String>,
+    pub origin: crate::journal::Origin,
+}
 pub fn run(m: &clap::ArgMatches) -> Result<i32> {
     let args = if let Some(c) = m.get_one::<OsString>("command") {
         vec![
@@ -121,6 +135,18 @@ pub fn run(m: &clap::ArgMatches) -> Result<i32> {
             .map(|a| a.cloned().collect())
             .unwrap_or_default()
     };
+    supervise(Launch {
+        args,
+        session: m.get_one::<String>("session").cloned(),
+        origin: Default::default(),
+    })
+}
+pub fn supervise(launch: Launch) -> Result<i32> {
+    let Launch {
+        args,
+        session,
+        origin,
+    } = launch;
     let p = Prepared::new(args.clone())?;
     if is_supervised() {
         p.execute();
@@ -138,7 +164,7 @@ pub fn run(m: &clap::ArgMatches) -> Result<i32> {
                 let mut message = b"[saqta] not protected here: ".to_vec();
                 message.extend_from_slice(location.as_bytes());
                 message.extend_from_slice(
-                    b" is read-only (run `saqta init --codex` in this project)\n",
+                    b" is read-only (inside Codex, run `saqta init --codex` in this project; elsewhere, make it writable)\n",
                 );
                 sys::write(2, &message);
                 p.execute();
@@ -156,7 +182,7 @@ pub fn run(m: &clap::ArgMatches) -> Result<i32> {
             fallback(&p, strict, &reason);
         }
     };
-    let session = m.get_one::<String>("session").cloned().unwrap_or_default();
+    let session = session.unwrap_or_default();
     if !session.is_empty() {
         crate::hold::notices(&home, &session);
     }
@@ -204,6 +230,7 @@ pub fn run(m: &clap::ArgMatches) -> Result<i32> {
         log_fd.to_string().into(),
         home.into_os_string(),
         session.into(),
+        serde_json::to_string(&origin)?.into(),
     ];
     launch.extend(args);
     let supervisor = Prepared::prepare(launch, false)?;

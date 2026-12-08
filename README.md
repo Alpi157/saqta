@@ -16,8 +16,11 @@ By default Saqta restores high-confidence damage such as discarded uncommitted
 edits, deleted secrets, and unusually large recursive deletes. It retains the
 agent versions in a hold. An automatic restore exits with code 77 and prints a
 reason and next action on stderr. Use `saqta status` to find open holds and
-`saqta release ID` from your own terminal to apply the held versions. Release
+`saqta release ID` from a separate terminal, not inside the agent session, to apply the held versions. Release
 is itself undoable. See [rules and configuration](docs/rules.md).
+
+For Claude Code, run `saqta init --claude` in the project from your own terminal
+and restart Claude Code. See [Claude Code](docs/claude-code.md) and [Codex](docs/codex.md).
 
 Undo runs in your own terminal. It refuses while a command's background tree is running, after a previous undo, or when a touched path has changed since the command. `saqta undo 1 --force` restores despite newer paths and keeps displaced entries under the printed undo folder with a recovery map. `--dry-run` lists conflicts and the proposed changes. A refreshed `.git/index` or `.git/worktrees/*/index` never blocks undo: Saqta keeps the newer index and restores the matching pre-command index. Existing M2 journals need no migration. `log` shows local time and duration; `log` and `show` also accept `--json` with raw nanoseconds.
 

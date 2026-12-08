@@ -66,16 +66,6 @@ fn relocated(base: &Path, tail: &Path) -> PathBuf {
         base.join(tail)
     }
 }
-fn agent_setting(path: &Path) -> bool {
-    let Some(name) = path.file_name().map(OsStr::as_bytes) else {
-        return false;
-    };
-    match path.parent().and_then(Path::file_name).map(OsStr::as_bytes) {
-        Some(b".codex") => matches!(name, b"config.toml" | b"hooks.json"),
-        Some(b".claude") => name.starts_with(b"settings") && name.ends_with(b".json"),
-        _ => false,
-    }
-}
 pub struct Resolved {
     pub parent: Rc<OwnedFd>,
     pub name: CString,
@@ -292,9 +282,7 @@ struct Pending {
 pub struct Capture {
     pub journal: Journal,
     qfd: OwnedFd,
-    deny_roots: Vec<PathBuf>,
-    settings_roots: Vec<PathBuf>,
-    registry_unreadable: bool,
+    protected: crate::paths::Protected,
     pub policy: Option<Policy>,
     pub prior_created: std::collections::HashSet<crate::classify::Birth>,
     pub(crate) breaker: Breaker,
@@ -325,18 +313,7 @@ impl Capture {
             0,
         )?;
         let home = fs::canonicalize(&journal.home)?;
-        let (projects, registry_unreadable) = match crate::codex::registered_projects(&home) {
-            Ok(projects) => (projects, false),
-            Err(_) => (Vec::new(), true),
-        };
-        let settings_roots = projects
-            .into_iter()
-            .chain(crate::paths::user_home())
-            .flat_map(|root| {
-                let canonical = fs::canonicalize(&root).ok().filter(|p| *p != root);
-                std::iter::once(root).chain(canonical)
-            })
-            .collect();
+        let protected = crate::paths::Protected::load(&home);
         let max_copy = match std::env::var("SAQTA_MAX_COPY") {
             Ok(s) => s.parse().map_err(io::Error::other)?,
             Err(_) => DEFAULT_MAX_COPY,
@@ -344,11 +321,7 @@ impl Capture {
         Ok(Self {
             journal,
             qfd,
-            deny_roots: std::iter::once(home)
-                .chain(crate::paths::protected_configs())
-                .collect(),
-            settings_roots,
-            registry_unreadable,
+            protected,
             policy: None,
             prior_created: Default::default(),
             breaker: Breaker::default(),
@@ -669,26 +642,7 @@ impl Capture {
     fn denied_path(&self, path: &Path, kind: Kind, directory: bool) -> bool {
         let moves_directory =
             directory && matches!(kind, Kind::Rmdir | Kind::Rename | Kind::Exchange);
-        if self
-            .deny_roots
-            .iter()
-            .any(|root| path.starts_with(root) || (moves_directory && root.starts_with(path)))
-        {
-            return true;
-        }
-        if self.settings_roots.iter().any(|root| {
-            if moves_directory && root.starts_with(path) {
-                return true;
-            }
-            path.strip_prefix(root).is_ok_and(|p| {
-                p == Path::new(".codex")
-                    || p == Path::new(".claude")
-                    || (p.components().count() == 2 && agent_setting(p))
-            })
-        }) {
-            return true;
-        }
-        self.registry_unreadable && agent_setting(path)
+        self.protected.denies(path, moves_directory)
     }
     fn effect(
         &self,
@@ -819,6 +773,11 @@ impl Capture {
                         effects.push(e);
                     }
                 } else if c.flags & libc::O_CREAT as u64 != 0 {
+                    // Claude Code's own cwd file, created by its invocation tail.
+                    // A file that didn't exist has no old version to keep.
+                    if self.journal.meta.cwd_file.as_deref() == Some(&journal::display(&p.path)) {
+                        return Ok(());
+                    }
                     effects.push(self.effect(n, "create", p, None, c.flags));
                 }
             }
@@ -1496,12 +1455,20 @@ impl Capture {
     pub fn background(&self) -> anyhow::Result<Self> {
         let cwd = journal::path(&self.journal.meta.cwd)?;
         let label = format!("background of command {}", self.journal.meta.id);
-        let j = Journal::start_session(
+        let meta = &self.journal.meta;
+        let j = Journal::start_origin(
             self.journal.home.clone(),
             &[label.into()],
             &cwd,
             -1,
-            self.journal.meta.session.clone(),
+            meta.session.clone(),
+            journal::Origin {
+                command: None,
+                origin: meta.origin.clone(),
+                tool_use_id: meta.tool_use_id.clone(),
+                agent_id: meta.agent_id.clone(),
+                cwd_file: meta.cwd_file.clone(),
+            },
         )?;
         let mut next = Self::new(j)?;
         next.policy = self.policy.clone();

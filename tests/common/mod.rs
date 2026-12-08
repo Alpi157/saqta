@@ -86,6 +86,9 @@ impl Sandbox {
         ] {
             env.remove(OsStr::new(key));
         }
+        // A suite started from inside Claude Code inherits CLAUDECODE and
+        // CLAUDE_* variables. Tests set only the ones they need, as CI would.
+        env.retain(|key, _| !key.as_bytes().starts_with(b"CLAUDE"));
         // Enable diagnostics for the whole fixture, including direct commands,
         // so tests of environment preservation still compare identical inputs.
         env.insert("SAQTA_DEBUG".into(), "1".into());

@@ -69,6 +69,14 @@ session ID each command has its own scope. A background job can outlive the
 wrapper. A rule that fires after the wrapper returns is reported by the next
 `saqta exec` in the same session after the job has been restored.
 
+## Your own commands in Claude Code
+
+A command a person types with `!` in Claude Code fires no hook, so it has no
+agent marker. Saqta captures and journals it as `! <command>` and keeps R0, so
+it can't change protected settings. R1 through R7 never stop, restore or hold
+it, and its new files don't count as agent-created for R4. Use `saqta undo ID`
+from your own terminal to reverse it. See [Claude Code](claude-code.md).
+
 ## Configuration
 
 User defaults live in `~/.config/saqta/config.toml`. A `.saqta.toml` at the
@@ -102,7 +110,9 @@ restore stops partway, resume it with `saqta undo ID --resume`. A later
 `saqta undo ID` reverses the original command's remaining effects.
 
 A person can run `saqta release ID` from their own terminal to apply the held
-versions. Release refuses when a restored path changed again and retains both
+versions. That means a separate terminal, not one inside an agent session: in
+Claude Code, a `!` command runs inside the session and release refuses it. The
+hold message names that place, because the agent passes it on. Release refuses when a restored path changed again and retains both
 versions. It prints a new command ID that can be undone. Rerun the same release
 command to resume an interrupted release.
 
