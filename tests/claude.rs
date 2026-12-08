@@ -19,6 +19,8 @@ use std::{
 };
 
 const SESSION: &str = "5e55107e-0000-4000-8000-00000000c1a0";
+// The call rejected in the live run, as transcript-rejected.jsonl records it.
+const REJECTED_ID: &str = "toolu_01BVYfRtcFnxQvYQrEYbVNgF";
 const FIXTURE_COMMAND: &str = r#"printf '%s|' "a b" 'c$d' "e'f" && echo"#;
 const FIXTURE_CWD_FILE: &str = "/tmp/claude-f1a7-cwd";
 const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Saqta protects this file. A person can change it from their own terminal, for example with saqta uninstall --claude."}}"#;
@@ -114,6 +116,25 @@ fn tmp_is_tmpfs() -> bool {
         .map_or(true, |o| {
             String::from_utf8_lossy(&o.stdout).trim() == "tmpfs"
         })
+}
+
+// The live run's records around a rejected call, renamed to `id`: its
+// tool_use, the rejection, the interrupt note and the person's ! command.
+fn rejected_records(id: &str) -> Vec<String> {
+    String::from_utf8(fixture("transcript-rejected.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| line.replace(REJECTED_ID, id))
+        .collect()
+}
+
+fn append(path: &Path, text: &str) {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(text.as_bytes()).unwrap();
 }
 
 struct Claude {
@@ -233,6 +254,40 @@ impl Claude {
             .env("CLAUDE_CODE_SESSION_ID", SESSION);
         run(c)
     }
+    // A command with its own input, as Claude Code sends it: quoted, with no
+    // ` < /dev/null`. Built from the live run's heredoc and redirect.
+    fn tool_own_input(&self, command: &str, cwd: &CwdFile) -> Output {
+        assert!(
+            command.contains('<'),
+            "Claude Code adds < /dev/null to {command:?}"
+        );
+        let (name, original, original_cwd) = if command.contains("<<") {
+            (
+                "bash-invocation-heredoc.txt",
+                "cat <<'EOF' > heredoc.txt\nhello\nEOF",
+                "/tmp/claude-0e59-cwd",
+            )
+        } else {
+            (
+                "bash-invocation-redirect.txt",
+                "wc -l < story.txt",
+                "/tmp/claude-74af-cwd",
+            )
+        };
+        let segment = |command: &str| {
+            let mut out = b"&& eval ".to_vec();
+            out.extend(claude_quote(command.as_bytes()));
+            out.extend_from_slice(b" && pwd");
+            out
+        };
+        let base = replace_once(&fixture(name), &segment(original), &segment(command));
+        let invocation = replace_once(&base, original_cwd.as_bytes(), cwd.text().as_bytes());
+        let mut c = self.s.command(self.script());
+        c.arg(OsString::from_vec(invocation))
+            .current_dir(&self.project)
+            .env("CLAUDE_CODE_SESSION_ID", SESSION);
+        run(c)
+    }
     fn hook(&self, payload: &Value) -> Output {
         self.hook_bytes(&serde_json::to_vec(payload).unwrap())
     }
@@ -259,6 +314,28 @@ impl Claude {
         p["tool_use_id"] = json!(tool_use_id);
         p["cwd"] = json!(self.project);
         assert!(self.hook(&p).stdout.is_empty());
+    }
+    // PreToolUse for a Bash call that names `transcript` as its session record.
+    fn mark_in(&self, command: &str, tool_use_id: &str, transcript: &Path, background: bool) {
+        let mut p = payload("pre-bash.json");
+        p["tool_input"]["command"] = json!(command);
+        if background {
+            p["tool_input"]["run_in_background"] = json!(true);
+        }
+        p["tool_use_id"] = json!(tool_use_id);
+        p["transcript_path"] = json!(transcript);
+        p["cwd"] = json!(self.project);
+        assert!(self.hook(&p).stdout.is_empty());
+    }
+    // A transcript holding the call, then its PreToolUse.
+    fn start_call(&self, command: &str, tool_use_id: &str, background: bool) -> PathBuf {
+        let transcript = self.s.dir.join("transcript.jsonl");
+        append(
+            &transcript,
+            &format!("{}\n", rejected_records(tool_use_id)[0]),
+        );
+        self.mark_in(command, tool_use_id, &transcript, background);
+        transcript
     }
     fn markers(&self, kind: &str) -> Vec<String> {
         let mut names: Vec<String> =
@@ -941,6 +1018,190 @@ fn background_marker_survives_the_batch() {
     assert_eq!(meta["tool_use_id"], "toolu_01LateBackground");
 }
 
+// Protects the rules for heredoc commands, which arrive without < /dev/null.
+#[test]
+fn heredoc_agent_command_gets_the_rules() {
+    let c = setup("claude-heredoc-agent");
+    assert_success(&c.init());
+    fs::write(c.project.join("src/app.ts"), "local edit\n").unwrap();
+    let command = "cat <<'EOF' >/dev/null\nreset\nEOF\ngit checkout -- src/app.ts";
+    c.mark(command, "toolu_01Heredoc");
+    let cwd = CwdFile::new();
+    let o = c.tool_own_input(command, &cwd);
+    assert_eq!(o.status.code(), Some(77), "{}", stderr(&o));
+    assert_eq!(
+        fs::read_to_string(c.project.join("src/app.ts")).unwrap(),
+        "local edit\n"
+    );
+    let meta = &shown(&c.s, 1)["meta"];
+    assert_eq!(meta["origin"], "claude");
+    assert_eq!(meta["tool_use_id"], "toolu_01Heredoc");
+    let mut post = payload("post-bash.json");
+    post["tool_use_id"] = json!("toolu_01Heredoc");
+    assert!(c.hook(&post).stdout.is_empty());
+}
+
+// Protects redirect commands: claimed, and their cwd file is not recorded.
+#[test]
+fn redirect_agent_command_is_claimed() {
+    let c = setup("claude-redirect-agent");
+    assert_success(&c.init());
+    let command = "wc -l < src/app.ts";
+    c.mark(command, "toolu_01Redirect");
+    let cwd = CwdFile::new();
+    let o = c.tool_own_input(command, &cwd);
+    assert_success(&o);
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "1");
+    assert_eq!(shown(&c.s, 1)["meta"]["origin"], "claude");
+    assert_eq!(c.log()[0]["counts"]["created"], 0);
+}
+
+// Protects the person's heredoc: shown as typed, and undo doesn't refuse.
+#[test]
+fn heredoc_person_command_displays_and_undoes() {
+    let c = setup("claude-heredoc-person");
+    assert_success(&c.init());
+    let command = "cat <<'EOF' > note.txt\nhello\nEOF";
+    let cwd = CwdFile::new();
+    assert_success(&c.tool_own_input(command, &cwd));
+    assert_eq!(
+        fs::read_to_string(c.project.join("note.txt")).unwrap(),
+        "hello\n"
+    );
+    // Claude Code reads the file, then removes it.
+    cwd.remove();
+    assert_eq!(
+        c.log()[0]["command"],
+        encoded_path(Path::new(&format!("! {command}")))
+    );
+    let o = undo(&c.s, 1);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!c.project.join("note.txt").exists());
+}
+
+// A rejected call ends the turn with no PostToolBatch. The person then types
+// the same command, which must stay theirs.
+fn person_runs_after_rejection(c: &Claude) {
+    let command = "git checkout -- src/app.ts";
+    let o = c.tool(command);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(c.log()[0]["command"], format!("! {command}"));
+    assert_eq!(shown(&c.s, 1)["meta"]["origin"], "person");
+    assert!(c.markers("pending").is_empty());
+    assert_eq!(
+        fs::read_to_string(c.project.join("src/app.ts")).unwrap(),
+        "committed\n"
+    );
+    assert_success(&undo(&c.s, 1));
+    assert_eq!(
+        fs::read_to_string(c.project.join("src/app.ts")).unwrap(),
+        "local edit\n"
+    );
+    let log = fs::read_to_string(c.home.join("logs/hook.log")).unwrap();
+    assert!(log.contains("already has a result"), "{log}");
+}
+
+// Protects the person's own command after they rejected the same one.
+#[test]
+fn rejected_call_cannot_make_a_person_command_held() {
+    let c = setup("claude-rejected");
+    assert_success(&c.init());
+    fs::write(c.project.join("src/app.ts"), "local edit\n").unwrap();
+    let transcript = c.start_call("git checkout -- src/app.ts", "toolu_rejected", false);
+    for record in &rejected_records("toolu_rejected")[1..] {
+        append(&transcript, &format!("{record}\n"));
+    }
+    person_runs_after_rejection(&c);
+}
+
+// Protects the same when the hook read the transcript in the middle of a write.
+#[test]
+fn partial_transcript_line_does_not_hide_a_rejection() {
+    let c = setup("claude-rejected-partial");
+    assert_success(&c.init());
+    fs::write(c.project.join("src/app.ts"), "local edit\n").unwrap();
+    let records = rejected_records("toolu_partial");
+    let (written, rest) = records[0].split_at(records[0].find("toolu_partial").unwrap());
+    let transcript = c.s.dir.join("transcript.jsonl");
+    append(&transcript, written);
+    c.mark_in(
+        "git checkout -- src/app.ts",
+        "toolu_partial",
+        &transcript,
+        false,
+    );
+    append(&transcript, &format!("{rest}\n{}\n", records[1]));
+    person_runs_after_rejection(&c);
+}
+
+// Protects the rules for an approved call, which has no result while it runs.
+#[test]
+fn approved_call_with_a_transcript_is_claimed() {
+    let c = setup("claude-approved");
+    assert_success(&c.init());
+    fs::write(c.project.join("src/app.ts"), "local edit\n").unwrap();
+    let command = "git checkout -- src/app.ts";
+    c.start_call(command, "toolu_approved", false);
+    let o = c.tool(command);
+    assert_eq!(o.status.code(), Some(77), "{}", stderr(&o));
+    let meta = &shown(&c.s, 1)["meta"];
+    assert_eq!(meta["origin"], "claude");
+    assert_eq!(meta["tool_use_id"], "toolu_approved");
+}
+
+// Protects a background command: its first result only says it started.
+#[test]
+fn background_call_with_its_running_result_is_claimed() {
+    let c = setup("claude-background-running");
+    assert_success(&c.init());
+    let command = "echo started late";
+    let transcript = c.start_call(command, "toolu_running", true);
+    let mut record: Value = serde_json::from_str(&rejected_records("toolu_running")[1]).unwrap();
+    for denial in ["toolUseResult", "toolDenialKind", "toolDenialBeforeRun"] {
+        record.as_object_mut().unwrap().remove(denial);
+    }
+    let result = &mut record["message"]["content"][0];
+    result["is_error"] = json!(false);
+    result["content"] = json!("Command running in background with ID: b1");
+    append(&transcript, &format!("{record}\n"));
+    assert_success(&c.tool(command));
+    let meta = &shown(&c.s, 1)["meta"];
+    assert_eq!(meta["origin"], "claude");
+    assert_eq!(meta["tool_use_id"], "toolu_running");
+}
+
+// Protects the person's command after a background call was rejected.
+#[test]
+fn rejected_background_call_cannot_make_a_person_command_held() {
+    let c = setup("claude-background-rejected");
+    assert_success(&c.init());
+    let command = "echo never started";
+    let transcript = c.start_call(command, "toolu_bg_rejected", true);
+    append(
+        &transcript,
+        &format!("{}\n", rejected_records("toolu_bg_rejected")[1]),
+    );
+    assert_success(&c.tool(command));
+    assert_eq!(shown(&c.s, 1)["meta"]["origin"], "person");
+    assert!(c.markers("pending").is_empty());
+}
+
+// Protects the rules when the transcript can't be read: claim as before.
+#[test]
+fn missing_transcript_claims_as_before() {
+    let c = setup("claude-no-transcript");
+    assert_success(&c.init());
+    let command = "echo no transcript";
+    c.mark_in(
+        command,
+        "toolu_no_file",
+        &c.s.dir.join("no-such.jsonl"),
+        false,
+    );
+    assert_success(&c.tool(command));
+    assert_eq!(shown(&c.s, 1)["meta"]["tool_use_id"], "toolu_no_file");
+}
+
 #[test]
 fn background_call_keeps_its_marker() {
     let c = setup("claude-background");
@@ -1018,7 +1279,12 @@ fn percent_tab_and_heredoc_commands_display_and_encode() {
         if agent {
             c.mark(command, &format!("toolu_01Percent{i}"));
         }
-        let o = c.tool(command);
+        // Claude Code sends a heredoc without ` < /dev/null`.
+        let o = if command == heredoc {
+            c.tool_own_input(command, &CwdFile::new())
+        } else {
+            c.tool(command)
+        };
         assert_success(&o);
         let text = if agent {
             command.to_owned()

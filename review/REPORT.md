@@ -256,3 +256,73 @@ So `matches`, `extract` and `cwd_file` all miss this shape, and r2's undo fix do
 - I added the heredoc gap to docs/claude-code.md (Limits, and one line under "What is protected") and to ADR 0029, because the docs would otherwise promise rules these commands don't get.
 - ADR 0028's Context line no longer shows the command in quotes.
 - I probed the wrapper in this session, which the prompt didn't ask for. It only read my own shells' command lines.
+
+## Follow-up r4
+
+The r3 live run (Claude Code 2.1.339, default permission mode) confirmed the bare-word fix (journal 169) and showed that a background call has the usual shape (172). It also showed two problems. Both are fixed on top of the local commit "claude: run Claude Code commands under Saqta". Nothing new is committed. This replaces r3's "Found, not fixed" section and its first two open items.
+
+### Finding 1: heredoc and redirect commands got no rules
+
+Journal 170 (a heredoc) and 171 (`wc -l < story.txt`) ran as person commands. The tripwire fired and the cwd file was recorded. Claude Code leaves out ` < /dev/null` when a command has its own input. Everything else is unchanged.
+
+Fix: one parser, `claude::fixed_end`, reads `&& pwd -P >| /tmp/claude-<hex>-cwd` with or without ` < /dev/null` before it. `cwd_file` and `bare` use it. `matches` also accepts `&& eval ` plus `quote(command)` ending exactly there. `extract` reads the quoted command that closes there (`quoted_ending_at`, `unquote`). The old quoted search is unchanged. This is safe because Claude Code appends everything after the closing quote, and inside quotes every `'` is `'"'"'`.
+
+### Finding 2: a rejected call could get the person's own command held
+
+Journal 173: Claude asked to run `git checkout -- story.txt`, Alpar rejected the prompt, then typed the same command with `!`. It claimed the rejected call's marker and was held. hook.log has no "cleared marker" line, because a rejection ends the turn and PostToolBatch never fires. The transcript did record the rejection, as a `tool_result` with `is_error` true, 21 seconds before the `!` command.
+
+Fix: `mark` stores the transcript path, its length and the background flag in the marker. Before claiming, `claim` calls `answered`, which reads what was written since and looks for a `tool_result` with the call's id (`has_result`). An answered marker is removed and logged, and the next one is tried. A background call counts only an error result. r3's PostToolBatch clearing is unchanged.
+
+### Two expectations that were wrong
+
+- `cwd_file_shape_is_strict` rejected `x && eval 'true' && pwd -P >| /tmp/claude-0d8c-cwd`. That was written in r2, before this shape had been seen. It is Claude Code's real shape for a command with its own input, so it moved to the accepted cases. Every other rejected case stays.
+- `percent_tab_and_heredoc_commands_display_and_encode` built its heredoc with ` < /dev/null`, which Claude Code never sends. It now uses the live shape. Its assertions are unchanged.
+
+### Tests
+
+| Test | What it proves | On r3 |
+|---|---|---|
+| `claude::tests::fixed_end_reads_every_live_shape` (unit, new) | The heredoc, redirect, bare and quoted fixtures parse, extract their command and match it. The hook fixture has no fixed end. | Unit tests were not run on r3. They use new functions. |
+| `claude::tests::quoted_matching_never_confuses_two_commands` (unit, new) | 60,000 seeded pairs, both tails: a match means the same command, and each command matches and extracts from its own invocation. 0.46 s. | Not run. |
+| `claude::tests::only_a_later_result_for_this_call_answers_it` (unit, new) | Another id, a text mention, an earlier or missing result and an unreadable file don't answer. Old markers parse. | Not run. |
+| `cwd_file_shape_is_strict` (changed) | See above. | Not run. |
+| `heredoc_agent_command_gets_the_rules` (new) | Held, edit restored, claimed, PostToolUse silent. | FAILED: `left: Some(0) right: Some(77)` |
+| `redirect_agent_command_is_claimed` (new) | Claimed, and 0 created files. | FAILED: `left: "person" right: "claude"` |
+| `heredoc_person_command_displays_and_undoes` (new) | Logged as `! cat <<'EOF' ...`, undo exits 0. | FAILED: log shows `! source /home/user/.claude/shell-snapshots/...` |
+| `rejected_call_cannot_make_a_person_command_held` (new) | With no batch, the person's command runs, is theirs and can be undone. | FAILED: `[saqta 1] Restored 1 file ...` `left: Some(77) right: Some(0)` |
+| `partial_transcript_line_does_not_hide_a_rejection` (new) | The same when the marker's offset lands in the middle of a record. | FAILED: `left: Some(77)` |
+| `approved_call_with_a_transcript_is_claimed` (new) | No result yet: held, claimed. | Passes. Guards against dropping too much. |
+| `background_call_with_its_running_result_is_claimed` (new) | A "running" result doesn't drop the marker. | Passes. Same guard. |
+| `rejected_background_call_cannot_make_a_person_command_held` (new) | A background error result does. | FAILED: `left: "claude" right: "person"` |
+| `missing_transcript_claims_as_before` (new) | No transcript: claimed. | Passes. Same guard. |
+| `percent_tab_and_heredoc_commands_display_and_encode` (changed) | See above. | FAILED: `left: 1` pending marker, expected 0. |
+
+r3 run of the copied tests/claude.rs: 35 passed, 7 failed. The snapshot and its target folder are deleted. All 324 tests pass on r4 (1 ignored, as before).
+
+Two sensitivity checks, on disposable copies of the r4 source:
+- Dropping the `&& eval ` requirement from the end match fails the property test at once.
+- Giving up at the first unparsable line fails `partial_transcript_line_does_not_hide_a_rejection` with exit 77.
+
+### Hold 165
+
+`saqta show 165`: an agent command, `git checkout -- story.txt` in `/home/alpi/saqta-live`, 2026-12-08 10:50:35 local, session `ba2deaa2-...`, tool_use_id `toolu_01EhCzzCKMu5DcWwrAmG271v`. R2 restored `story.txt` and held the old version. It is still an open hold. I did not release anything.
+
+r3's temporary replay did not create it. That replay ran at about 10:14, with a temporary SAQTA_HOME and project under `target/r2-snapshot`, on `src/app.ts`. The r3 bundle was built at 10:15. Entry 165 is 36 minutes later, in the real store, from a real Claude Code session. The journal alone can't say whether Claude's call was approved, or whether a `!` command claimed a rejected call's marker as in 173. Both are recorded this way.
+
+### Open edges
+
+- A subagent's rejected call: its result may be in another transcript, so its marker can stay for up to an hour.
+- Two identical commands running in parallel can still take each other's marker.
+- Stopping a call with Esc before it starts has not been seen live. It relies on the same transcript record.
+- The check assumes a foreground call has no result before its command starts.
+- A process that is already running could append a fake result to the transcript and make a pending call run without the rules. This is outside Saqta's guard against accidents (ADR 0004).
+
+### Differences from the prompt
+
+- `answered` skips a line it can't parse instead of stopping there with "not answered". The marker's offset can land inside a record Claude Code is still writing, and that fragment can name the call. Stopping would hide the later rejection. A line that can't be parsed still never counts as an answer.
+- Added `partial_transcript_line_does_not_hide_a_rejection` and two unit tests.
+- "Both old fixtures": the hook fixture is a bare script path with no fixed end, so the test asserts it is rejected.
+- The property test cuts the second command out of the first in half the pairs, where a confusion would hide, and also checks `extract`.
+- ADR 0030 states the escape claim more narrowly than the prompt: a command can't forge its own result in advance, but a process already running could.
+- `tempfile` is named in AGENTS.md but is not in Cargo.toml, so the unit test makes its own folder under `target/saqta-tests/`.
+- `transcript-rejected.jsonl` is redacted as specified (home path only). It still holds the live run's session, request and message ids and token counts.
