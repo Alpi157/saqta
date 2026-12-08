@@ -155,7 +155,7 @@ fn candidates(home: &Path) -> Result<Vec<Candidate>> {
 }
 fn protected(home: &Path, c: &Candidate, newest: &BTreeSet<u64>) -> bool {
     newest.contains(&c.meta.id)
-        || crate::hold::protected(home, c.meta.id)
+        || crate::hold::keeps_command(home, c.meta.id)
         || c.folder.join("undo-in-progress").exists()
         || journal::running(home, &c.meta)
         || !c.folder.join("end").exists()
@@ -232,7 +232,11 @@ fn collect_content(home: &Path, c: &Candidate, dry: bool, temp_root: &Path) -> R
     })
 }
 fn whole_paths(home: &Path, c: &Candidate) -> Result<Vec<PathBuf>> {
-    let mut paths = vec![c.folder.clone(), qpath(home, c.meta.id)];
+    let mut paths = vec![
+        c.folder.clone(),
+        qpath(home, c.meta.id),
+        crate::hold::directory(home, c.meta.id),
+    ];
     if home.join("q/main").exists() {
         for e in fs::read_dir(home.join("q/main"))? {
             let e = e?;
@@ -261,6 +265,43 @@ fn path_size(p: &Path) -> io::Result<u64> {
     }
     Ok(n)
 }
+fn tombstone(home: &Path, id: u64) -> PathBuf {
+    home.join("holds").join(format!(".collect-{id}"))
+}
+/// Renames the hold folder out of the way before deleting it, so a crash never
+/// leaves a half-deleted holds/<id> (ready without plan would break loading).
+fn remove_hold(home: &Path, id: u64) -> io::Result<()> {
+    let tombstone = tombstone(home, id);
+    if fs::symlink_metadata(&tombstone).is_ok() {
+        fs::remove_dir_all(&tombstone)?;
+    }
+    fs::rename(crate::hold::directory(home, id), &tombstone)?;
+    fs::File::open(home.join("holds"))?.sync_all()?;
+    fs::remove_dir_all(tombstone)
+}
+/// Finishes hold removals a crash interrupted.
+fn remove_tombstones(home: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(home.join("holds")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".collect-")
+        {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
 fn collect_whole(home: &Path, c: &Candidate, dry: bool, kind: &'static str) -> Result<Collection> {
     let mut paths = whole_paths(home, c)?;
     paths.sort_by_key(|p| p == &c.folder);
@@ -271,10 +312,16 @@ fn collect_whole(home: &Path, c: &Candidate, dry: bool, kind: &'static str) -> R
             .collect();
         journal::synced_json_write(&c.folder.join("expired.json"), &names)?;
     }
+    let hold = crate::hold::directory(home, c.meta.id);
     let mut bytes = 0;
     for p in paths {
         bytes += path_size(&p)?;
-        if !dry && p.exists() {
+        if dry || !p.exists() {
+            continue;
+        }
+        if p == hold {
+            remove_hold(home, c.meta.id)?;
+        } else {
             fs::remove_dir_all(p)?;
         }
     }
@@ -339,6 +386,9 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
                 "undo in progress; collection deferred to keep shared inode handles".into(),
             ),
         });
+    }
+    if !dry {
+        remove_tombstones(home)?;
     }
     validate_preimages(home, &rows)?;
     let newest = rows.iter().rev().take(3).map(|c| c.meta.id).collect();

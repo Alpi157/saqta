@@ -698,6 +698,7 @@ pub struct Record {
     pub held: bool,
     pub hold_rule: Option<crate::rules::Rule>,
     pub released: bool,
+    pub dismissed: bool,
     pub rules_error: Option<String>,
     pub effects: Vec<Effect>,
     pub warning: Option<String>,
@@ -934,6 +935,7 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         held: hold_rule.is_some(),
         hold_rule,
         released: crate::hold::directory(home, id).join("released").exists(),
+        dismissed: crate::hold::directory(home, id).join("dismissed").exists(),
         rules_error: fs::read_to_string(folder.join("rules-error")).ok(),
         effects,
         warning: fs::read_to_string(folder.join("error")).ok(),
@@ -1015,7 +1017,7 @@ fn summary(r: &Record) -> serde_json::Value {
             })
             .count()
     };
-    serde_json::json!({"id":r.meta.id,"start_ns":r.meta.start_ns,"end_ns":r.end_ns,"duration_ns":r.end_ns.map(|end| end.saturating_sub(r.meta.start_ns)),"exit_status":r.exit_status,"status":r.status,"undone":r.undone,"held":r.held,"released":r.released,"cwd":r.meta.cwd,"command":r.meta.command,"counts":{"deleted":count("delete")+count("rmdir"),"modified":count("modify")+count("size")+count("rename")+count("exchange"),"created":count("create"),"blocked":count("blocked"),"not_protected":count("not protected")}})
+    serde_json::json!({"id":r.meta.id,"start_ns":r.meta.start_ns,"end_ns":r.end_ns,"duration_ns":r.end_ns.map(|end| end.saturating_sub(r.meta.start_ns)),"exit_status":r.exit_status,"status":r.status,"undone":r.undone,"held":r.held,"released":r.released,"dismissed":r.dismissed,"cwd":r.meta.cwd,"command":r.meta.command,"counts":{"deleted":count("delete")+count("rmdir"),"modified":count("modify")+count("size")+count("rename")+count("exchange"),"created":count("create"),"blocked":count("blocked"),"not_protected":count("not protected")}})
 }
 fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
@@ -1037,7 +1039,7 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
     .into_iter()
     .map(|name| folder.join(name))
     .chain(
-        ["ready", "released"]
+        ["ready", "released", "dismissed"]
             .into_iter()
             .map(|name| hold.join(name)),
     ) {
@@ -1048,7 +1050,7 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
         }
     }
     // Include a summary version so existing SQLite rows pick up new counting rules.
-    serde_json::to_vec(&(2, stamp)).map_err(io::Error::other)
+    serde_json::to_vec(&(3, stamp)).map_err(io::Error::other)
 }
 pub fn refresh(home: &Path, id: u64) -> Result<Record> {
     prepare(home)?;
@@ -1186,10 +1188,12 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
                 .as_u64()
                 .map(|ns| format!("{:.1} s", ns as f64 / 1e9))
                 .unwrap_or_else(|| "-".into());
-            let status = if v["held"] == true && v["released"] != true {
+            let status = if v["held"] == true && v["released"] != true && v["dismissed"] != true {
                 "held"
             } else if v["undone"] == true {
                 "undone"
+            } else if v["dismissed"] == true {
+                "dismissed"
             } else {
                 v["status"].as_str().unwrap_or("")
             };
@@ -1253,8 +1257,10 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
         println!(
             "{id}: {} ({}) | {} effects, {} kept, {} blocked, {} not protected",
             one_line(&display_command(&r.meta.command), 60),
-            if r.held && !r.released {
+            if r.held && !r.released && !r.dismissed {
                 "held"
+            } else if r.dismissed && !r.undone {
+                "dismissed"
             } else {
                 &r.status
             },
@@ -1268,6 +1274,13 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
         );
         if let Some(rule) = r.hold_rule {
             println!("automatic restore rule {rule:?}");
+            if r.dismissed {
+                println!("hold dismissed: the files were left as they were");
+            } else if !r.released {
+                println!(
+                    "open hold: run saqta release {id} to apply the held versions, or saqta dismiss {id} to keep your files and close it, in your own terminal"
+                );
+            }
         }
         if let Some(error) = r.rules_error {
             println!("automatic restore: {error}");
