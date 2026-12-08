@@ -363,3 +363,31 @@ fn debug_logging_creates_log_file() {
             .any(|e| e.unwrap().path().extension() == Some(OsStr::new("log")))
     );
 }
+#[test]
+fn nested_exec_starts_commands_with_default_sigpipe() {
+    let s = Sandbox::new("nested_exec_sigpipe");
+    let o = s.run(&["-c", "saqta exec -c 'yes | head -1'"]);
+    assert_success(&o);
+    assert_eq!(o.stdout, b"y\n");
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+#[test]
+fn fail_open_fallback_starts_commands_with_default_sigpipe() {
+    let mut s = Sandbox::new("fallback_sigpipe");
+    // A SAQTA_HOME below a regular file can't be created: Saqta fails open.
+    fs::write(s.dir.join("file"), b"").unwrap();
+    s.env.insert(
+        "SAQTA_HOME".into(),
+        s.dir.join("file/home").into_os_string(),
+    );
+    let o = s.run(&["-c", "yes | head -1"]);
+    assert_success(&o);
+    assert_eq!(o.stdout, b"y\n");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("[saqta] not protected: "), "{stderr}");
+}

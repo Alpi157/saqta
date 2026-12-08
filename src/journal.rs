@@ -45,6 +45,33 @@ pub fn encode(bytes: &[u8]) -> String {
     }
     out
 }
+/// The longest command text, in bytes, that a journal keeps for display.
+pub const COMMAND_CAP: usize = 4096;
+/// Journal text for a command: at most COMMAND_CAP bytes cut on a UTF-8
+/// boundary, then " ... (N bytes)", percent-encoded like every meta.command.
+pub fn command_text(bytes: &[u8]) -> String {
+    if bytes.len() <= COMMAND_CAP {
+        return encode(bytes);
+    }
+    let mut cut = COMMAND_CAP;
+    // A UTF-8 character is at most four bytes, so at most three continuations.
+    for _ in 0..3 {
+        if bytes[cut] & 0xC0 == 0x80 {
+            cut -= 1;
+        }
+    }
+    let mut text = bytes[..cut].to_vec();
+    text.extend_from_slice(format!(" ... ({} bytes)", bytes.len()).as_bytes());
+    encode(&text)
+}
+/// A stored command as a person typed it. Text that isn't valid encoding
+/// is shown as stored.
+pub fn display_command(stored: &str) -> String {
+    decode(stored).map_or_else(
+        |_| stored.to_owned(),
+        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
 pub fn decode(text: &str) -> io::Result<Vec<u8>> {
     let bytes = text.as_bytes();
     if !bytes.contains(&b'%') {
@@ -214,6 +241,37 @@ pub struct Meta {
     pub child: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// "claude" for a Claude Code agent command, "person" for a `!` command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The file Claude Code's invocation tail writes the final cwd to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_file: Option<String>,
+}
+/// Who started a supervised command, and the command text to journal instead
+/// of the shell's argv. The wrapper passes it to the supervisor as one argument.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Origin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_file: Option<String>,
+}
+impl Origin {
+    /// A person's own command: captured and undoable, never stopped or held.
+    pub fn person(&self) -> bool {
+        self.origin.as_deref() == Some("person")
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Detail {
@@ -337,6 +395,16 @@ impl Journal {
         debug_fd: i32,
         session: Option<String>,
     ) -> io::Result<Self> {
+        Self::start_origin(home, args, cwd, debug_fd, session, Origin::default())
+    }
+    pub fn start_origin(
+        home: PathBuf,
+        args: &[OsString],
+        cwd: &Path,
+        debug_fd: i32,
+        session: Option<String>,
+        origin: Origin,
+    ) -> io::Result<Self> {
         prepare(&home)?;
         sys::debug_timestamp(debug_fd, b"id_begin");
         let mut next = private_file(&home.join("next-id"))?;
@@ -379,16 +447,21 @@ impl Journal {
         sys::debug_timestamp(debug_fd, b"meta_begin");
         let meta = Meta {
             id,
-            command: args
-                .iter()
-                .map(|a| encode(a.as_bytes()))
-                .collect::<Vec<_>>()
-                .join(" "),
+            command: origin.command.unwrap_or_else(|| {
+                args.iter()
+                    .map(|a| encode(a.as_bytes()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
             cwd: display(cwd),
             start_ns: now(),
             supervisor: sys::pid(),
             child: 0,
             session,
+            origin: origin.origin,
+            tool_use_id: origin.tool_use_id,
+            agent_id: origin.agent_id,
+            cwd_file: origin.cwd_file,
         };
         json_write(&folder.join("meta"), &meta)?;
         sys::debug_timestamp(debug_fd, b"meta_end");
@@ -1028,8 +1101,9 @@ pub fn import(home: &Path) -> Result<Vec<serde_json::Value>> {
             params![
                 i64::try_from(r.meta.id)?,
                 i64::try_from(r.meta.start_ns)?,
-                decode(&r.meta.command)?,
-                decode(&r.meta.cwd)?,
+                // One malformed record must never break the whole log.
+                decode(&r.meta.command).unwrap_or_else(|_| r.meta.command.clone().into_bytes()),
+                decode(&r.meta.cwd).unwrap_or_else(|_| r.meta.cwd.clone().into_bytes()),
                 r.status,
                 r.exit_status,
                 r.undone
@@ -1145,7 +1219,7 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
             println!(
                 "{prefix}{}",
                 one_line(
-                    v["command"].as_str().unwrap_or(""),
+                    &display_command(v["command"].as_str().unwrap_or("")),
                     columns.saturating_sub(prefix.chars().count())
                 )
             );
@@ -1178,7 +1252,7 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
         let count = |op: &str| r.effects.iter().filter(|e| e.op == op).count();
         println!(
             "{id}: {} ({}) | {} effects, {} kept, {} blocked, {} not protected",
-            one_line(&r.meta.command, 60),
+            one_line(&display_command(&r.meta.command), 60),
             if r.held && !r.released {
                 "held"
             } else {

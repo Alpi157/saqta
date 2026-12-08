@@ -449,7 +449,14 @@ pub fn release(id: u64) -> Result<i32> {
         || crate::supervisor::in_ancestry().unwrap_or(true)
         || (!io::stdin().is_terminal() && !crate::rules::release_without_terminal()?)
     {
-        bail!("release must be run by a person in their own terminal");
+        let mut message = "release must be run by a person in their own terminal".to_string();
+        // Claude Code sets CLAUDECODE for every command it starts, ! commands included.
+        if std::env::var_os("CLAUDECODE").is_some() {
+            message.push_str(
+                ". In Claude Code, a ! command runs inside the agent session, so use a separate terminal.",
+            );
+        }
+        bail!(message);
     }
     let home = paths::home()?;
     let folder = directory(&home, id);

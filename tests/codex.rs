@@ -586,7 +586,7 @@ fn readonly_home_has_one_line_and_runs_command() {
     assert_eq!(
         String::from_utf8_lossy(&o.stderr),
         format!(
-            "[saqta] not protected here: {} is read-only (run `saqta init --codex` in this project)\n",
+            "[saqta] not protected here: {} is read-only (inside Codex, run `saqta init --codex` in this project; elsewhere, make it writable)\n",
             home.display()
         )
     );

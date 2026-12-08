@@ -110,8 +110,13 @@ pub fn internal(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
         args.get(5)
             .ok_or_else(|| anyhow::anyhow!("missing supervisor home"))?,
     );
+    let origin: crate::journal::Origin = serde_json::from_str(
+        args.get(7)
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("missing supervisor origin"))?,
+    )?;
     let argv = args
-        .get(7..)
+        .get(8..)
         .ok_or_else(|| anyhow::anyhow!("missing command"))?
         .to_vec();
     let cwd = std::env::current_dir()?;
@@ -125,13 +130,15 @@ pub fn internal(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
     let cs = sys::pair()?;
     let sf = sys::signal_fd(&[libc::SIGCHLD])?;
     let chld = sys::action(libc::SIGCHLD, None)?;
-    let journal = match Journal::start_session(home.clone(), &argv, &cwd, log_fd, session.clone()) {
-        Ok(j) => j,
-        Err(_) => {
-            report(ws, -2, false, "");
-            return Ok(0);
-        }
-    };
+    let person = origin.person();
+    let journal =
+        match Journal::start_origin(home.clone(), &argv, &cwd, log_fd, session.clone(), origin) {
+            Ok(j) => j,
+            Err(_) => {
+                report(ws, -2, false, "");
+                return Ok(0);
+            }
+        };
     let mut capture = match Capture::new(journal) {
         Ok(c) => c,
         Err(_) => {
@@ -139,7 +146,8 @@ pub fn internal(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
             return Ok(0);
         }
     };
-    if std::env::var_os("SAQTA_RULES").is_none_or(|s| s != "off") {
+    // A person's own command keeps R0 (in Capture) but never meets R1 to R7.
+    if !person && std::env::var_os("SAQTA_RULES").is_none_or(|s| s != "off") {
         let (policy, errors) = crate::rules::Policy::load(&cwd);
         capture.policy = Some(policy);
         for error in errors {

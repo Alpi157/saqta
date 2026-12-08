@@ -1,0 +1,351 @@
+//! Installation receipts shared by `saqta init --codex` and `saqta init --claude`.
+//!
+//! Every settings change is recorded with its exact bytes before and after, and
+//! the receipt is saved before any settings file changes. Uninstall restores the
+//! original bytes when a file still matches its receipt, and otherwise removes
+//! only what it can prove Saqta added.
+use crate::{journal, output::Progress};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, BufReader, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::OpenOptionsExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// One integration's receipt file in SAQTA_HOME.
+pub struct Registry {
+    pub file: &'static str,
+}
+pub const CODEX: Registry = Registry {
+    file: "codex-installs.json",
+};
+pub const CLAUDE: Registry = Registry {
+    file: "claude-installs.json",
+};
+const ALL: [&Registry; 2] = [&CODEX, &CLAUDE];
+
+#[derive(Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    pub before: Option<Vec<u8>>,
+    pub after: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Install {
+    pub project: String,
+    pub changes: Vec<Change>,
+    pub command: String,
+}
+
+pub type Out = Progress<io::Stdout>;
+
+pub fn read(home: &Path, registry: &Registry) -> Result<Vec<Install>> {
+    Ok(journal::read_json_optional(&home.join(registry.file))?.unwrap_or_default())
+}
+
+/// Serialize installs and uninstalls of every integration. Hold the file.
+pub fn lock(home: &Path) -> Result<File> {
+    let lock = journal::private_file(&home.join("install.lock"))?;
+    crate::sys::flock_exclusive(lock.as_raw_fd(), false)?;
+    Ok(lock)
+}
+
+/// Every project registered by any integration. Fails when a registry exists
+/// but cannot be read, so callers can fail closed.
+pub fn registered_projects(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut projects = Vec::new();
+    for registry in ALL {
+        projects.extend(projects_in(&home.join(registry.file))?);
+    }
+    Ok(projects)
+}
+
+fn projects_in(file: &Path) -> io::Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Project {
+        project: String,
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("install registry must be a regular file"));
+    }
+    let rows: Vec<Project> =
+        serde_json::from_reader(BufReader::new(file)).map_err(io::Error::other)?;
+    rows.into_iter()
+        .map(|row| journal::path(&row.project))
+        .collect()
+}
+
+/// Save one registry and rewrite the plain `projects` list from all of them.
+pub fn save(home: &Path, registry: &Registry, rows: &[Install]) -> Result<()> {
+    journal::json_write(&home.join(registry.file), &rows)?;
+    let mut list = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for project in registered_projects(home)? {
+        if seen.insert(project.clone()) {
+            list.extend_from_slice(project.as_os_str().as_bytes());
+            list.push(b'\n');
+        }
+    }
+    let temporary = home.join(format!("projects.tmp-{}", std::process::id()));
+    let mut file = journal::private_file(&temporary)?;
+    file.set_len(0)?;
+    file.write_all(&list)?;
+    fs::rename(temporary, home.join("projects"))?;
+    Ok(())
+}
+
+pub fn git(project: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let o = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(project)
+        .args(args)
+        .output()?;
+    if !o.status.success() {
+        bail!("PROJECT must be inside a git repository");
+    }
+    Ok(o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout).to_vec())
+}
+
+/// The canonical git root of PROJECT, or of the current directory.
+pub fn root(project: Option<&PathBuf>) -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let dir = project.map_or(cwd.as_path(), PathBuf::as_path);
+    let p = PathBuf::from(std::ffi::OsString::from_vec(git(
+        dir,
+        &["rev-parse", "--show-toplevel"],
+    )?));
+    Ok(fs::canonicalize(p)?)
+}
+
+pub fn refuse_saqta_repository(project: &Path) -> Result<()> {
+    if let Ok(cargo) = fs::read_to_string(project.join("Cargo.toml")) {
+        let doc = cargo.parse::<toml_edit::DocumentMut>()?;
+        if doc
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml_edit::Item::as_str)
+            == Some("saqta")
+        {
+            bail!(
+                "cannot init the Saqta repository: its test suite runs its own supervisors, and the kernel allows one per process chain"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn refuse_symlinks(paths: &[&Path], what: &str) -> Result<()> {
+    for p in paths {
+        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!(
+                "refusing symlinked {what} settings: {}",
+                journal::display(p)
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn read_or_empty(p: &Path) -> Result<Vec<u8>> {
+    match fs::read(p) {
+        Ok(b) => Ok(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Plan writing `after` to `path`: keep the first backup of an existing file and
+/// add a receipt row. Nothing changes when the bytes are already equal.
+pub fn record(
+    path: PathBuf,
+    after: Vec<u8>,
+    changes: &mut Vec<Change>,
+    out: &mut Out,
+) -> Result<()> {
+    let before = match fs::read(&path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if before.as_ref() == Some(&after) {
+        return Ok(());
+    }
+    if let Some(ref b) = before {
+        let backup = path.with_file_name(format!(
+            "{}.saqta-backup",
+            path.file_name().context("filename")?.to_string_lossy()
+        ));
+        // Preserve the first backup across repeated installs.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut f) => {
+                f.write_all(b)?;
+                out.line(format_args!("Backed up {}", journal::display(&backup)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    changes.push(Change {
+        path: journal::display(&path),
+        before,
+        after,
+    });
+    Ok(())
+}
+
+/// Plan adding untracked `names` to the repository's info/exclude file.
+pub fn exclude(
+    project: &Path,
+    names: &[&str],
+    changes: &mut Vec<Change>,
+    out: &mut Out,
+) -> Result<()> {
+    let exclude = PathBuf::from(std::ffi::OsString::from_vec(git(
+        project,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    )?));
+    let mut bytes = read_or_empty(&exclude)?;
+    for name in names {
+        if !git(project, &["ls-files", "--", name])?.is_empty() {
+            out.line(format_args!("Warning: {name} is tracked; not excluded"));
+            continue;
+        }
+        if !bytes
+            .split(|b| *b == b'\n')
+            .any(|line| line == name.as_bytes())
+        {
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                bytes.push(b'\n');
+            }
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(b'\n');
+        }
+    }
+    record(exclude, bytes, changes, out)
+}
+
+/// Persist ownership before changing settings, so a partial failure remains
+/// reviewable and uninstallable. Then write every planned file.
+pub fn commit(
+    home: &Path,
+    registry: &Registry,
+    rows: &mut Vec<Install>,
+    install: Install,
+    out: &mut Out,
+) -> Result<()> {
+    rows.push(install);
+    save(home, registry, rows)?;
+    if let Some(row) = rows.last() {
+        for c in &row.changes {
+            fs::write(journal::path(&c.path)?, &c.after)?;
+            out.line(format_args!("Updated {}", c.path));
+        }
+    }
+    Ok(())
+}
+
+/// Undo one project's recorded changes. `owned` removes Saqta's part from a file
+/// that changed after install (None deletes the file), or fails when ownership
+/// is ambiguous. Every file is checked before any file changes.
+pub fn uninstall(
+    home: &Path,
+    registry: &Registry,
+    rows: &mut Vec<Install>,
+    key: &str,
+    out: &mut Out,
+    owned: impl Fn(&Change, &[u8], &str) -> Result<Option<Vec<u8>>>,
+) -> Result<bool> {
+    let Some(index) = rows.iter().position(|r| r.project == key) else {
+        out.line(format_args!("No Saqta installation in {key}"));
+        return Ok(false);
+    };
+    let row = &rows[index];
+    let mut restored = Vec::new();
+    for c in &row.changes {
+        let p = journal::path(&c.path)?;
+        let current = fs::read(&p).with_context(|| format!("read {}", c.path))?;
+        let bytes = if current == c.after {
+            c.before.clone()
+        } else {
+            owned(c, &current, &row.command)?
+        };
+        restored.push((p, bytes));
+    }
+    for (p, bytes) in restored {
+        if let Some(b) = bytes {
+            fs::write(&p, b)?;
+        } else {
+            fs::remove_file(&p)?;
+        }
+        out.line(format_args!(
+            "Removed Saqta changes from {}",
+            journal::display(&p)
+        ));
+    }
+    rows.remove(index);
+    save(home, registry, rows)?;
+    out.line(format_args!("Removed project {key}"));
+    Ok(true)
+}
+
+/// Undo the exact changed span when surrounding bytes have been edited. Returns
+/// None when the added span is empty or does not occur exactly once.
+pub fn remove_span(c: &Change, current: &[u8]) -> Option<Vec<u8>> {
+    let old = c.before.as_deref().unwrap_or_default();
+    let prefix = old.iter().zip(&c.after).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(c.after[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let added = &c.after[prefix..c.after.len() - suffix];
+    if added.is_empty() {
+        return None;
+    }
+    let mut matches = current
+        .windows(added.len())
+        .enumerate()
+        .filter(|(_, b)| *b == added)
+        .map(|(i, _)| i);
+    let i = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let mut out = current[..i].to_vec();
+    out.extend_from_slice(&old[prefix..old.len() - suffix]);
+    out.extend_from_slice(&current[i + added.len()..]);
+    Some(out)
+}
+
+pub fn ambiguous(path: &str) -> anyhow::Error {
+    anyhow::anyhow!("{path} changed ambiguously; retained all versions; review before uninstall")
+}

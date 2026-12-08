@@ -212,6 +212,7 @@ pub fn run(json_output: bool) -> Result<i32> {
             ),
         }
     }
+    crate::claude::install::doctor(&mut add);
     let failed = checks.iter().any(|c| c["status"] == "fail");
     let note = "sudo and other setuid programs don't work inside protected commands (no_new_privs)";
     if json_output {
@@ -248,7 +249,10 @@ fn inside_sandbox() -> bool {
 fn needs_capture_probe(supervised: bool, pid1: &[u8], separate_home_mount: bool) -> bool {
     supervised
         || separate_home_mount
-        || (!pid1.is_empty() && !matches!(pid1, b"init\n" | b"systemd\n"))
+        || (!pid1.is_empty()
+            && !matches!(pid1, b"init\n" | b"systemd\n")
+            // WSL2 names PID 1 after its distribution, for example "init(UbuntuReco".
+            && !pid1.starts_with(b"init("))
 }
 fn capture_probe() -> Result<()> {
     use anyhow::{Context, bail};
@@ -352,6 +356,14 @@ mod tests {
         }
         assert!(super::needs_capture_probe(false, b"systemd\n", true));
         assert!(super::needs_capture_probe(false, b"saqta\n", false));
+    }
+    #[test]
+    fn wsl2_distribution_init_is_a_normal_host() {
+        for pid1 in [b"init(UbuntuReco\n".as_slice(), b"init(Debian)\n", b"init("] {
+            assert!(!super::needs_capture_probe(false, pid1, false));
+            assert!(super::needs_capture_probe(true, pid1, false));
+        }
+        assert!(super::needs_capture_probe(false, b"initd\n", false));
     }
     #[test]
     fn filesystem_names_and_unknown_magic() {

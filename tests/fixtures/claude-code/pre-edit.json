@@ -1,0 +1,20 @@
+{
+ "session_id": "5e55107e-0000-4000-8000-00000000c1a0",
+ "transcript_path": "/home/user/.claude/projects/-home-user-saqta-probe-cc/5e55107e-0000-4000-8000-00000000c1a0.jsonl",
+ "cwd": "/home/user/saqta-probe-cc",
+ "scratchpad_dir": "/tmp/claude-1000/s/0/scratchpad",
+ "prompt_id": "00000000-0000-4000-8000-000000000001",
+ "permission_mode": "auto",
+ "effort": {
+  "level": "high"
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Edit",
+ "tool_input": {
+  "file_path": "/home/user/saqta-probe-cc/note.txt",
+  "old_string": "one",
+  "new_string": "two",
+  "replace_all": false
+ },
+ "tool_use_id": "toolu_01Fixture0004"
+}

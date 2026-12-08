@@ -390,7 +390,7 @@ impl Rule {
             Self::R6 => "\n  Ask the user before changing files in these folders.",
         };
         format!(
-            "[saqta {id}] {title}\n  {listed}{advice}\n  If the user really wants them discarded, they can run: saqta release {id}\n"
+            "[saqta {id}] {title}\n  {listed}{advice}\n  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
 }

@@ -1,0 +1,1 @@
+/home/user/saqta-probe-cc/cc-status.sh

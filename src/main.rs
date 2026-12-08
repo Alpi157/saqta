@@ -1,5 +1,6 @@
 mod capture;
 mod classify;
+mod claude;
 mod codex;
 mod doctor;
 mod exec;
@@ -9,6 +10,7 @@ mod gc;
 mod harness;
 mod hold;
 mod hook;
+mod install;
 mod journal;
 mod output;
 mod paths;
@@ -33,9 +35,26 @@ fn main() {
         let code = supervisor::internal(std::env::args_os().skip(2).collect()).unwrap_or(125);
         sys::exit(code);
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "__claude-shell")
+    {
+        // Same signal and exit handling as `saqta exec`.
+        match claude::shell::run(std::env::args_os().skip(2).collect()) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("saqta: {e:#}");
+                std::process::exit(125);
+            }
+        }
+    }
     if std::env::args_os().nth(1).is_some_and(|s| s == "hook") {
         sys::ignore_sigpipe();
-        hook::run();
+        if std::env::args_os().nth(2).is_some_and(|s| s == "claude") {
+            claude::hook::run();
+        } else {
+            hook::run();
+        }
         return;
     }
     let undo = std::env::args_os().nth(1).is_some_and(|s| {
@@ -201,11 +220,28 @@ fn main() {
     let cli = ["init", "uninstall"].into_iter().fold(cli, |cli, name| {
         cli.subcommand(
             clap::Command::new(name)
+                .about(if name == "init" {
+                    "Protect one project's agent commands"
+                } else {
+                    "Remove Saqta from one project"
+                })
                 .arg(
                     clap::Arg::new("codex")
                         .long("codex")
-                        .required(true)
+                        .help("Codex project hooks")
                         .action(clap::ArgAction::SetTrue),
+                )
+                .arg(
+                    clap::Arg::new("claude")
+                        .long("claude")
+                        .help("Claude Code shell prefix and hooks")
+                        .action(clap::ArgAction::SetTrue),
+                )
+                .group(
+                    clap::ArgGroup::new("agent")
+                        .args(["codex", "claude"])
+                        .required(true)
+                        .multiple(false),
                 )
                 .arg(
                     clap::Arg::new("project").value_parser(clap::value_parser!(std::path::PathBuf)),
@@ -223,6 +259,12 @@ fn main() {
                 .map_or("5GB", String::as_str),
             m.get_flag("json"),
         ),
+        Some((name @ ("init" | "uninstall"), m)) if m.get_flag("claude") => {
+            claude::install::configure(
+                m.get_one::<std::path::PathBuf>("project"),
+                name == "uninstall",
+            )
+        }
         Some((name @ ("init" | "uninstall"), m)) => codex::configure(
             m.get_one::<std::path::PathBuf>("project"),
             name == "uninstall",
