@@ -5,6 +5,8 @@ is no valuable change. A change kept for manual undo prints one line with its
 command ID. An automatic restore prints a reason, up to three example paths, and
 a suggested action on stderr. The foreground command exits with code 77 after
 restoration. On a mixed hold, the advice follows the highest-priority rule.
+Except for R1, which stops the command, the message says the command ran to the
+end and that Saqta put back only the listed files.
 
 | Rule | When it applies | Example |
 | --- | --- | --- |

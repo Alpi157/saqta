@@ -54,7 +54,12 @@ fn held(o: &Output, prefix: &str) {
         "{}",
         err(o)
     );
-    assert_eq!(err(o).lines().count(), 4, "{}", err(o));
+    let lines = if prefix.contains("Stopped this command") {
+        4
+    } else {
+        5
+    };
+    assert_eq!(err(o).lines().count(), lines, "{}", err(o));
 }
 
 #[cfg(debug_assertions)]
@@ -141,7 +146,7 @@ fn checkout_restores_edits_and_records_hold() {
     repo(&s, &p);
     fs::write(p.join("src/app.ts"), "local edit\n").unwrap();
     let o = script(&s, &p, "git --no-optional-locks checkout -- .");
-    let expected = "[saqta 1] Restored 1 file with uncommitted edits that this command discarded:\n  src/app.ts. Git doesn't have these changes.\n  To set changes aside, use: git stash -u\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n";
+    let expected = "[saqta 1] Restored 1 file with uncommitted edits that this command discarded:\n  src/app.ts. Git doesn't have these changes.\n  To set changes aside, use: git stash -u\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n";
     assert_eq!(o.status.code(), Some(77), "{}", err(&o));
     assert_eq!(err(&o), expected);
     assert_eq!(
@@ -331,7 +336,7 @@ fn repository_database_and_irreplaceable_home_have_distinct_messages() {
     let o = script(&s, &p, "rm .git/description");
     assert_eq!(
         err(&o),
-        "[saqta 1] Restored 1 repository database file that a non-git process discarded:\n  .git/description\n  Use git to change the repository database.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+        "[saqta 1] Restored 1 repository database file that a non-git process discarded:\n  .git/description\n  Use git to change the repository database.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
     );
     held(&o, "[saqta 1] Restored 1 repository database file");
     assert!(p.join(".git/description").exists());
@@ -351,7 +356,7 @@ fn repository_database_and_irreplaceable_home_have_distinct_messages() {
     assert_eq!(
         err(&o),
         format!(
-            "[saqta 1] Restored 1 file in irreplaceable folders that this command discarded:\n  {shown_path}\n  Ask the user before changing files in these folders.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+            "[saqta 1] Restored 1 file in irreplaceable folders that this command discarded:\n  {shown_path}\n  Ask the user before changing files in these folders.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
         )
     );
     assert_eq!(fs::read_to_string(docs.join("my draft")).unwrap(), "draft");
@@ -374,7 +379,7 @@ fn paths_are_bounded_and_controls_are_stripped_from_stderr() {
     assert_eq!(
         err(&o),
         format!(
-            "[saqta 1] Restored 4 untracked user files that this command discarded:\n  'a name', 'b'\\''quoted', c{}... (+1 more)\n  Move the files aside or ask the user before discarding them.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n",
+            "[saqta 1] Restored 4 untracked user files that this command discarded:\n  'a name', 'b'\\''quoted', c{}... (+1 more)\n  Move the files aside or ask the user before discarding them.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n",
             "x".repeat(76)
         )
     );
@@ -1138,7 +1143,7 @@ fn checkout_hard_reset_restore_and_removal_have_the_exact_r2_message() {
         assert_eq!(o.status.code(), Some(77), "{}", err(&o));
         assert_eq!(
             err(&o),
-            "[saqta 1] Restored 1 file with uncommitted edits that this command discarded:\n  src/app.ts. Git doesn't have these changes.\n  To set changes aside, use: git stash -u\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+            "[saqta 1] Restored 1 file with uncommitted edits that this command discarded:\n  src/app.ts. Git doesn't have these changes.\n  To set changes aside, use: git stash -u\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
         );
         assert_eq!(
             fs::read(p.join("src/app.ts")).unwrap(),
@@ -1225,7 +1230,7 @@ fn bulk_dirty_checkout_uses_default_limits_and_keeps_stash_advice() {
             // the checkout, then R2 restores all 600 paths.
             assert_eq!(
                 err(&o),
-                "[saqta 1] Restored 600 files with uncommitted edits that this command discarded:\n  bulk/file-0000.txt, bulk/file-0001.txt, bulk/file-0002.txt (+597 more). Git doesn't have these changes.\n  To set changes aside, use: git stash -u\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+                "[saqta 1] Restored 600 files with uncommitted edits that this command discarded:\n  bulk/file-0000.txt, bulk/file-0001.txt, bulk/file-0002.txt (+597 more). Git doesn't have these changes.\n  To set changes aside, use: git stash -u\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
             );
         }
         rule => panic!("unexpected rule {rule}: {}", err(&o)),
