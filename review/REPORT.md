@@ -1,162 +1,129 @@
-# m7b-file-tools: report
+# m7c-models: report
 
 ## What works now (5 lines max)
-Every Claude Code Edit, Write, MultiEdit and NotebookEdit call that changes a file is a Saqta command (`Edit src/app.ts`) that `saqta undo` reverses byte for byte.
-PreToolUse keeps a copy before the permission prompt. The call is "pending" until an event proves it is over, then Saqta compares the file with the copy and journals the change.
-Rejected, refused and failed calls finish with exit code 1, zero effects, and their copy dropped. A copy is never dropped while the call could still write.
-A file changed while the prompt waited is detected from Claude Code's `originalFile`: Saqta warns and keeps Claude Code's copy of the replaced text.
-Install writes ten hooks. Doctor and re-init tell an M7a install to reinstall. A subagent's rejected Bash call can no longer claim a person's `!` command.
+Two TLA+ models of the Claude Code integration live in `docs/models/`. TLC gives the expected outcome for all eleven configs.
+`scripts/check-models.sh` runs in a new CI job and in every review bundle. Each rejected shortcut maps to a test that replays it against the real binary.
+The Codex hook denies an apply_patch to a protected file. The guard and capture read patch headers at least as leniently as Codex does (round 1).
+A path with `..` is captured and checked in both readings, by text as current Codex does and through the kernel as an older Codex would (round 2). Claude Code's guard gets the same rule.
+Two gaps remain: Claude Code's file-call capture of `..` paths, and `canonical_target`. See known gaps.
 
 ## How it works
 
-**One approved Edit of `src/app.ts`, from PreToolUse to `saqta undo`.**
-1. Claude Code fires PreToolUse and runs `saqta hook claude`. `claude::hook::run` reads at most 64 MiB (`read_input`), and `handle` sees `PreToolUse` with a file tool.
-   `target` makes the path absolute against `cwd`. `guard` denies protected files as before. If it allows, `calls::pre_tool_use` runs.
-2. `calls::open` checks the call index `$SAQTA_HOME/claude/calls/<session>/<tool_use_id>`. An entry means a duplicate PreToolUse: return.
-   Otherwise `Journal::start_origin` creates command N with origin "claude", the session, the tool_use_id and the command text `Edit src/app.ts`.
-3. `keep_and_record` builds a `Capture` and calls the new `Capture::keep_file` (src/capture.rs). It resolves the canonical path, checks the deny floor and runs the same `keep_copy` as supervised capture.
-   The copy lands in `q/main/N/1-<ns>` with mode and mtime kept, and the file's `State` (with its generation) is recorded in a `Kept`. `patch_path` is now a thin wrapper that turns a `Kept` into Codex's one effect, exactly as before.
-4. It writes `cmd/N/claude-call.json` once: tool, ids, transcript and its length, the subagent transcript path and length, Claude Code's pid and starttime (`calls::start_time`), and each watched path with its `Kept` and its missing folders.
-   Then `write_index` writes the index entry atomically. The hook prints nothing. `journal::load` now reports this command as "pending" (no `end`, no live supervisor, `claude-call.json` present). Undo refuses it, gc keeps it.
-5. The person approves. Claude Code writes a temp file and renames it over `src/app.ts` (new inode).
-6. PostToolUse runs the hook. `calls::close_tool_use` reads N from the index and calls `calls::close(home, N, How::Post(tool_response))`.
-7. `close` takes `cmd/N/claude-call.lock` (flock, 10 ms retries, 5 s). If `end` exists it only removes the index entry. If effects already exist (a closer crashed after appending), it skips straight to finishing.
-   Otherwise `decide_all` reads each path with `journal::capture_state` and `decide` applies the effect table: a regular file with the same mode and bytes as the copy is unchanged (`same_bytes`); the same inode with other content is "modify"; anything else is "delete" (with the copy) then "create".
-8. `stale` compares Claude Code's `originalFile` with the copy (exact, or without one BOM and with CRLF as LF). They match here, so nothing more.
-9. `Journal::append_batch` writes both effects in one write. `write_births` records the birth only of a file the call created. `Journal::finish(0)` snapshots post-states and writes `end`.
-   `remove_entry` drops the index entry, and `drop_unused_copies` removes copies no effect names, only after `end`.
-10. `saqta undo N` is the normal undo engine: the "create" moves the new file to the undo folder, the "delete" moves the copy back. Mode and bytes return.
+**TLC, a spec and a config.** A spec (`docs/models/ClaudeFileCalls.tla`, `ClaudeMarkers.tla`) describes a small world: Claude Code's calls, the file, the person and Saqta's records. It lists every step that can change that world. A config fixes the CONSTANTS, and the constants choose a design. TLC visits every state that any order of steps can reach within the bounds, and checks the rules in each one. With one worker it searches breadth first, so the first violation it reports is a shortest one. `scripts/check-models.sh` compares each config's outcome with `docs/models/expected.txt`.
 
-**Calls that never report.** A rejection at the prompt sends nothing after PreToolUse. At the next UserPromptSubmit, `calls::sweep` closes every open call of the session for which `calls::answered` finds a `tool_result` in the transcript after the recorded offset, or in the subagent's transcript. PostToolBatch closes listed file-tool calls. Stop and StopFailure close the calls whose `agent_id` equals the payload's (absent: the main thread). SubagentStop closes only that agent's. SessionEnd closes the session's. SessionStart, `saqta gc` and `saqta undo` close calls whose Claude Code process is gone (`calls::gone`: stat missing or another starttime; unknown never closes). A call closed by any event but PostToolUse finishes with exit code 1.
+**The five rules.**
+- NeverDropWhileWritable: Saqta never throws away a copy while its call could still write the file.
+- EveryWriteIsKept: if the tool wrote the file, the old version is in the journal.
+- NothingLeftOpen: after Claude Code is gone and a later session has started, no call is still open.
+- YourCommandsStayYours: a `!` command you type is never taken for Claude's, so the rules never hold it.
+- ClaudesCommandsGetRules: every command Claude runs gets Claude's rules.
 
-**Bash markers.** `Marker.agent_offset` records the subagent transcript's length. `claude::answered` now reads both transcripts through `result_since`, so a subagent's rejected Bash call is never claimed by the person's identical `!` command. SubagentStop clears that agent's foreground markers (`clear_subagent_markers`).
+**One shortcut end to end: decide-by-event.** The shortcut says: do not look at the file when a call closes. PostToolUse means "changed", any other event means "unchanged" (`Observe = FALSE`, so `Journals(c, how)` is `how = "post"`).
+TLC's counterexample has four steps on the main thread's call:
+1. PreToolUse: a record opens and the copy is taken.
+2. Approve.
+3. Write: the file changes.
+4. SessionEnd: it arrives before PostToolUse, so the shortcut drops the copy. EveryWriteIsKept is violated.
 
-**Install.** `claude::install::groups` returns ten groups. `check` counts against ten; doctor adds `run saqta uninstall --claude, then saqta init --claude` when fewer match; init on a configured project prints the reinstall advice and changes nothing. Uninstall already removes hook entries by entry, not by group, so an M7a install goes cleanly by both paths.
+`write_without_post_tool_use_is_recorded` (`tests/claude_files.rs`) plays this with the payloads Claude Code 2.1.339 sent:
+1. `p.pre("toolu_fixture02")` runs `saqta hook claude` with the real PreToolUse for an Edit of `edit-me.txt`.
+2. Approval has no hook, so there is nothing to send.
+3. `replace_like_claude` writes a temp file and renames it over the target.
+4. A SessionEnd for the same session follows. In the binary, the `"SessionEnd"` arm of `claude::hook` calls `calls::sweep`, which reaches `calls::close` with `How::Event`. `decide_all` reads the file itself and records delete and create.
+
+The test also plays the crash form: a write, a dead Claude Code pid, then SessionStart (`calls::gone`). Both commands finish with exit code 1, hold the old bytes, and undo restores them.
+
+**The Codex guard** (`src/hook.rs`, `("apply_patch", "PreToolUse")` arm of `handle`). It takes the paths that `patch_paths` finds and joins them to the payload's `cwd`. Before anything is journaled it loads `paths::Protected` for the canonical store and asks `claude::hook::protected_target` about each path, both as written and with symlinks resolved. On the first protected path it prints `hookSpecificOutput` with exactly `hookEventName`, `permissionDecision: "deny"` and `permissionDecisionReason`, and returns. No command is opened. `Capture::keep_file` still refuses to copy a protected patch path, as a second line.
+
+**Reading headers** (`patch_paths` in `src/hook.rs`, round 1). Codex trims each line before it matches a header, and accepts CRLF line ends, blank lines around the patch and a `<<'EOF'` wrapper. `patch_paths` trims every line with `str::trim`, matches the four markers and needs no envelope. Any line Codex takes as a header is therefore one for Saqta too, with the same path text: envelope and wrapper lines match no marker, so they can't hide anything. Inside an update hunk Codex only trims the end of a `Move to` line, which is stricter than what Saqta does. A line-for-line port would follow one Codex version and fail open on a later, more lenient one. A path with a NUL can't exist, so it is skipped and the rest of the patch is still kept. The one cost: header text in an update's context lines counts as a header. That file gets a copy it didn't need, or the patch is denied if the file is protected. Undo still works (`header_text_in_context_lines_is_kept_and_undo_still_works`).
+
+**Two readings of a path with `..`** (round 2). Current Codex removes `..` by text (`PathUri::join`), so `link/../x` is `x`. An older Codex lets the kernel do it, and the kernel follows `link` first. Saqta can't tell which runs, so it uses both.
+- Capture, `src/hook.rs`. `patch_targets` returns the path as it is when it has no `..`, which keeps today's effects (R5). Otherwise it returns the reading by text (`normalize`) and the kernel reading (`kernel_reading`: the folder through `fs::canonicalize`, the name as written). If the folder can't be reached, only the reading by text is used (R6). No target holds `..`, so capture never records a path nobody names (R3), and `canonical_target` never sees `..` from a Codex patch. `capture_targets` collects the targets and keeps one per file, using `file_key` (the folder resolved, the name kept) (R2).
+- Guard, `claude::hook::protected_target`. It now checks three things: the path by text, the kernel's reading, and the kernel's reading of the path by text (the new one). Each follows symlinks through `resolve`. That last check denies `link/../alias` when `alias` points at a protected file.
+- One rule for two guards. The Codex hook gives `protected_target` the joined path with its `..`, and Claude Code's `guard` gives it the tool's path. Both get the same three checks from one function, so the rule lives in one place.
 
 ## Acceptance checklist
 | # | Item | Result | Proven by (test name or command) |
 |---|---|---|---|
-| 1 | Edit journaled and undone | pass | `claude_files::edit_is_journaled_and_undone` |
-| 2 | Read-only file keeps mode 444 | pass | `readonly_file_keeps_its_mode` |
-| 3 | In-place write is a modify, inode kept | pass (see deviation 3) | `in_place_write_is_a_modify` |
-| 4 | Write in new folders, births, R4 sees the birth | pass | `write_in_new_folders_creates_and_undoes` |
-| 5 | Write over an existing file | pass (see deviation 2) | `write_over_existing_file` |
-| 6 | NotebookEdit journaled | pass | `notebook_edit_is_journaled` |
-| 7 | Rejected call pending, refused, kept by gc, closed by the next prompt | pass | `rejected_call_closes_on_next_prompt` |
-| 8 | No result stays open; late PostToolUse records | pass | `rejected_call_without_a_result_stays_open` |
-| 9 | Symlink refusal changes nothing, both paths watched | pass | `symlink_refusal_changes_nothing` |
-| 10 | Identical bytes are no change | pass | `identical_bytes_are_not_a_change` |
-| 11 | Stale edit keeps both versions | pass | `stale_edit_keeps_both_versions` |
-| 12 | CRLF/BOM not stale; binary not checked | pass | `crlf_and_bom_are_not_stale` |
-| 13 | Hard link's other name untouched | pass | `hard_link_other_name_untouched` |
-| 14 | Subagent rejection closes from the agent transcript only | pass | `subagent_rejection_closes_from_the_agent_transcript` |
-| 15 | SubagentStop closes only its agent | pass | `subagent_stop_closes_only_its_agent` |
-| 16 | Stop and StopFailure close main-thread calls only | pass | `stop_closes_main_thread_calls_only` |
-| 17 | SessionEnd closes its session only | pass | `session_end_closes_the_session_only` |
-| 18 | Gone process closed by SessionStart, gc, undo; wrong start is gone; null start stays | pass | `gone_claude_process_is_closed_by_session_start_and_gc` |
-| 19 | Four concurrent closers journal once | pass | `concurrent_closers_journal_once` |
-| 20 | Crash after append finishes without duplicates | pass | `crash_after_append_finishes_without_duplicates` |
-| 21 | Copy failure warns, records a gap; directory is quiet | pass | `copy_failure_warns_and_records_a_gap` |
-| 22 | Guard still denies, opens nothing | pass | `guard_still_denies_and_opens_nothing` |
-| 23 | Quiet events print nothing, also malformed | pass | `quiet_events_print_nothing` |
-| 24 | Oversized input fails open with a message | pass | `oversized_input_fails_open_with_a_message` |
-| 25 | Later change needs `--force`, newer version kept | pass | `edited_file_conflict_needs_force` |
-| 26 | Edit then supervised command, undo chain | pass | `edit_then_supervised_command_undo_chain` |
-| 27 | Duplicate PreToolUse opens one call | pass | `duplicate_pre_tool_use_opens_one_call` |
-| 28 | Ten hooks, `hooks 10/10`, M7a uninstall (both paths), reinstall advice | pass | `claude::init_writes_script_settings_and_registration`, `uninstall_removes_an_m7a_install`, `init_on_old_install_advises_reinstall` |
-| 29 | Subagent Bash rejection never claimed; SubagentStop clears its markers | pass | `claude::subagent_rejected_bash_call_is_never_claimed`, `subagent_stop_clears_its_markers` |
-| 30 | Codex apply_patch tests unchanged and passing | pass | `cargo test --locked --test codex` (21 passed, file untouched) |
-| 9.1 | fmt, clippy, all tests | pass | 369 passed, 1 ignored (main: 336) |
-| 9.2 | New tests fail on main | pass | see Evidence below |
-| 9.3 | Probe 2 replayed in order | pass | `probe_two_replays_in_order` |
-| 9.4 | Hook time for 256 KiB | done | `scripts/file-tool-hooks.py 20`, see Measurements |
-| 9.6 | `cargo deny fetch`, review bundle | pass | bundle checks fmt, clippy, test, proc-mem, harness-256, doctor, deny all PASS |
+| 1 | The 23 round-1 files that round 2 may not change still match | pass | E3, `r2/unchanged-files.txt`: 23 OK. `src/capture.rs` and `src/claude/calls.rs` have no diff against `HEAD` |
+| 2 | check-models prints eleven `ok` lines, exit 0 | pass | `scripts/check-models.sh` |
+| 3 | Counterexample sequences match the README | pass | `target/m7c-evidence/counterexamples.txt`, quoted below. Final states also show the main, sub or bg call each README row names |
+| 4 | CI `models` job added, `check` job unchanged | pass (not yet run on GitHub) | `git diff --numstat .github/workflows/ci.yml`: 13 added, 0 removed |
+| 5 | `models PASS` in the bundle summary | see this bundle | `SUMMARY.txt` (the bundle runs after this report is written) |
+| 6 | The two replay tests pass | pass | `write_without_post_tool_use_is_recorded`, `waiting_subagent_call_survives_stop_and_prompt` |
+| 7 | Each replay test fails under its shortcut | pass | 10.3: `left: []`, `right: ["delete", "create"]`. 10.4: `left: "finished"`, `right: "pending"` |
+| 8 | `models_name_real_tests` passes, and fails on a rename | pass | 10.5: `docs/models/README.md names claude::background_marker_survives_the_batch, but tests/claude.rs has no fn background_marker_survives_the_batch` |
+| 9 | `patch_to_protected_files_is_denied` passes; both patch tests fail without the guard | pass | Round 0, with `HEAD`'s `src/hook.rs`: both fail with `left: ""`, `patch_add_update_delete_move_and_undo` passes |
+| 10 | Nothing left behind (round 0) | pass | `src/claude and tests/claude.rs unchanged`, 28 OK, claude_files 31, codex 22, models 1 |
+| 11 | fmt, clippy, 378 tests (round 1) | pass | fmt and clippy clean; `cargo test --locked`: 378 passed, 0 failed, 1 ignored across 16 binaries (codex 25) |
+| 12 | The three new tests fail on round 0's `src/hook.rs` | pass | `r1/tests-on-r0.txt`: `left: ""`; a panic in `last_id` (`tests/common/mod.rs:501`); `left: ["modify"]`, `right: ["delete", "modify"]` |
+| 13 | The round-0 probes no longer get through | pass | `r1/codex-header-probe.txt`: exact, leading space, trailing space, blank line and `<<EOF` all DENIED; `ordinary ` records `delete` with a copy |
+| 14 | The models still give the same outcomes | pass | `scripts/check-models.sh`: the same eleven `ok` lines as round 0, rechecked in round 2 |
+| 15 | T1: a patch with `missing/../ordinary` and `link/../ordinary` keeps two deletes with copies, nothing through `missing`; undo restores the tree and the other folder's file still holds B | pass | `codex::dotdot_patch_paths_keep_both_readings` |
+| 16 | T2: `link/../alias`, `inlink/../hooks.json` and `missing/../.codex/hooks.json` are denied with no command opened; `link/../ordinary` is not denied | pass | `codex::dotdot_patch_paths_to_protected_files_are_denied` |
+| 17 | T3: Claude Code's guard denies an Edit of `dirlink/../link.json` (and a Write of `dirlink/../cfg/settings.local.json`) | pass | new cases in `claude::guard_denies_protected_file_edits` |
+| 18 | T1 to T3 fail on round 1's `src/hook.rs` and `src/claude/hook.rs` | pass | E1, `r2/tests-on-r1.txt`. T3: `left: ""` for `Edit dirlink/../link.json`. T2: `left: ""` for `link/../alias`. T1: effects were `create .../project/missing/ordinary` with no copy and no effect for `project/ordinary` |
+| 19 | Each test depends on the right file | pass | E1b and E1c: with round 1's `claude/hook.rs` T2 and T3 fail and T1 passes; with round 1's `src/hook.rs` T1 fails and T2 and T3 pass |
+| 20 | The `..` probe no longer gets through | pass | E2, `r2/dotdot-probe.txt`: `missing/../ordinary` and `link/../ordinary` keep a copy of `ordinary`, `link/../alias` is DENIED. The extra `create outside/ordinary` is the kernel reading's file, which doesn't exist there |
+| 21 | fmt, clippy, 383 tests | pass | `r2/evidence-run.txt`: 383 passed, 0 failed, 1 ignored (378 plus five new test functions: three unit tests in `src/hook.rs`, two in `tests/codex.rs`; T3 is inside an existing test) |
 
-### Evidence: the new tests on main (`1bec84d`)
-Run in `git worktree add target/main-wt 1bec84d` with the new and changed test files and the fixtures copied in, `CARGO_TARGET_DIR=target/main-wt-build`. Full output kept in `target/m7b-main-evidence.txt`. The worktree was removed afterwards.
-- claude_files: 26 failed, 2 passed (`guard_still_denies_and_opens_nothing`, `quiet_events_print_nothing`, both expected to pass).
-- 23 of the 26 fail first with `no command for toolu_...` (main journals nothing for file tools): tests 1 to 20, 25, 26 and the replay test.
-- `copy_failure_warns_and_records_a_gap`: left `""`, right the couldn't-keep `systemMessage`.
-- `duplicate_pre_tool_use_opens_one_call`: left 0 commands, right 1.
-- `oversized_input_fails_open_with_a_message`: broken pipe (main stops reading at 16 MiB).
-- claude.rs: 5 failed. `init_writes_script_settings_and_registration` (PostToolUse matcher "Bash"), `init_merges_existing_settings_and_hooks` (Stop has 1 group, not 2), `init_on_old_install_advises_reinstall` (no advice line), `subagent_stop_clears_its_markers` (`toolu_fore` still pending), `subagent_rejected_bash_call_is_never_claimed` (the person's command was held: `[saqta 1] Restored 1 file with uncommitted edits`).
-- `uninstall_removes_an_m7a_install` passes on main, as expected: an M7a install is what main writes.
+Counterexample sequences (each starts at `Initial`):
 
-### Existing tests changed
-- `init_writes_script_settings_and_registration`: asserts the ten groups and `hooks 10/10` (asked by the prompt).
-- `init_merges_existing_settings_and_hooks`: Saqta now adds its own Stop group, so `Stop == existing` became `Stop[0] == existing Stop[0]` and two groups. It still proves the person's Stop hook survives.
-- `tests/common/mod.rs`: the sandbox also strips `SAQTA_TEST_ABORT_CLOSE` from the inherited environment.
-- `guard_denies_protected_file_edits` is unchanged. Its allowed edits now open one journal (they share one tool_use_id, so the duplicate rule opens only one); its assertions are about stdout and the log and still hold.
+```
+ClaudeFileCalls-decide-by-event          PreToolUse Approve Write SessionEnd
+ClaudeFileCalls-no-gone-sweep            PreToolUse Crash NextSession
+ClaudeFileCalls-prompt-closes-all        PreToolUse Stop UserPromptSubmit
+ClaudeFileCalls-stop-closes-all          PreToolUse Stop
+ClaudeMarkers-background-any-result      PreToolUse Approve Start
+ClaudeMarkers-batch-clears-background    PreToolUse Approve PostToolBatch Start
+ClaudeMarkers-no-agent-transcript        PreToolUse Reject PersonTypes
+ClaudeMarkers-no-markers                 PersonTypes
+ClaudeMarkers-no-transcript-check        PreToolUse Reject PersonTypes
+```
 
 ## Decisions
-- [0032 Claude Code's file tools](../docs/decisions/0032-claude-code-file-tools.md): journal at PreToolUse, decide by observing when an event proves the call is over, stale check, pending status.
+- [0033](../docs/decisions/0033-codex-patch-guard.md): deny Codex patches to protected paths.
+- [0034](../docs/decisions/0034-design-models-in-ci.md): keep the design models in the repository and check them in CI.
 
 ## Measurements
-Release build, 256 KiB file, 20 runs, two runs of `scripts/file-tool-hooks.py 20`. AMD Ryzen 9 9900X (24 threads), WSL2, kernel 6.18.58.1-microsoft-standard-WSL2, ext4.
+Machine: AMD Ryzen 9 9900X, 24 threads, WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`. Java: `openjdk version "21.0.13.1" 2026-11-17`.
 
-| Hook | Median | Max |
-|---|---|---|
-| PreToolUse (open: journal, copy, call file, index) | 2.2 ms, 2.2 ms | 5.5 ms, 5.7 ms |
-| PostToolUse (close: compare, append, finish) | 1.6 ms, 1.7 ms | 1.9 ms, 2.4 ms |
-
-## Deviations from the prompt
-1. Test 4's R4 check (a later `saqta exec --session` deleting `.env.local` is not held) runs inside `write_in_new_folders_creates_and_undoes` through a helper. As a control, the person's own `.env.prod` deleted the same way is restored with exit 77.
-2. Test 5: fixture05's real `originalFile` is `one\nTWO\nthree\n`, because the probe ran fixture02 first. Starting from the probe's original file would make it a stale case. The test replays fixture02, then fixture05; undoing both returns `one\ntwo\nthree\n`.
-3. Test 3: undo of a modify moves the file through the undo folder, which a mode 555 folder refuses. The test asserts that the first undo fails with Permission denied and changes nothing, then makes the folder writable and runs `saqta undo ID --resume`, which restores the bytes with the same inode.
-4. Test 8: there is no PostToolUse payload for fixture03. The test uses fixture02's, with the tool_use_id and `originalFile` changed.
-5. Tests 7 and 8: the recorded UserPromptSubmit is from probe 2. The tests move it to session 1 (`session_id`, `transcript_path`).
-6. Test 18: the hook's parent is the test process, so a gone process is made by editing `claude-call.json` (`claude_pid` of a reaped child, or `claude_start` plus one).
-7. A call whose main transcript did not exist at PreToolUse (null offset) is read from 0 at UserPromptSubmit. The prompt only defines 0 for the agent transcript. Tool use ids are unique, so an older result can't exist.
-8. A deny-floor path has `before: null` and `failed: true`, so the table's "absent" rows don't fit it. `decide` gives it "not protected" if something exists now, else nothing. Never a create.
-9. Births are recorded for every watched path that did not exist and is now a regular file, the link target included, not only the "target" role.
-10. The fault switch is a new `SAQTA_TEST_ABORT_CLOSE` (debug builds only), because `SAQTA_TEST_ABORT_AFTER` counts undo steps.
-11. `remove_entry` removes an index entry only while it still names the same command.
-12. A file-tool PreToolUse without `cwd`: the guard still runs for an absolute path, then the hook prints the couldn't-keep message with reason `missing cwd` and opens nothing.
-13. `claude-call.json` is part of the log cache's source stamp, and the summary version went from 3 to 4, so a row cached as "incomplete" in the instant before the call file existed can't hide "pending".
-14. `saqta gc --dry-run` doesn't close gone calls, because closing writes the journal.
-15. If the copy can't be read for the stale check, the check is skipped and logged instead of failing the close. A file that can't be read for comparison counts as changed, so the change is recorded with its copy.
-16. A leftover `replaced-<seq>` from a closer that crashed before appending is replaced: no effect refers to it yet.
-17. A close that finishes after a crashed closer uses the exit status of the event that finished it, so it can say 1 although PostToolUse had fired.
-18. Added `scripts/file-tool-hooks.py` for 9.4, and the unit test `agent_transcript_follows_the_live_layout`.
+- `check-models.sh`: 10.1 s with the TLC download, 8.7 to 10.5 s with it cached.
+- Distinct states, in `expected.txt` order: 5978, 96, 70, 18, 52, 7982, 3, 25, 57, 67, 189.
+- `cargo test --locked` (round 2): 383 passed, 1 ignored, 38 s wall. codex 27 tests in 1.87 s, claude 47 in 4.58 s, claude_files 31 in 2.02 s.
+- Skips printed here: tmpfs mount (needs root), pnpm, pytest, backing-device collision (twice).
 
 ## Known gaps and risks
-- Undo of an edit Claude Code wrote in place in a read-only folder needs the folder writable. It stops before changing anything, and `--resume` finishes later (documented).
-- Stale case: undo also removes the person's change made while the prompt waited. Saqta warns and keeps Claude Code's text, but builds no restorable version from it.
-- Two file-tool calls on the same file at once: the second call's copy can predate the first call's write, so the first call's output survives only as Claude Code's replaced text from the stale check. Not seen in the probes; Claude Code ran file edits one at a time there.
-- If PostToolBatch ever arrived before PostToolUse, the call would finish with exit code 1 and no stale warning. Not seen in the probes.
-- `calls::gone` assumes a hook's parent is Claude Code itself, as measured in 2.1.339. If a version put a short-lived process in between, SessionStart, gc or undo could close a call early. A file changed after such a close would not be journaled.
-- MultiEdit is matched but untested live: it does not exist in 2.1.339.
-- The subagent transcript path is the 2.1.339 layout. A different layout means rejected subagent calls close only at PostToolBatch, SubagentStop or SessionEnd.
-- An open call keeps its copy until it closes. A crashed Claude Code leaves calls pending until the next SessionStart, gc or undo.
+- The Codex guard is not live-tested. There is no Codex subscription to test with.
+- **Claude Code's file-call capture of a `file_path` with `..`** (`claude::calls::keep_and_record`) is unchanged. Only the guard got the second reading. Which file Claude Code writes, by text or through the kernel, needs a live probe.
+- **`canonical_target` in `src/capture.rs`** still drops a `..` that walks up past a folder that doesn't exist, so it can name a path nobody touches. Codex patches no longer reach that branch. Claude Code's file-call capture still can.
+- The kernel reading comes from `fs::canonicalize` (glibc `realpath`). It follows symlinks in order, but it does not check that the kernel would let it step through a folder before `..`. It can name a file the real kernel would refuse. The extra copy is harmless.
+- A kernel-reading file that doesn't exist gets a `create` record. If an older Codex creates it, undo removes it. Otherwise undo finds nothing.
+- A patch for another environment (`*** Environment ID:`) is read against the local disk, so it can get unneeded copies or a needless denial.
+- The hook reads at most 16 MiB of input. A larger payload fails open.
+- Header text in an update's context lines can cause an unneeded copy or a needless denial.
+- The models check the design, not the Rust code. The replay tests connect the two.
+- The models assume: each Bash call has its own command text; you can't type a `!` command while a permission prompt is open; a prefix starts within milliseconds of approval; one file per file-tool call; Claude Code behaves as measured on 2.1.337 and 2.1.339.
+- If Codex sends PostToolUse for a denied patch, `hook.log` gets one harmless line. It is `no matching patch PreToolUse`, or `No such file or directory` when the store has no command yet (round 0 of this report named only the first).
+- `models` needs the network once per checkout. A bundle run in an offline sandbox with no cached jar will show `models FAIL`, unless `TLA2TOOLS` points at a copy.
+- `target/m7c-evidence/` is not copied into the bundle. The key lines are quoted here.
 
 ## Questions for review
-1. Should undo of a stale edit offer a way to reapply the person's change from `replaced-<seq>`, or is the warning enough?
-2. Is recording births for a "link target" right, given Claude Code refuses symlink targets today?
-3. Should undo learn to restore a modify in place when the folder is read-only, instead of needing `--resume` after a chmod?
-4. Is exit code 1 for a call closed by a batch, Stop or SessionEnd the right signal in `saqta log`, or should such calls get their own status word?
 
-## r1
-### Fixes
-1. `in_place_write_is_a_modify` decided by the user's permissions, so it failed as root (or with CAP_DAC_OVERRIDE, or in a user namespace mapped to root): root ignores the mode 555 folder and the first undo succeeds. The test now probes with `folder_refuses_writes` after the call closes. When the folder refuses writes, it keeps r0's assertions: the first undo fails with Permission denied and leaves `A\n`, then `undo --resume` succeeds after the folder is made writable. Otherwise it prints `SKIP: a mode 555 folder does not stop this user (root or CAP_DAC_OVERRIDE); checking a plain undo` and asserts that a plain `saqta undo ID` succeeds. Both branches end with `a\n` and the same inode.
-2. `saqta undo ID --dry-run` closed a pending call whose Claude Code process was gone: it wrote `end` and `post.log` and dropped the copy. `restore::run` now closes gone calls only without `--dry-run`. A dry run refuses a pending call, and when the process is gone (`calls::is_gone`) the message adds `. Claude Code has exited, so `saqta undo ID` without --dry-run records it first`. `docs/claude-code.md` now says dry runs change nothing and refuse a pending call.
-3. `docs/claude-code.md`: init adds "three things", not four.
+**Round 1's question is answered.** Both readings are now kept and checked (R1 to R6). Claude Code's guard got the missing check through `protected_target` (R4). Its file-call capture and `canonical_target` are left as the prompt said.
 
-### Evidence
-`unshare -r true` works on this machine (uid 0 inside). Outputs are in `target/m7b-r1-evidence/`.
+**1. R2 and R5 meet.** `capture_targets` keeps one target per file, found with `file_key`, for every path, not only for paths with `..`. Two headers that name one file through different symlinked spellings used to give two effects. They now give one. I read that as R2 ("two headers name the same file"). If R5 should win for plain paths, `file_key` would apply only to targets that came from a path with `..`.
 
-| Run | Result |
-|---|---|
-| r0's `in_place_write_is_a_modify` under `unshare -r` | FAILED at tests/claude_files.rs:393, `assertion failed: !o.status.success()` (reproduces the review) |
-| r0's test, normal user | ok |
-| r1's test under `unshare -r` | ok, printed the SKIP line (plain undo, inode kept) |
-| r1's test, normal user | ok, no SKIP line (refusal branch, then `--resume`) |
-| new `dry_run_never_closes_a_pending_call` against r0 (r0 bundle source under `target/`, own `CARGO_TARGET_DIR`) | FAILED at the first assertion, `assertion failed: !o.status.success()`: r0's dry run exits 0 |
-| new test on r1 | ok |
+**2. Should a missing kernel-reading file get a `create` record?** Probe row 3 shows `create outside/ordinary` when that file doesn't exist. I kept it: R1 wants a create for a missing file, and it lets undo remove a file an older Codex creates there. It costs one extra row in `saqta show`.
 
-The r0 copy and its build folder were removed afterwards.
+**3. Is `fs::canonicalize` close enough to the kernel's reading?** See the third known gap. I added `unreadable_folder_leaves_the_reading_by_text` for the case where it does fail (looking inside a closed folder). A reading that succeeds where the kernel would refuse only adds a copy.
 
-### New test
-`dry_run_never_closes_a_pending_call`: a pending call whose process is gone. `undo --dry-run` fails with the pending message and the "Claude Code has exited" hint. The command stays pending with no `end` and its copy still in `q/main/ID/`. A real undo then exits 0 and the command is finished with zero effects. A dry run on a call whose process is alive fails with the pending message and no hint.
-
-### Test count
-370 passed, 1 ignored (r0: 369). `tests/claude_files.rs`: 29 tests.
+**Deviations from the prompt.**
+- No content of the prompt is contradicted. The prompt gave no code, so every function, test name and comment is mine.
+- Extra tests beyond T1 to T3: three unit tests in `src/hook.rs` (`patch_targets_keep_both_readings_of_dotdot`, `capture_targets_name_each_file_once`, `unreadable_folder_leaves_the_reading_by_text`), a control patch in T2, and a Write case in T3. No existing assertion was changed. `git diff --numstat tests/claude.rs` shows additions only.
+- clippy failed twice on my own new unit-test code (`cloned_ref_to_slice_refs`, `non_octal_unix_permissions`). I fixed only that test code and reran E1 to E4 on the final files, so the checksums in `r2/sums-r2.txt` and `r2/sums-changed.txt` are the final ones.
+- My first version of the unreadable-folder test assumed the wrong thing about `realpath` and failed. It left two folders under `target/saqta-tests/`. I removed them (after `chmod`), and rewrote the test.
+- E1 ran with `--no-fail-fast`, because plain `cargo test` stops at the first failing binary and the Codex tests never ran. I also ran the two halves separately (E1b, E1c) to show which file each test depends on.
+- The ADR is 292 words by `wc -w`, which counts the heading marks.
+- No network was used this round. Round 0's `curl` of two public Codex parser files is the only extra network use of the whole task.
+- Round 2's probes and scripts are in `target/m7c-evidence/r1/` and `r2/`. Small helper scripts are in the session scratchpad.

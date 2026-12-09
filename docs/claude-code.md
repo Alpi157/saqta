@@ -55,6 +55,8 @@ Supervised commands can't change the project's `.claude/settings*.json`.
 Claude's Edit, Write, MultiEdit and NotebookEdit tools write from inside Claude
 Code, where the supervisor can't see them. The PreToolUse hook and the deny
 rules refuse those tools on the same protected files, in every permission mode.
+The guard reads a path's `..` both by text and through symlinks, so `dir/../file`
+can't reach a protected file, whatever `dir` points to.
 
 # Claude's file edits
 
@@ -152,3 +154,6 @@ can't be read: Saqta says so and keeps no version.
 Only `/tmp/claude-<hex>-cwd` has been seen as the cwd file. If Claude Code ever
 writes it elsewhere, Saqta records it like any file, and undo of that command
 then needs `--force`.
+
+Two TLA+ models check the design of markers and file-tool calls against Claude
+Code's measured behavior: see [docs/models](models/README.md).

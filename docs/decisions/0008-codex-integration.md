@@ -39,3 +39,6 @@ later settings changes. Waiting for background jobs would change shell behavior.
 Users must trust three hooks once. Separate mounts increase copying. Hooks cannot
 make Codex stop abandoned commands. Existing M2 capture races and crash limits
 remain. Installation ownership receipts must be kept for safe uninstall.
+
+Changed by [0033](0033-codex-patch-guard.md): a patch to a protected path is now
+denied.

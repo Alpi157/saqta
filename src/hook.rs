@@ -1,4 +1,6 @@
-//! Codex hooks are deliberately silent and fail open.
+//! Codex hooks fail open: on any error they print nothing, log to hook.log and
+//! exit 0. They print only a Bash rewrite or the denial of a patch to a
+//! protected path.
 use crate::{
     capture::Capture,
     journal::{self, Journal},
@@ -7,10 +9,11 @@ use crate::{
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, HashSet},
     fs,
     io::{Read, Write},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub fn quote(bytes: &[u8]) -> Vec<u8> {
@@ -49,6 +52,83 @@ pub fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+/// The headers of Codex's apply_patch format, and whether each one updates
+/// its file in place (so its copy is a modify, not a delete).
+const PATCH_HEADERS: [(&str, bool); 4] = [
+    ("*** Add File: ", false),
+    ("*** Update File: ", true),
+    ("*** Delete File: ", false),
+    ("*** Move to: ", false),
+];
+/// The paths a patch names, read at least as leniently as Codex reads them.
+/// Codex trims each line before it matches a header, and accepts CRLF line
+/// ends, blank lines around the patch and a `<<'EOF'` wrapper
+/// (codex-rs/apply-patch/src/parser.rs). Saqta trims every line the same way
+/// and needs no envelope, so it never finds fewer paths than Codex. It can
+/// find more, such as header text in an update's context lines: that path
+/// only gets a copy it didn't need. A path with a NUL can't exist and is
+/// skipped.
+fn patch_paths(patch: &str) -> Vec<(&str, bool)> {
+    patch
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            PATCH_HEADERS
+                .iter()
+                .find_map(|&(header, update)| Some((line.strip_prefix(header)?, update)))
+        })
+        .filter(|(path, _)| !path.is_empty() && !path.contains('\0'))
+        .collect()
+}
+/// The files a patch path, joined to the working directory, can name. A path
+/// without `..` names one. A path with `..` has two readings. Current Codex
+/// removes `..` by text, so `link/../x` is `x` whatever `link` is
+/// (codex-rs/utils/path-uri). Older Codex let the kernel do it, and the kernel
+/// follows `link` first. Saqta can't tell which Codex runs, so it keeps both
+/// files. A target never holds `..`, so capture records only a path that a
+/// reading names. The kernel reading needs a folder that exists. Without one,
+/// the reading by text stands alone.
+fn patch_targets(joined: &Path) -> Vec<PathBuf> {
+    if !joined.components().any(|c| c == Component::ParentDir) {
+        return vec![joined.to_owned()];
+    }
+    let by_text = normalize(joined);
+    let kernel = kernel_reading(joined).filter(|k| *k != by_text);
+    std::iter::once(by_text).chain(kernel).collect()
+}
+/// The kernel's reading of a path with `..`: its folder resolved through
+/// symlinks, with the name as written. None when the folder can't be reached,
+/// or the path ends in `..` and has no name.
+fn kernel_reading(joined: &Path) -> Option<PathBuf> {
+    let name = joined.file_name()?;
+    let folder = fs::canonicalize(joined.parent()?).ok()?;
+    Some(folder.join(name))
+}
+/// Two paths with the same key name the same file: the folder resolved, the
+/// name kept as written. A folder that doesn't exist leaves the path as is.
+fn file_key(path: &Path) -> PathBuf {
+    match (
+        path.parent().and_then(|p| fs::canonicalize(p).ok()),
+        path.file_name(),
+    ) {
+        (Some(folder), Some(name)) => folder.join(name),
+        _ => normalize(path),
+    }
+}
+/// What capture keeps for a patch: each path's targets, once per file.
+fn capture_targets(names: &BTreeMap<PathBuf, bool>) -> Vec<(PathBuf, bool)> {
+    let mut targets = BTreeMap::new();
+    for (joined, update) in names {
+        for target in patch_targets(joined) {
+            targets.insert(target, *update);
+        }
+    }
+    let mut seen = HashSet::new();
+    targets
+        .into_iter()
+        .filter(|(path, _)| seen.insert(file_key(path)))
+        .collect()
 }
 pub fn log(reason: &str) {
     if let Ok(home) = paths::home() {
@@ -111,32 +191,29 @@ fn handle() -> Result<()> {
                 bail!("relative cwd");
             }
             let patch = field(&v["tool_input"], "command")?;
-            if !patch.starts_with("*** Begin Patch\n")
-                || !patch.trim_end().ends_with("*** End Patch")
-            {
-                bail!("invalid patch envelope");
-            }
-            let mut names = std::collections::BTreeMap::new();
-            for line in patch.lines() {
-                for prefix in [
-                    "*** Add File: ",
-                    "*** Update File: ",
-                    "*** Delete File: ",
-                    "*** Move to: ",
-                ] {
-                    if let Some(p) = line.strip_prefix(prefix) {
-                        if p.is_empty() || p.contains('\0') {
-                            bail!("invalid patch path");
-                        }
-                        names.insert(cwd.join(p), prefix == "*** Update File: ");
-                    }
-                }
+            let mut names = BTreeMap::new();
+            for (p, update) in patch_paths(patch) {
+                names.insert(cwd.join(p), update);
             }
             if names.is_empty() {
                 bail!("patch has no paths");
             }
-            let reference = json!({"session_id":field(&v,"session_id")?,"tool_use_id":field(&v,"tool_use_id")?});
             let home = paths::home()?;
+            let canonical = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+            let protected = paths::Protected::load(&canonical);
+            if let Some(p) = names
+                .keys()
+                .find(|p| crate::claude::hook::protected_target(&protected, p))
+            {
+                let reason = format!(
+                    "Saqta protects {}. A person can change it from their own terminal, for example with saqta uninstall --codex.",
+                    journal::display(p)
+                );
+                let output = json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}});
+                std::io::stdout().write_all(serde_json::to_string(&output)?.as_bytes())?;
+                return Ok(());
+            }
+            let reference = json!({"session_id":field(&v,"session_id")?,"tool_use_id":field(&v,"tool_use_id")?});
             let j = Journal::start_session(
                 home,
                 &["apply_patch".into()],
@@ -149,7 +226,7 @@ fn handle() -> Result<()> {
                 serde_json::to_vec(&reference)?,
             )?;
             let mut capture = Capture::new(j)?;
-            for (p, update) in names {
+            for (p, update) in capture_targets(&names) {
                 capture.patch_path(&p, update)?;
             }
         }
@@ -200,6 +277,139 @@ mod tests {
         os::unix::{ffi::OsStringExt, fs::PermissionsExt},
         process::Command,
     };
+
+    #[test]
+    fn patch_paths_read_headers_like_codex() {
+        let header = patch_paths;
+        // Codex trims each line with str::trim before it matches a header.
+        for line in [
+            "*** Delete File: a",
+            "  *** Delete File: a",
+            "\t*** Delete File: a ",
+            "*** Delete File: a\r",
+            "\u{a0}*** Delete File: a\u{3000}",
+        ] {
+            assert_eq!(header(line), [("a", false)], "{line:?}");
+        }
+        assert_eq!(header("*** Update File: a"), [("a", true)]);
+        assert_eq!(header("*** Add File: a"), [("a", false)]);
+        assert_eq!(header("  *** Move to: b  "), [("b", false)]);
+        // The space after the colon belongs to the header, the rest to the path.
+        assert_eq!(header("*** Delete File:  a"), [(" a", false)]);
+        // No path: added content, an empty path, a NUL, other markers.
+        for line in [
+            "+*** Delete File: a",
+            "*** Delete File:",
+            "*** Delete File: a\0b",
+            "*** End Patch",
+            "*** Delete file: a",
+        ] {
+            assert!(header(line).is_empty(), "{line:?}");
+        }
+        // No envelope is needed, and a wrapper doesn't hide the headers.
+        let patch = "<<'EOF'\r\n\r\n*** Begin Patch\r\n*** Update File: x\r\n*** Move to: y\r\n@@\r\n-a\r\n+b\r\n*** End Patch\r\nEOF\r\n";
+        assert_eq!(patch_paths(patch), [("x", true), ("y", false)]);
+    }
+
+    // A new folder under target/saqta-tests, with `outside/dir` next to the
+    // project and `project/link` pointing at it.
+    fn dotdot_fixture(name: &str) -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/saqta-tests")
+            .join(format!("{name}-{}-{}", std::process::id(), journal::now()));
+        fs::create_dir_all(root.join("outside/dir")).unwrap();
+        fs::create_dir_all(root.join("project")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        std::os::unix::fs::symlink(root.join("outside/dir"), root.join("project/link")).unwrap();
+        root
+    }
+
+    #[test]
+    fn patch_targets_keep_both_readings_of_dotdot() {
+        let root = dotdot_fixture("dotdot-targets");
+        let project = root.join("project");
+        // Without `..`: the path as it is, even through a symlink.
+        let plain = project.join("link/x");
+        assert_eq!(patch_targets(&plain), std::slice::from_ref(&plain));
+        // By text, link/../x is project/x. The kernel goes through link.
+        assert_eq!(
+            patch_targets(&project.join("link/../x")),
+            [project.join("x"), root.join("outside/x")]
+        );
+        // No folder to follow: only the reading by text, never `missing/x`.
+        assert_eq!(
+            patch_targets(&project.join("missing/../x")),
+            [project.join("x")]
+        );
+        // A folder the kernel can't reach, or a path with no name.
+        assert_eq!(
+            patch_targets(&project.join("link/../missing/../x")),
+            [project.join("x")]
+        );
+        assert_eq!(
+            patch_targets(&project.join("link/..")),
+            std::slice::from_ref(&project)
+        );
+        // `..` above the root stays at the root.
+        assert_eq!(patch_targets(Path::new("/../../x")), [Path::new("/x")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_folder_leaves_the_reading_by_text() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dotdot_fixture("dotdot-closed");
+        let closed = root.join("outside/closed");
+        fs::create_dir_all(closed.join("sub")).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = fs::read_dir(&closed).is_err();
+        // By text this is project/closed/x. The kernel goes through `link` to
+        // outside, then can't look inside the closed folder.
+        let got = patch_targets(&root.join("project/link/../closed/sub/../x"));
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        if blocked {
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert!(got[0].ends_with("project/closed/x"), "{got:?}");
+        } else {
+            println!("SKIP: folder permissions don't stop this user");
+        }
+    }
+
+    #[test]
+    fn capture_targets_name_each_file_once() {
+        let root = dotdot_fixture("dotdot-once");
+        let project = root.join("project");
+        // A symlinked spelling of the project, as a cwd can be.
+        std::os::unix::fs::symlink(&project, root.join("alias")).unwrap();
+        let names: BTreeMap<PathBuf, bool> = [
+            project.join("missing/../ordinary"),
+            project.join("link/../ordinary"),
+            project.join("ordinary"),
+            root.join("alias/ordinary"),
+            project.join("other"),
+        ]
+        .into_iter()
+        .map(|p| (p, false))
+        .collect();
+        let got: Vec<PathBuf> = capture_targets(&names).into_iter().map(|t| t.0).collect();
+        // Sorted by path, one entry per file, nothing through `missing`.
+        assert_eq!(got.len(), 3, "{got:?}");
+        for want in [
+            project.join("other"),
+            project.join("ordinary"),
+            root.join("outside/ordinary"),
+        ] {
+            let key = file_key(&want);
+            assert_eq!(
+                got.iter().filter(|p| file_key(p) == key).count(),
+                1,
+                "{want:?} in {got:?}"
+            );
+        }
+        assert!(got.iter().all(|p| !p.starts_with(project.join("missing"))));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
