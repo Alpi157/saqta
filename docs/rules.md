@@ -56,6 +56,16 @@ the settings directories and refuses moves that would move an installation
 out of its registered location. A build that copies the project into a cache
 can write its own copies of the settings.
 
+A path through `/proc` means what it means to the command: `/proc/self`,
+`/proc/thread-self`, `/dev/fd/N`, `/dev/stdout` and a process's `root`, `cwd`
+and `fd/N` links reach the file the kernel reaches. A thread's write to its
+own `/proc/self/task/<tid>/comm` lands in procfs and records nothing. Those calls are kept and
+checked against the deny floor like any path. A link to a pipe, socket,
+terminal or unnamed file records nothing. In another mount or PID namespace
+Saqta can't follow them: the call is `not protected`, and it is refused if any
+reading Saqta can compute falls under the deny floor. See
+[0036](decisions/0036-proc-links-and-the-deny-floor.md).
+
 `saqta show` and the GAPS column in `saqta log` report `not protected` when
 existing data could have been lost without a retained copy. Failed path
 lookups keep the requested path in the journal. When observation establishes

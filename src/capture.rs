@@ -1,5 +1,6 @@
 //! Decode a stopped syscall, pin its parent directories, and journal its pre-images.
 mod context;
+mod procfs;
 use crate::{
     classify::{self, GitDeletion, Indexes},
     journal::{self, Detail, Effect, Journal, State},
@@ -569,7 +570,15 @@ impl Capture {
         } = targets;
         let denied = |p: &Target| match p {
             Ok(p) => self.denied(p, call.kind),
-            Err(p) => self.denied_path(&crate::hook::normalize(&p.requested), call.kind, false),
+            Err(p) => {
+                self.denied_path(&crate::hook::normalize(&p.requested), call.kind, false)
+                    || procfs::Outcome::of(&p.error).is_some_and(|outcome| {
+                        outcome
+                            .readings()
+                            .iter()
+                            .any(|reading| self.denied_path(reading, call.kind, false))
+                    })
+            }
         };
         let first_path = target_path(&first);
         let second_path = second.as_ref().map(target_path);
@@ -594,13 +603,27 @@ impl Capture {
             }
             return sys::answer(listener, n.id, true);
         }
+        // A descriptor of a pipe, socket, terminal or file with no name: no
+        // file data can be lost through it, so there is nothing to record.
+        if first.as_ref().is_err_and(|p| {
+            matches!(
+                procfs::Outcome::of(&p.error),
+                Some(procfs::Outcome::Nameless)
+            )
+        }) {
+            return sys::answer(listener, n.id, false);
+        }
         let missing = first
             .as_ref()
             .err()
             .or_else(|| second.as_ref()?.as_ref().err());
         if let Some(missing) = missing {
+            let watched = match procfs::Outcome::of(&missing.error) {
+                Some(procfs::Outcome::Missing(path)) => path,
+                _ => &missing.requested,
+            };
             let watch = (missing.error.kind() == io::ErrorKind::NotFound)
-                .then(|| MissingParent::watch(n.pid, &missing.requested))
+                .then(|| MissingParent::watch(n.pid, watched))
                 .flatten();
             if !sys::valid(listener, n.id) {
                 return false;

@@ -1,5 +1,5 @@
 //! Task identity, memory and filesystem context. Every context call starts a new epoch.
-use super::*;
+use super::{procfs, *};
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 pub(super) struct ResolutionRoot {
@@ -43,7 +43,7 @@ impl ResolutionRoot {
             )?;
             fs::read_link(format!("/proc/self/fd/{}", base.as_raw_fd()))?
         };
-        resolve_from(self, &base_path, path, follow, 0)
+        resolve_from(self, &base_path, path, follow, 0, pid)
     }
 }
 pub(super) struct Base {
@@ -208,7 +208,10 @@ impl NotificationResolver {
             if self.root_display.is_none() {
                 self.root_display = Some(fs::read_link(format!("/proc/{}/root", self.pid))?);
             }
-            if let (Some(base), Some(root)) = (&self.base, &self.root_display) {
+            // A folder in procfs takes the slow path: names there depend on who looks.
+            if let (Some(base), Some(root)) = (&self.base, &self.root_display)
+                && !procfs::reaches(&base.fd, base.stat.st_dev, base.mount)
+            {
                 base.path.strip_prefix(root).map_err(io::Error::other)?;
                 let fd = &base.fd;
                 let parent = &base.stat;
@@ -256,12 +259,51 @@ impl NotificationResolver {
 pub fn resolve(pid: u32, dirfd: i32, path: &OsStr, follow: bool) -> io::Result<Resolved> {
     NotificationResolver::new(pid).resolve(dirfd, path, follow)
 }
+/// The entry `name` in the pinned folder `parent`, named in Saqta's view.
+pub(super) fn entry(parent: OwnedFd, name: CString) -> io::Result<Resolved> {
+    let (stat, mount, birth) = sys::stat_capture_at(parent.as_raw_fd(), &name)?;
+    let (parent_stat, parent_mount) = sys::stat_mount_fd(parent.as_raw_fd())?;
+    entry_in(
+        parent,
+        parent_stat,
+        parent_mount,
+        name,
+        (stat, mount, birth),
+    )
+}
+fn entry_in(
+    parent: OwnedFd,
+    parent_stat: libc::stat,
+    parent_mount: Option<u64>,
+    name: CString,
+    (stat, mount, birth): sys::CaptureStat,
+) -> io::Result<Resolved> {
+    let mut canonical = fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))?;
+    if parent_stat.st_nlink == 0 {
+        let bytes = canonical.as_os_str().as_bytes();
+        if let Some(b) = bytes.strip_suffix(b" (deleted)") {
+            canonical = PathBuf::from(OsString::from_vec(b.to_vec()));
+        }
+    }
+    Ok(Resolved {
+        parent: Rc::new(parent),
+        path: canonical.join(OsStr::from_bytes(name.as_bytes())),
+        name,
+        mount: if stat.is_some() { mount } else { parent_mount },
+        stat,
+        requests: Vec::new(),
+        parent_dev: parent_stat.st_dev,
+        birth,
+        incarnation: std::cell::Cell::new(None),
+    })
+}
 fn resolve_from(
     root: &ResolutionRoot,
     base_path: &Path,
     path: &OsStr,
     follow: bool,
     depth: usize,
+    tid: u32,
 ) -> io::Result<Resolved> {
     if depth > MAX_SYMLINKS {
         return Err(io::Error::from_raw_os_error(libc::ELOOP));
@@ -287,29 +329,32 @@ fn resolve_from(
         .strip_prefix(&root.path)
         .map_err(io::Error::other)?;
     let parent_path = base_relative.join(OsStr::from_bytes(parent));
-    let parent = sys::open_target_parent(root.fd.as_raw_fd(), &cstr(parent_path.as_os_str())?)?;
+    // RESOLVE_IN_ROOT refuses a process's magic links with EXDEV, and in
+    // procfs `self` names Saqta: both walk again as the traced thread would.
+    let parent = match sys::open_target_parent(root.fd.as_raw_fd(), &cstr(parent_path.as_os_str())?)
+    {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            return procfs::resolve(root, base_path, path, follow, tid);
+        }
+        // In another namespace `self` and PID numbers mean other things in
+        // Saqta's view, so a failed lookup carries what the path can mean.
+        Err(e) if procfs::foreign(tid) => {
+            return Err(procfs::unknown(tid, &base_path.join(path), e));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return procfs::resolve_missing(root, base_path, path, follow, tid, e);
+        }
+        parent => parent?,
+    };
+    let (parent_stat, parent_mount) = sys::stat_mount_fd(parent.as_raw_fd())?;
+    if procfs::reaches(&parent, parent_stat.st_dev, parent_mount) {
+        return procfs::resolve(root, base_path, path, follow, tid);
+    }
     let requested = base_path.join(OsStr::from_bytes(raw));
     let name = cstr(OsStr::from_bytes(last))?;
-    let (stat, mount, birth) = sys::stat_capture_at(parent.as_raw_fd(), &name)?;
-    let mut canonical = fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))?;
-    let (parent_stat, parent_mount) = sys::stat_mount_fd(parent.as_raw_fd())?;
-    if parent_stat.st_nlink == 0 {
-        let bytes = canonical.as_os_str().as_bytes();
-        if let Some(b) = bytes.strip_suffix(b" (deleted)") {
-            canonical = PathBuf::from(OsString::from_vec(b.to_vec()));
-        }
-    }
-    let result = Resolved {
-        parent: Rc::new(parent),
-        name,
-        path: canonical.join(OsStr::from_bytes(last)),
-        mount: if stat.is_some() { mount } else { parent_mount },
-        stat,
-        requests: vec![requested],
-        parent_dev: parent_stat.st_dev,
-        birth,
-        incarnation: std::cell::Cell::new(None),
-    };
+    let found = sys::stat_capture_at(parent.as_raw_fd(), &name)?;
+    let mut result = entry_in(parent, parent_stat, parent_mount, name, found)?;
+    result.requests = vec![requested];
     if follow
         && result
             .stat
@@ -318,13 +363,13 @@ fn resolve_from(
     {
         let target = fs::read_link(result.proc_path())?;
         let mut followed = if target.is_absolute() {
-            resolve_from(root, &root.path, target.as_os_str(), true, depth + 1)?
+            resolve_from(root, &root.path, target.as_os_str(), true, depth + 1, tid)?
         } else {
             let base = result
                 .path
                 .parent()
                 .ok_or_else(|| io::Error::other("missing symlink parent"))?;
-            resolve_from(root, base, target.as_os_str(), true, depth + 1)?
+            resolve_from(root, base, target.as_os_str(), true, depth + 1, tid)?
         };
         followed.requests.extend(result.requests);
         followed.requests.push(result.path);
