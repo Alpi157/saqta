@@ -389,8 +389,15 @@ impl Rule {
             Self::R5 => "\n  Use git to change the repository database.",
             Self::R6 => "\n  Ask the user before changing files in these folders.",
         };
+        // R1 stops the command, so only the other rules let it run to the end.
+        let ran = match self {
+            Self::R1 => "",
+            _ => {
+                "\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay."
+            }
+        };
         format!(
-            "[saqta {id}] {title}\n  {listed}{advice}\n  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
+            "[saqta {id}] {title}\n  {listed}{advice}{ran}\n  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
 }
