@@ -71,7 +71,14 @@ existing data could have been lost without a retained copy. Failed path
 lookups keep the requested path in the journal. When observation establishes
 that a required component stayed
 missing through the call, the journal records a failed outcome and skips
-the attempt in the gap count. An uncertain outcome stays visible. An empty
+the attempt in the gap count. A watched folder that is deleted or moved away
+keeps that proof; only the missing name appearing, an inotify overflow or an
+unmount defeats it. So two processes removing one tree leave no gaps: each
+file is kept by whichever removes it, and the other's attempt is proven
+failed. A create (mkdir, mknod, symlink) whose folder is missing can't lose
+data and is journaled only once proven failed. See
+[0037](decisions/0037-missing-path-proof.md). An uncertain outcome stays
+visible. An empty
 directory can be restored from its recorded mode and timestamps. A symlink
 can be restored from a quarantined link with the original target bytes.
 

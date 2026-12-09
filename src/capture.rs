@@ -174,6 +174,14 @@ fn target_path(target: &Target) -> &Path {
     }
 }
 
+/// A call whose lookup found a missing path, waiting for proof that it failed.
+enum Attempt {
+    /// Journaled as "not protected"; the proof marks it a failed attempt.
+    Recorded(u64),
+    /// A create, which can't lose data: journaled only once proven failed.
+    Create(Box<Effect>),
+}
+
 struct CallTargets {
     call: Call,
     first: Target,
@@ -340,7 +348,7 @@ pub struct Capture {
     created: BTreeSet<OsString>,
     filesystems: HashMap<u64, (i64, OwnedFd)>,
     pending: HashMap<u32, Pending>,
-    unresolved: HashMap<u32, (u64, MissingParent)>,
+    unresolved: HashMap<u32, (Attempt, MissingParent)>,
     linked: BTreeMap<String, State>,
 }
 impl Capture {
@@ -628,24 +636,51 @@ impl Capture {
             if !sys::valid(listener, n.id) {
                 return false;
             }
-            if let Some(seq) = self.failure(
+            let effect = self.failure_effect(
                 n,
                 "not protected",
                 first_path,
                 second_path,
                 call.flags,
                 &missing.error.to_string(),
-            ) && let Some(watch) = watch
+            );
+            if call.kind == Kind::Create && missing.error.kind() == io::ErrorKind::NotFound {
+                // mkdir, mknod and symlink never replace an entry, so a create
+                // whose folder is missing can't lose data, even when a racing
+                // process makes the folder first (dogfood session 2, command
+                // 230). Its attempt is journaled only once proven failed.
+                if let Some(watch) = watch {
+                    self.unresolved
+                        .insert(n.pid, (Attempt::Create(Box::new(effect)), watch));
+                }
+            } else if let Some(seq) = self.append_failure(effect)
+                && let Some(watch) = watch
             {
-                self.unresolved.insert(n.pid, (seq, watch));
+                self.unresolved
+                    .insert(n.pid, (Attempt::Recorded(seq), watch));
             }
         } else if let Ok(p) = &first {
             let p2 = second.as_ref().and_then(|p| p.as_ref().ok());
             if let Err(error) = self.capture(n, &call, p, p2) {
+                // The entry vanished before Saqta could keep it, as when two
+                // processes remove one tree. If it stays gone, the call fails.
+                let watch = (error.kind() == io::ErrorKind::NotFound
+                    && matches!(call.kind, Kind::Delete | Kind::Rmdir))
+                .then(|| MissingParent::watch_entry(n.pid, &p.path, &p.parent))
+                .flatten();
                 let mut effect = self.effect(n, "not protected", p, p2, call.flags);
                 effect.note.message = error.to_string();
-                if let Err(error) = self.journal.append(effect) {
-                    self.journal.error(&error);
+                match self.journal.append(effect) {
+                    Ok(seq) => {
+                        if let Some(watch) = watch {
+                            self.unresolved
+                                .insert(n.pid, (Attempt::Recorded(seq), watch));
+                        }
+                    }
+                    Err(error) => self.journal.error(&error),
+                }
+                if !sys::valid(listener, n.id) {
+                    return false;
                 }
             }
         }
@@ -780,7 +815,19 @@ impl Capture {
         flags: u64,
         message: &str,
     ) -> Option<u64> {
-        let e = Effect {
+        let effect = self.failure_effect(n, op, path, path2, flags, message);
+        self.append_failure(effect)
+    }
+    fn failure_effect(
+        &self,
+        n: &sys::Notification,
+        op: &str,
+        path: &Path,
+        path2: Option<&Path>,
+        flags: u64,
+        message: &str,
+    ) -> Effect {
+        Effect {
             seq: 0,
             time_ns: journal::now(),
             pid: n.pid,
@@ -798,8 +845,10 @@ impl Capture {
                 message: message.into(),
                 ..Detail::default()
             },
-        };
-        match self.journal.append(e) {
+        }
+    }
+    fn append_failure(&mut self, effect: Effect) -> Option<u64> {
+        match self.journal.append(effect) {
             Ok(seq) => Some(seq),
             Err(e) => {
                 self.journal.error(&e);
@@ -1379,11 +1428,18 @@ impl Capture {
         }
     }
     pub fn complete(&mut self, pid: u32) {
-        if let Some((seq, watch)) = self.unresolved.remove(&pid)
+        if let Some((attempt, watch)) = self.unresolved.remove(&pid)
             && watch.failed()
-            && let Err(e) = self.journal.outcome(seq, false)
         {
-            self.journal.error(&e);
+            let seq = match attempt {
+                Attempt::Recorded(seq) => Some(seq),
+                Attempt::Create(effect) => self.append_failure(*effect),
+            };
+            if let Some(seq) = seq
+                && let Err(e) = self.journal.outcome(seq, false)
+            {
+                self.journal.error(&e);
+            }
         }
         let Some(p) = self.pending.remove(&pid) else {
             return;

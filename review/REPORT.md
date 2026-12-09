@@ -1,129 +1,101 @@
-# m7c-models: report
+# dogfood2-fixes: report
 
 ## What works now (5 lines max)
-Two TLA+ models of the Claude Code integration live in `docs/models/`. TLC gives the expected outcome for all eleven configs.
-`scripts/check-models.sh` runs in a new CI job and in every review bundle. Each rejected shortcut maps to a test that replays it against the real binary.
-The Codex hook denies an apply_patch to a protected file. The guard and capture read patch headers at least as leniently as Codex does (round 1).
-A path with `..` is captured and checked in both readings, by text as current Codex does and through the kernel as an older Codex would (round 2). Claude Code's guard gets the same rule.
-Two gaps remain: Claude Code's file-call capture of `..` paths, and `canonical_target`. See known gaps.
+Discarding the agent's own versions no longer holds: a version chain or file lineage proves whose a version is (dogfood 214).
+Paths through `/proc/self`, `/proc/thread-self`, `/dev/fd/N`, `/dev/stdout` and process links are kept, undone and checked by the deny floor.
+Thread `comm` writes and pipes record nothing (224, 229). Racing mkdirs (230) and parallel tree removal leave no false gaps.
+Every hold message except R1 says the command ran to the end and only the listed files were put back.
 
 ## How it works
+**Part A, whose change is it.** `classify::evaluate` (`src/classify.rs`) marks each change that a rule or the kept notice would act on (`needs_owner`). `assign_owners` sends those to `ownership::decide` (`src/classify/ownership.rs`), which loads the session's earlier commands once through `History::load` (`src/classify/history.rs`). Person commands only supply the files they touched. For each discarded version, `Walk::run` follows the version chain backwards. It finds the agent command whose post-state equals the version (dev, ino, size, mtime and incarnation markers), then continues from what that command started with (`origin`: an in-place edit, a creation, or a move). The chain ends at an absent file, or at content Git has (`git_known`: index stat shortcut first, then one `hash-object` batch per repository). Untracked files can also pass `lineage`: an agent command created the file at a path that was absent, and no person command touched it. The answer, its test and its command ids go to `agent-changes.json`, shown as `agent_changes` by `saqta show ID --json`. R2 gained `!c.agent`. The old `hold::prior` and `prior_created` shortcuts are gone.
 
-**TLC, a spec and a config.** A spec (`docs/models/ClaudeFileCalls.tla`, `ClaudeMarkers.tla`) describes a small world: Claude Code's calls, the file, the person and Saqta's records. It lists every step that can change that world. A config fixes the CONSTANTS, and the constants choose a design. TLC visits every state that any order of steps can reach within the bounds, and checks the rules in each one. With one worker it searches breadth first, so the first violation it reports is a shortest one. `scripts/check-models.sh` compares each config's outcome with `docs/models/expected.txt`.
+**Part B, /proc.** `context::resolve_from` passes a lookup to `procfs::resolve` when openat2 fails with EXDEV (a magic link) or the parent folder is procfs. On ENOENT it passes to `procfs::resolve_missing`, which keeps the original error unless the walk entered procfs. The walk (`Walk::run`, `src/capture/procfs.rs`) goes one component at a time. `self` becomes the traced thread's tgid and `thread-self` becomes `<tgid>/task/<tid>`. Every link in a process folder is opened as a magic link, and `object` finds the reached file again by name and inode. Pipes, sockets, terminals and unnamed files give `Outcome::Nameless`, which records nothing. The tgid lookup checks the mount and PID namespaces lazily. Elsewhere, `Outcome::Unknown` carries readings from the path text, and `handle_targets` refuses the call when any reading falls under the deny floor. `procfs::reaches` decides by `statfs` type, cached per (device, mount), and only for anonymous devices.
 
-**The five rules.**
-- NeverDropWhileWritable: Saqta never throws away a copy while its call could still write the file.
-- EveryWriteIsKept: if the tool wrote the file, the old version is in the journal.
-- NothingLeftOpen: after Claude Code is gone and a later session has started, no call is still open.
-- YourCommandsStayYours: a `!` command you type is never taken for Claude's, so the rules never hold it.
-- ClaudesCommandsGetRules: every command Claude runs gets Claude's rules.
+**Part C, missing paths.** `MissingParent::watch_from` (`src/capture/context.rs`) watches every ancestor for one name only: the next component on the path. `sys::entry_stayed_missing` (`src/sys/files.rs`) is defeated only by that name being created or moved in, an overflow, or an unmount. It reads the whole queue, up to 256 reads. `MissingParent::watch_entry` covers a delete or rmdir whose entry vanished between stat and copy. A create whose folder is missing is held as `Attempt::Create` and journaled only once proven failed.
 
-**One shortcut end to end: decide-by-event.** The shortcut says: do not look at the file when a call closes. PostToolUse means "changed", any other event means "unchanged" (`Observe = FALSE`, so `Journals(c, how)` is `how = "post"`).
-TLC's counterexample has four steps on the main thread's call:
-1. PreToolUse: a record opens and the copy is taken.
-2. Approve.
-3. Write: the file changes.
-4. SessionEnd: it arrives before PostToolUse, so the shortcut drops the copy. EveryWriteIsKept is violated.
+**Part D.** `Rule::message` (`src/rules.rs`) adds the "ran to the end" line for every rule but R1.
 
-`write_without_post_tool_use_is_recorded` (`tests/claude_files.rs`) plays this with the payloads Claude Code 2.1.339 sent:
-1. `p.pre("toolu_fixture02")` runs `saqta hook claude` with the real PreToolUse for an Edit of `edit-me.txt`.
-2. Approval has no hook, so there is nothing to send.
-3. `replace_like_claude` writes a temp file and renames it over the target.
-4. A SessionEnd for the same session follows. In the binary, the `"SessionEnd"` arm of `claude::hook` calls `calls::sweep`, which reaches `calls::close` with `How::Event`. `decide_all` reads the file itself and records delete and create.
-
-The test also plays the crash form: a write, a dead Claude Code pid, then SessionStart (`calls::gone`). Both commands finish with exit code 1, hold the old bytes, and undo restores them.
-
-**The Codex guard** (`src/hook.rs`, `("apply_patch", "PreToolUse")` arm of `handle`). It takes the paths that `patch_paths` finds and joins them to the payload's `cwd`. Before anything is journaled it loads `paths::Protected` for the canonical store and asks `claude::hook::protected_target` about each path, both as written and with symlinks resolved. On the first protected path it prints `hookSpecificOutput` with exactly `hookEventName`, `permissionDecision: "deny"` and `permissionDecisionReason`, and returns. No command is opened. `Capture::keep_file` still refuses to copy a protected patch path, as a second line.
-
-**Reading headers** (`patch_paths` in `src/hook.rs`, round 1). Codex trims each line before it matches a header, and accepts CRLF line ends, blank lines around the patch and a `<<'EOF'` wrapper. `patch_paths` trims every line with `str::trim`, matches the four markers and needs no envelope. Any line Codex takes as a header is therefore one for Saqta too, with the same path text: envelope and wrapper lines match no marker, so they can't hide anything. Inside an update hunk Codex only trims the end of a `Move to` line, which is stricter than what Saqta does. A line-for-line port would follow one Codex version and fail open on a later, more lenient one. A path with a NUL can't exist, so it is skipped and the rest of the patch is still kept. The one cost: header text in an update's context lines counts as a header. That file gets a copy it didn't need, or the patch is denied if the file is protected. Undo still works (`header_text_in_context_lines_is_kept_and_undo_still_works`).
-
-**Two readings of a path with `..`** (round 2). Current Codex removes `..` by text (`PathUri::join`), so `link/../x` is `x`. An older Codex lets the kernel do it, and the kernel follows `link` first. Saqta can't tell which runs, so it uses both.
-- Capture, `src/hook.rs`. `patch_targets` returns the path as it is when it has no `..`, which keeps today's effects (R5). Otherwise it returns the reading by text (`normalize`) and the kernel reading (`kernel_reading`: the folder through `fs::canonicalize`, the name as written). If the folder can't be reached, only the reading by text is used (R6). No target holds `..`, so capture never records a path nobody names (R3), and `canonical_target` never sees `..` from a Codex patch. `capture_targets` collects the targets and keeps one per file, using `file_key` (the folder resolved, the name kept) (R2).
-- Guard, `claude::hook::protected_target`. It now checks three things: the path by text, the kernel's reading, and the kernel's reading of the path by text (the new one). Each follows symlinks through `resolve`. That last check denies `link/../alias` when `alias` points at a protected file.
-- One rule for two guards. The Codex hook gives `protected_target` the joined path with its `..`, and Claude Code's `guard` gives it the tool's path. Both get the same three checks from one function, so the rule lives in one place.
+## Step 0 findings (read-only journal)
+- 214: Claude origin, session `c63267f2-…`, held by R2, exit 77. Command: `git restore apps/play/test/helpers.ts && git clean -n && git clean -f apps/play/test/graph-cache-experiment.ts && …`. Earlier in the same session, Claude Write/Edit calls made the file, an agent command committed it, and an agent `cat >> … <<'EOF'` appended to it. File calls and Bash carry the same session id.
+- Claude Write and Edit replace the inode (temp file plus rename), measured with a probe. A1 and A6 replay that.
+- 224 and 229: 14 and about 210 records of `not protected /proc/self/task/<tid>/comm: No such file or directory`, from Node worker threads naming themselves.
+- 230: two records of `not protected apps/web/dist/assets: No such file or directory`. Two vite threads ran `mkdir dist/assets` before `dist` existed, then made `dist`. This was not a parallel removal, so the prompt's premise for Part C was wrong. Both the real cause and the prompt's scenario are fixed.
 
 ## Acceptance checklist
-| # | Item | Result | Proven by (test name or command) |
-|---|---|---|---|
-| 1 | The 23 round-1 files that round 2 may not change still match | pass | E3, `r2/unchanged-files.txt`: 23 OK. `src/capture.rs` and `src/claude/calls.rs` have no diff against `HEAD` |
-| 2 | check-models prints eleven `ok` lines, exit 0 | pass | `scripts/check-models.sh` |
-| 3 | Counterexample sequences match the README | pass | `target/m7c-evidence/counterexamples.txt`, quoted below. Final states also show the main, sub or bg call each README row names |
-| 4 | CI `models` job added, `check` job unchanged | pass (not yet run on GitHub) | `git diff --numstat .github/workflows/ci.yml`: 13 added, 0 removed |
-| 5 | `models PASS` in the bundle summary | see this bundle | `SUMMARY.txt` (the bundle runs after this report is written) |
-| 6 | The two replay tests pass | pass | `write_without_post_tool_use_is_recorded`, `waiting_subagent_call_survives_stop_and_prompt` |
-| 7 | Each replay test fails under its shortcut | pass | 10.3: `left: []`, `right: ["delete", "create"]`. 10.4: `left: "finished"`, `right: "pending"` |
-| 8 | `models_name_real_tests` passes, and fails on a rename | pass | 10.5: `docs/models/README.md names claude::background_marker_survives_the_batch, but tests/claude.rs has no fn background_marker_survives_the_batch` |
-| 9 | `patch_to_protected_files_is_denied` passes; both patch tests fail without the guard | pass | Round 0, with `HEAD`'s `src/hook.rs`: both fail with `left: ""`, `patch_add_update_delete_move_and_undo` passes |
-| 10 | Nothing left behind (round 0) | pass | `src/claude and tests/claude.rs unchanged`, 28 OK, claude_files 31, codex 22, models 1 |
-| 11 | fmt, clippy, 378 tests (round 1) | pass | fmt and clippy clean; `cargo test --locked`: 378 passed, 0 failed, 1 ignored across 16 binaries (codex 25) |
-| 12 | The three new tests fail on round 0's `src/hook.rs` | pass | `r1/tests-on-r0.txt`: `left: ""`; a panic in `last_id` (`tests/common/mod.rs:501`); `left: ["modify"]`, `right: ["delete", "modify"]` |
-| 13 | The round-0 probes no longer get through | pass | `r1/codex-header-probe.txt`: exact, leading space, trailing space, blank line and `<<EOF` all DENIED; `ordinary ` records `delete` with a copy |
-| 14 | The models still give the same outcomes | pass | `scripts/check-models.sh`: the same eleven `ok` lines as round 0, rechecked in round 2 |
-| 15 | T1: a patch with `missing/../ordinary` and `link/../ordinary` keeps two deletes with copies, nothing through `missing`; undo restores the tree and the other folder's file still holds B | pass | `codex::dotdot_patch_paths_keep_both_readings` |
-| 16 | T2: `link/../alias`, `inlink/../hooks.json` and `missing/../.codex/hooks.json` are denied with no command opened; `link/../ordinary` is not denied | pass | `codex::dotdot_patch_paths_to_protected_files_are_denied` |
-| 17 | T3: Claude Code's guard denies an Edit of `dirlink/../link.json` (and a Write of `dirlink/../cfg/settings.local.json`) | pass | new cases in `claude::guard_denies_protected_file_edits` |
-| 18 | T1 to T3 fail on round 1's `src/hook.rs` and `src/claude/hook.rs` | pass | E1, `r2/tests-on-r1.txt`. T3: `left: ""` for `Edit dirlink/../link.json`. T2: `left: ""` for `link/../alias`. T1: effects were `create .../project/missing/ordinary` with no copy and no effect for `project/ordinary` |
-| 19 | Each test depends on the right file | pass | E1b and E1c: with round 1's `claude/hook.rs` T2 and T3 fail and T1 passes; with round 1's `src/hook.rs` T1 fails and T2 and T3 pass |
-| 20 | The `..` probe no longer gets through | pass | E2, `r2/dotdot-probe.txt`: `missing/../ordinary` and `link/../ordinary` keep a copy of `ordinary`, `link/../alias` is DENIED. The extra `create outside/ordinary` is the kernel reading's file, which doesn't exist there |
-| 21 | fmt, clippy, 383 tests | pass | `r2/evidence-run.txt`: 383 passed, 0 failed, 1 ignored (378 plus five new test functions: three unit tests in `src/hook.rs`, two in `tests/codex.rs`; T3 is inside an existing test) |
+"Main" is the result in the 9591af9 worktree with these tests copied in (`target/dogfood2-evidence/e1-main.txt`).
 
-Counterexample sequences (each starts at `Initial`):
+| # | Item | Result | Main | Proven by |
+| --- | --- | --- | --- | --- |
+| A1 | 214 replay, Claude origin: no hold, no notice | pass | fails: R2 holds `src/helpers.ts` | `claude::discarding_the_agents_own_append_after_a_write_and_commit_is_silent` |
+| A2 | person edit after agent append holds | pass | passes | `rules::a_person_edit_after_the_agents_append_holds_on_discard` |
+| A3 | own append or sed, then checkout or restore: silent | pass | fails: R2 holds | `rules::discarding_the_agents_own_append_or_sed_is_silent` |
+| A4, A4b | agent append or sed on person's dirty file holds, both edits back | pass | passes | `rules::the_agents_append_to_a_persons_dirty_file_holds_with_both_edits` |
+| A4c | sed on 3 person untracked files, then delete: R3 | pass | **fails: no hold (exit 0)** | `rules::sed_on_a_persons_untracked_files_does_not_make_them_the_agents` |
+| A5 | other session holds; person `!` between holds | pass | passes | `rules::another_sessions_change_is_not_this_agents`, `claude::a_persons_bang_command_between_append_and_discard_holds` |
+| A6 | Claude Write + Edit (new inode) precious, agent rm: silent; person-made precious holds | pass | fails: R4 holds `data.sqlite` | `claude::a_precious_file_the_agent_wrote_and_edited_is_its_own` |
+| A7 | gap record, open file call: hold | pass | passes | `rules::a_gap_in_the_agents_history_leaves_the_change_the_persons`, `claude::an_open_file_call_on_the_path_leaves_the_change_the_persons` |
+| A8 | mixed: only person's restored and listed | pass | fails: both listed | `rules::one_command_discarding_both_kinds_restores_only_the_persons` |
+| A9 | moved into folder then deleted: person's R3, agent's silent | pass | passes | `rules::moving_files_into_a_folder_then_deleting_it_keeps_whose_they_were` |
+| A10 | background job logs: no hold | pass | fails on the evidence line (`agent_changes` null) | `rules::a_background_jobs_growing_logs_stay_the_agents` |
+| A11 | Codex patch + Bash same session silent; other session holds | pass | fails: R2 holds | `codex::discarding_a_patch_of_the_same_session_is_silent` |
+| B1 | thread comm writes record nothing | pass | fails: 8 `not protected` (worker threads) | `capture::thread_comm_writes_record_nothing` |
+| B2 | six spellings kept and undoable | pass | fails: nothing kept, or `not protected` | `capture::truncation_through_proc_spellings_is_kept_and_undone` |
+| B3 | spellings and another process's root/cwd at Saqta config: blocked | pass | fails: 6 of 8 not refused | `capture::proc_spellings_of_saqta_config_are_refused` |
+| B3b | other namespace: refused at floor, else `not protected` | pass | fails | `capture::proc_spellings_in_another_namespace_still_meet_the_deny_floor` |
+| B4 | pipes, /dev/stderr, procfs, sysfs, /dev/null: nothing | pass | passes | `capture::pipes_terminals_and_pseudo_files_record_nothing` |
+| C1 | two parallel removals of 300 files: GAPS 0, undo restores all | pass | fails: 8/8 rounds (rm -rf vs xargs), 4/8 (Python threads), 0/8 (two rm -rf) | `capture::parallel_removal_of_one_tree_leaves_no_gaps` |
+| C1b | 230 replay, racing mkdirs: no gaps | pass | fails 10/10 rounds | `capture::racing_recursive_mkdirs_leave_no_gaps` |
+| C2 | proof survives deleted and moved folders | pass | fails | `capture::context::tests::missing_parent_proof_survives_deleted_and_moved_folders` |
+| C2 | old transient-race unit test | pass | passes | `missing_parent_observation_keeps_a_transient_race_visible` |
+| D1 | exact R2 message; R1 unchanged | pass | fails (no new line) | `rules::checkout_hard_reset_restore_and_removal_have_the_exact_r2_message`, R1 messages in `rules.rs` |
+| E2 | fmt, clippy, test, models | pass | | review bundle `checks/` |
 
-```
-ClaudeFileCalls-decide-by-event          PreToolUse Approve Write SessionEnd
-ClaudeFileCalls-no-gone-sweep            PreToolUse Crash NextSession
-ClaudeFileCalls-prompt-closes-all        PreToolUse Stop UserPromptSubmit
-ClaudeFileCalls-stop-closes-all          PreToolUse Stop
-ClaudeMarkers-background-any-result      PreToolUse Approve Start
-ClaudeMarkers-batch-clears-background    PreToolUse Approve PostToolBatch Start
-ClaudeMarkers-no-agent-transcript        PreToolUse Reject PersonTypes
-ClaudeMarkers-no-markers                 PersonTypes
-ClaudeMarkers-no-transcript-check        PreToolUse Reject PersonTypes
-```
+21 other tests on main fail only because their pinned hold message lacks the new line.
 
 ## Decisions
-- [0033](../docs/decisions/0033-codex-patch-guard.md): deny Codex patches to protected paths.
-- [0034](../docs/decisions/0034-design-models-in-ci.md): keep the design models in the repository and check them in CI.
+- [0035](../docs/decisions/0035-agent-owned-versions.md): a version is the agent's by version chain or file lineage.
+- [0036](../docs/decisions/0036-proc-links-and-the-deny-floor.md): paths through /proc resolve as the traced thread sees them.
+- [0037](../docs/decisions/0037-missing-path-proof.md): the missing-path proof survives folders going away; creates can't lose data.
 
 ## Measurements
-Machine: AMD Ryzen 9 9900X, 24 threads, WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`. Java: `openjdk version "21.0.13.1" 2026-11-17`.
+AMD Ryzen 9 9900X, 24 threads, 15 GiB, WSL2 kernel 6.18.58.1-microsoft-standard-WSL2. Release builds of main (9591af9) and this branch.
 
-- `check-models.sh`: 10.1 s with the TLC download, 8.7 to 10.5 s with it cached.
-- Distinct states, in `expected.txt` order: 5978, 96, 70, 18, 52, 7982, 3, 25, 57, 67, 189.
-- `cargo test --locked` (round 2): 383 passed, 1 ignored, 38 s wall. codex 27 tests in 1.87 s, claude 47 in 4.58 s, claude_files 31 in 2.02 s.
-- Skips printed here: tmpfs mount (needs root), pnpm, pytest, backing-device collision (twice).
+**E3, assessment cost** of one agent `git checkout -- .` (wall time of the whole command, median of 5; `scripts` in `target/dogfood2-evidence/e3.py`):
+
+| History | Main | This build | Ownership time | Earlier commands read | Git processes |
+| --- | --- | --- | --- | --- | --- |
+| wide: 50 commands, 180 files | 0.633 s, R2 holds and restores 180 | 0.080 s, silent | 3.7 ms | 50 of 50 | 0 |
+| deep: 200 commands, same 20 files | 0.093 s, holds | 0.094 s, silent | 57 ms | 200 of 200 | 0 |
+
+The ownership time comes from `ownership-stats.json`, written by `assign_owners` (`Instant` around `decide`). Main has no matching timer, so the comparison is the full command. Every chain ended at a version the index stat shortcut proves, so nothing was hashed. A command with no change that needs a test writes no stats file and reads no earlier command (checked with 30 earlier commands).
+
+**Capture overhead**, `scripts/overhead.py`, N=20000, with `SAQTA_RULES=off`, because the script predates the rules and R1 now stops its 20,000 deletes on both builds. Medians in ms, main against build: deletes 872 / 865, creates 1941 / 2015 (rerun with 7 reps: 1997, 1984 / 1961, 1990), rename-overs 1434 / 1615 (rerun: 1476, 1467 / 1531, 1434), read-only stats 46 / 48, git status 36 / 28. The differences are within run-to-run noise. `exec::overhead_p95_is_below_fifty_milliseconds`: main median 6.70 ms, p95 7.00 to 7.06 ms; build median 6.69 to 6.72 ms, p95 7.02 to 8.78 ms over three runs (one outlier). `tests/speed.rs`: 15 of 15 pass on both.
+
+**E4, /proc** (`target/dogfood2-evidence/e4.md`, sandbox with HOME, XDG_* and SAQTA_HOME inside it):
+
+| Spelling | Main | This build |
+| --- | --- | --- |
+| truncate /proc/self/fd/3, /dev/fd/3, /dev/stdout | nothing journaled, not undoable | kept, undo restores |
+| truncate /proc/self/root, /proc/self/cwd, /proc/thread-self/root | `not protected` (EXDEV) | kept, undo restores |
+| pipes, /dev/stderr, /proc/self/comm, /dev/null | nothing | nothing |
+| worker threads, /proc/self/task/<tid>/comm | `not protected` x4 | nothing |
+| Saqta config via /proc/self/fd/3, /dev/stdout, /proc/self/root | **truncated** | blocked, unchanged |
+| config, `unshare -Urm` or `-Urpf --mount-proc` | **truncated** | blocked, unchanged |
+| app.ts, `unshare -Urm` /proc/self/root | `not protected` | `not protected` (by design) |
 
 ## Known gaps and risks
-- The Codex guard is not live-tested. There is no Codex subscription to test with.
-- **Claude Code's file-call capture of a `file_path` with `..`** (`claude::calls::keep_and_record`) is unchanged. Only the guard got the second reading. Which file Claude Code writes, by text or through the kernel, needs a live probe.
-- **`canonical_target` in `src/capture.rs`** still drops a `..` that walks up past a folder that doesn't exist, so it can name a path nobody touches. Codex patches no longer reach that branch. Claude Code's file-call capture still can.
-- The kernel reading comes from `fs::canonicalize` (glibc `realpath`). It follows symlinks in order, but it does not check that the kernel would let it step through a folder before `..`. It can name a file the real kernel would refuse. The extra copy is harmless.
-- A kernel-reading file that doesn't exist gets a `create` record. If an older Codex creates it, undo removes it. Otherwise undo finds nothing.
-- A patch for another environment (`*** Environment ID:`) is read against the local disk, so it can get unneeded copies or a needless denial.
-- The hook reads at most 16 MiB of input. A larger payload fails open.
-- Header text in an update's context lines can cause an unneeded copy or a needless denial.
-- The models check the design, not the Rust code. The replay tests connect the two.
-- The models assume: each Bash call has its own command text; you can't type a `!` command while a permission prompt is open; a prefix starts within milliseconds of approval; one file per file-tool call; Claude Code behaves as measured on 2.1.337 and 2.1.339.
-- If Codex sends PostToolUse for a denied patch, `hook.log` gets one harmless line. It is `no matching patch PreToolUse`, or `No such file or directory` when the store has no command yet (round 0 of this report named only the first).
-- `models` needs the network once per checkout. A bundle run in an offline sandbox with no cached jar will show `models FAIL`, unless `TLA2TOOLS` points at a copy.
-- `target/m7c-evidence/` is not copied into the bundle. The key lines are quoted here.
+- Ownership limits, documented in `docs/rules.md`. Unseen reads and copies count as the agent's. A person's in-place editor edit of an agent-created untracked file passes file lineage. A same-size edit in one clock tick looks unchanged. A whole-file rewrite over the person's version holds. A new Claude Code session is a new scope.
+- A background job's file created after its foreground ended counts by its create call when born within 1 s of it. An unseen process replacing the file within that second would pass. Without this, A10 failed about 1 run in 20 under load.
+- In another mount or PID namespace, /proc paths stay `not protected`; the deny floor still refuses them.
+- A mount appearing on a path during a call isn't seen by the missing-path proof, as before. Past 256 inotify reads, the gap stays.
+- `scripts/overhead.py` doesn't set `SAQTA_RULES=off`. Its deletes workload now exits 77 under the rules on main too. I didn't change the script.
+- `target/main-wt` still holds the copied tests, so `git worktree remove target/main-wt` will refuse without `--force`. I left it in place.
 
 ## Questions for review
-
-**Round 1's question is answered.** Both readings are now kept and checked (R1 to R6). Claude Code's guard got the missing check through `protected_target` (R4). Its file-call capture and `canonical_target` are left as the prompt said.
-
-**1. R2 and R5 meet.** `capture_targets` keeps one target per file, found with `file_key`, for every path, not only for paths with `..`. Two headers that name one file through different symlinked spellings used to give two effects. They now give one. I read that as R2 ("two headers name the same file"). If R5 should win for plain paths, `file_key` would apply only to targets that came from a path with `..`.
-
-**2. Should a missing kernel-reading file get a `create` record?** Probe row 3 shows `create outside/ordinary` when that file doesn't exist. I kept it: R1 wants a create for a missing file, and it lets undo remove a file an older Codex creates there. It costs one extra row in `saqta show`.
-
-**3. Is `fs::canonicalize` close enough to the kernel's reading?** See the third known gap. I added `unreadable_folder_leaves_the_reading_by_text` for the case where it does fail (looking inside a closed folder). A reading that succeeds where the kernel would refuse only adds a copy.
-
-**Deviations from the prompt.**
-- No content of the prompt is contradicted. The prompt gave no code, so every function, test name and comment is mine.
-- Extra tests beyond T1 to T3: three unit tests in `src/hook.rs` (`patch_targets_keep_both_readings_of_dotdot`, `capture_targets_name_each_file_once`, `unreadable_folder_leaves_the_reading_by_text`), a control patch in T2, and a Write case in T3. No existing assertion was changed. `git diff --numstat tests/claude.rs` shows additions only.
-- clippy failed twice on my own new unit-test code (`cloned_ref_to_slice_refs`, `non_octal_unix_permissions`). I fixed only that test code and reran E1 to E4 on the final files, so the checksums in `r2/sums-r2.txt` and `r2/sums-changed.txt` are the final ones.
-- My first version of the unreadable-folder test assumed the wrong thing about `realpath` and failed. It left two folders under `target/saqta-tests/`. I removed them (after `chmod`), and rewrote the test.
-- E1 ran with `--no-fail-fast`, because plain `cargo test` stops at the first failing binary and the Codex tests never ran. I also ran the two halves separately (E1b, E1c) to show which file each test depends on.
-- The ADR is 292 words by `wc -w`, which counts the heading marks.
-- No network was used this round. Round 0's `curl` of two public Codex parser files is the only extra network use of the whole task.
-- Round 2's probes and scripts are in `target/m7c-evidence/r1/` and `r2/`. Small helper scripts are in the session scratchpad.
+1. I made no commits: the prompt forbids `git add` and `git commit` here. Suggested commits are below. `src/capture.rs`, `src/capture/context.rs`, `tests/capture.rs`, `tests/rules.rs` and `docs/rules.md` mix parts and need `git add -p`.
+   - Part A, `classify: decide whose version a command discarded`: `src/classify.rs`, `src/classify/{history,ownership,index}.rs`, `src/journal.rs`, `src/hold.rs`, `src/supervisor.rs`, capture's `prior_created` removal, `tests/{claude,codex}.rs`, A tests in `tests/rules.rs`, ADR 0035, `docs/claude-code.md`, the ownership section of `docs/rules.md`.
+   - Part B, `capture: resolve /proc paths as the traced thread sees them`: `src/capture/procfs.rs`, procfs hunks in `src/capture.rs` and `context.rs`, B tests, ADR 0036, the deny-floor paragraph.
+   - Part C, `capture: keep the missing-path proof when folders go away`: `src/sys/files.rs`, `MissingParent` and `Attempt` hunks, C tests, ADR 0037, the gaps paragraph.
+   - Part D, `rules: say the command ran to the end`: `src/rules.rs`, message strings and `held` in `tests/rules.rs`, the opening paragraph of `docs/rules.md`.
+2. Is the 1 s window for background-job logs acceptable, or should those holds stay?
+3. A mixed hold that R1 decides gets no "ran to the end" line, because R1 stops the command. Is that the intended reading?
