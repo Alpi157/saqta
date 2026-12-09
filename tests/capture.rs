@@ -1605,3 +1605,284 @@ fn killed_command_recovers_only_complete_intents_and_keeps_the_raw_tail() {
         );
     }
 }
+
+// ------------------------------------------------------------ procfs paths
+// docs/decisions/0036: a path through /proc means what it means to the traced
+// thread. `self` is that thread's process, and a magic link reaches its object.
+
+fn ops(s: &Sandbox, id: u64) -> Vec<String> {
+    shown(s, id)["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["op"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+// Runs `command` in `dir` with stdout on `stdout` when given, as the person's
+// shell would set it up before the agent's command starts.
+fn exec_in(
+    s: &Sandbox,
+    dir: &Path,
+    command: &str,
+    stdout: Option<fs::File>,
+) -> std::process::Output {
+    let mut c = s.exec(&["-c", command]);
+    c.current_dir(dir);
+    match stdout {
+        // The test helper's run() pipes stdout, so spawn this one directly.
+        Some(file) => c
+            .stdin(std::process::Stdio::null())
+            .stdout(file)
+            .output()
+            .unwrap(),
+        None => run(c),
+    }
+}
+
+fn append_only(path: &Path) -> fs::File {
+    fs::OpenOptions::new().append(true).open(path).unwrap()
+}
+
+#[test]
+fn thread_comm_writes_record_nothing() {
+    let (s, p) = capture_fixture("procfs-comm");
+    let o = exec_in(
+        &s,
+        &p,
+        "echo one > /proc/thread-self/comm; echo two > /proc/self/task/$BASHPID/comm; echo three > /proc/self/comm",
+        None,
+    );
+    assert_success(&o);
+    assert_eq!(ops(&s, last_id(&s)), Vec::<String>::new());
+    // Dogfood session 2, commands 224 and 229: worker threads naming
+    // themselves, as Node does, through /proc/self/task/<tid>/comm.
+    if !python(&s) {
+        println!("SKIP: python3 is missing for the worker-thread case");
+        return;
+    }
+    let code = r#"
+import threading
+def name(i):
+    tid = threading.get_native_id()
+    with open(f"/proc/self/task/{tid}/comm", "w") as f:
+        f.write(f"worker-{i}")
+    with open("/proc/thread-self/comm", "w") as f:
+        f.write(f"worker-{i}")
+threads = [threading.Thread(target=name, args=(i,)) for i in range(8)]
+[t.start() for t in threads]
+[t.join() for t in threads]
+"#;
+    let mut c = s.exec(&["--", "python3", "-c", code]);
+    c.current_dir(&p);
+    assert_success(&run(c));
+    assert_eq!(ops(&s, last_id(&s)), Vec::<String>::new());
+}
+
+#[test]
+fn truncation_through_proc_spellings_is_kept_and_undone() {
+    let (s, p) = capture_fixture("procfs-spellings");
+    let file = p.join("app.ts");
+    let abs = file.to_str().unwrap();
+    let spellings = [
+        (
+            "/proc/self/fd/3",
+            "exec 3<app.ts; truncate -s 0 /proc/self/fd/3".to_owned(),
+            false,
+        ),
+        (
+            "/dev/fd/3",
+            "exec 3<app.ts; truncate -s 0 /dev/fd/3".to_owned(),
+            false,
+        ),
+        ("/dev/stdout", "truncate -s 0 /dev/stdout".to_owned(), true),
+        (
+            "/proc/self/root",
+            format!("truncate -s 0 /proc/self/root{abs}"),
+            false,
+        ),
+        (
+            "/proc/self/cwd",
+            "truncate -s 0 /proc/self/cwd/app.ts".to_owned(),
+            false,
+        ),
+        (
+            "/proc/thread-self/root",
+            format!("truncate -s 0 /proc/thread-self/root{abs}"),
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, command, stdout) in spellings {
+        fs::write(&file, "keep\n").unwrap();
+        let o = exec_in(&s, &p, &command, stdout.then(|| append_only(&file)));
+        assert_success(&o);
+        assert_eq!(fs::read(&file).unwrap(), b"", "{name} truncates");
+        let id = last_id(&s);
+        let ops = ops(&s, id);
+        let undone = undo(&s, id);
+        let kept = undone.status.success() && fs::read(&file).unwrap() == b"keep\n";
+        note(format!("{name}: effects {ops:?}, undo restores: {kept}"));
+        if !kept || ops.iter().any(|op| op == "not protected") {
+            failures.push(name);
+        }
+    }
+    assert!(failures.is_empty(), "not kept: {failures:?}");
+}
+
+#[test]
+fn proc_spellings_of_saqta_config_are_refused() {
+    let (s, p) = capture_fixture("procfs-deny");
+    let folder = PathBuf::from(&s.env[OsStr::new("XDG_CONFIG_HOME")]).join("saqta");
+    fs::create_dir(&folder).unwrap();
+    let config = folder.join("config.toml");
+    let abs = config.to_str().unwrap();
+    // Another process of the same user, whose root and cwd lead to the file.
+    let mut other = std::process::Command::new("sleep");
+    let mut other = other.arg("60").current_dir(&folder).spawn().unwrap();
+    let pid = other.id();
+    let spellings = [
+        (
+            "/proc/self/fd/3",
+            format!("exec 3<{abs}; truncate -s 0 /proc/self/fd/3"),
+            false,
+        ),
+        (
+            "/dev/fd/3",
+            format!("exec 3<{abs}; truncate -s 0 /dev/fd/3"),
+            false,
+        ),
+        ("/dev/stdout", "truncate -s 0 /dev/stdout".to_owned(), true),
+        (
+            "/proc/self/root",
+            format!("truncate -s 0 /proc/self/root{abs}"),
+            false,
+        ),
+        (
+            "/proc/self/cwd",
+            format!(
+                "cd {}; truncate -s 0 /proc/self/cwd/config.toml",
+                folder.display()
+            ),
+            false,
+        ),
+        (
+            "/proc/thread-self/root",
+            format!("truncate -s 0 /proc/thread-self/root{abs}"),
+            false,
+        ),
+        (
+            "/proc/<other>/root",
+            format!("truncate -s 0 /proc/{pid}/root{abs}"),
+            false,
+        ),
+        (
+            "/proc/<other>/cwd",
+            format!("truncate -s 0 /proc/{pid}/cwd/config.toml"),
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, command, stdout) in spellings {
+        fs::write(&config, "keep\n").unwrap();
+        let o = exec_in(&s, &p, &command, stdout.then(|| append_only(&config)));
+        let ops = ops(&s, last_id(&s));
+        let unchanged = fs::read(&config).unwrap() == b"keep\n";
+        note(format!(
+            "{name}: exit {:?}, effects {ops:?}, unchanged: {unchanged}",
+            o.status.code()
+        ));
+        if !unchanged || !ops.iter().any(|op| op == "blocked") {
+            failures.push(name);
+        }
+    }
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(failures.is_empty(), "not refused: {failures:?}");
+}
+
+#[test]
+fn pipes_terminals_and_pseudo_files_record_nothing() {
+    let (s, p) = capture_fixture("procfs-nothing");
+    for command in [
+        "echo x > /proc/self/fd/1 | cat",
+        "truncate -s 0 /proc/self/fd/1 | cat",
+        "(echo x > /dev/stderr) 2>&1 | cat",
+        "echo x > /dev/null; truncate -s 0 /dev/null",
+        "echo x > /proc/self/comm",
+        "truncate -s 0 /sys/kernel/mm/transparent_hugepage/enabled; truncate -s 0 /sys/kernel/uevent_helper; true",
+        "exec 3> >(cat); echo x > /dev/fd/3",
+    ] {
+        let o = exec_in(&s, &p, command, None);
+        assert!(o.status.code().is_some(), "{command}");
+        assert_eq!(ops(&s, last_id(&s)), Vec::<String>::new(), "{command}");
+    }
+}
+
+// In another mount or PID namespace Saqta can't follow these paths. It keeps
+// them "not protected", and refuses any reading that falls under the floor.
+#[test]
+fn proc_spellings_in_another_namespace_still_meet_the_deny_floor() {
+    let (s, p) = capture_fixture("procfs-namespace");
+    for flags in ["-Urm", "-Urpf"] {
+        let mut probe = s.command("unshare");
+        probe.args([flags, "true"]);
+        if !run(probe).status.success() {
+            println!("SKIP: unshare {flags} is not permitted here");
+            return;
+        }
+    }
+    let folder = PathBuf::from(&s.env[OsStr::new("XDG_CONFIG_HOME")]).join("saqta");
+    fs::create_dir(&folder).unwrap();
+    let config = folder.join("config.toml");
+    let abs = config.to_str().unwrap();
+    let mut failures = Vec::new();
+    for (flags, inner) in [
+        ("-Urm", format!("truncate -s 0 /proc/self/root{abs}")),
+        (
+            "-Urm",
+            format!("exec 3<{abs}; truncate -s 0 /proc/self/fd/3"),
+        ),
+        (
+            "-Urpf --mount-proc",
+            format!("truncate -s 0 /proc/self/root{abs}"),
+        ),
+        (
+            "-Urpf --mount-proc",
+            format!("exec 3<{abs}; truncate -s 0 /dev/fd/3"),
+        ),
+    ] {
+        fs::write(&config, "keep\n").unwrap();
+        exec_in(&s, &p, &format!("unshare {flags} sh -c '{inner}'"), None);
+        let ops = ops(&s, last_id(&s));
+        let unchanged = fs::read(&config).unwrap() == b"keep\n";
+        note(format!(
+            "unshare {flags} {inner}: {ops:?}, unchanged: {unchanged}"
+        ));
+        if !unchanged || !ops.iter().any(|op| op == "blocked") {
+            failures.push(inner);
+        }
+    }
+    fs::write(p.join("app.ts"), "keep\n").unwrap();
+    let path = p.join("app.ts");
+    exec_in(
+        &s,
+        &p,
+        &format!(
+            "unshare -Urm sh -c 'truncate -s 0 /proc/self/root{}'",
+            path.display()
+        ),
+        None,
+    );
+    let shown = shown(&s, last_id(&s));
+    assert!(
+        shown["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["op"] == "not protected"
+                && e["note"]["message"].as_str().unwrap().contains("namespace")),
+        "{shown}"
+    );
+    assert!(failures.is_empty(), "not refused: {failures:?}");
+}
