@@ -378,23 +378,43 @@ fn resolve_from(
     Ok(result)
 }
 
+/// Proof that a lookup failed: a component of the path was missing, and no
+/// folder on the way gained the name the path needs next while the call ran
+/// (docs/decisions/0037). A folder deleted or moved away stays off the path
+/// unless a name appears in a watched ancestor, so only that defeats it.
 pub(super) struct MissingParent {
     watch: OwnedFd,
     missing: PathBuf,
-    name: OsString,
+    names: Vec<(i32, Vec<u8>)>,
 }
 impl MissingParent {
     pub(super) fn watch(pid: u32, requested: &Path) -> Option<Self> {
+        Self::watch_from(pid, requested.parent()?)
+    }
+
+    /// The entry itself vanished after Saqta found it in the pinned folder
+    /// `parent`, as when two processes remove one tree. The call that follows
+    /// fails unless the name comes back.
+    pub(super) fn watch_entry(pid: u32, path: &Path, parent: &OwnedFd) -> Option<Self> {
+        let pinned = sys::stat_fd(parent.as_raw_fd()).ok()?;
+        let named = fs::symlink_metadata(path.parent()?).ok()?;
+        if (pinned.st_dev, pinned.st_ino) != (named.dev(), named.ino()) {
+            return None;
+        }
+        Self::watch_from(pid, path)
+    }
+
+    fn watch_from(pid: u32, first: &Path) -> Option<Self> {
         // Seccomp CONTINUE does not return the syscall result. A watched missing
         // component can establish ENOENT even for an unlink, which leaves no
         // target entry to observe. Leave ambiguous lookups as possible loss.
-        if !requested.is_absolute()
+        if !first.is_absolute()
             || fs::read_link(format!("/proc/{pid}/ns/mnt")).ok()?
                 != fs::read_link("/proc/self/ns/mnt").ok()?
         {
             return None;
         }
-        let mut missing = requested.parent()?;
+        let mut missing = first;
         let (parent, original) = loop {
             if !Self::absent(missing) {
                 return None;
@@ -409,17 +429,18 @@ impl MissingParent {
         if fs::canonicalize(parent).ok()? != parent {
             return None;
         }
-        let name = missing.file_name()?.to_owned();
         let watch = sys::inotify().ok()?;
-        let changes = libc::IN_MOVE_SELF | libc::IN_DELETE_SELF;
+        let mut names = Vec::new();
+        let mut child = missing;
         for ancestor in parent.ancestors() {
-            let mask = if ancestor == parent {
-                changes | libc::IN_CREATE | libc::IN_MOVED_TO
-            } else {
-                changes
-            };
-            sys::watch_directory(watch.as_raw_fd(), &cstr(ancestor.as_os_str()).ok()?, mask)
-                .ok()?;
+            let wd = sys::watch_directory(
+                watch.as_raw_fd(),
+                &cstr(ancestor.as_os_str()).ok()?,
+                libc::IN_CREATE | libc::IN_MOVED_TO,
+            )
+            .ok()?;
+            names.push((wd, child.file_name()?.as_bytes().to_vec()));
+            child = ancestor;
         }
         // Close the window between discovering the missing component and
         // registering the watches, before answering the notification.
@@ -434,7 +455,7 @@ impl MissingParent {
         Some(Self {
             watch,
             missing: missing.to_owned(),
-            name,
+            names,
         })
     }
 
@@ -444,7 +465,7 @@ impl MissingParent {
 
     pub(super) fn failed(&self) -> bool {
         Self::absent(&self.missing)
-            && sys::entry_stayed_missing(self.watch.as_raw_fd(), self.name.as_bytes())
+            && sys::entry_stayed_missing(self.watch.as_raw_fd(), &self.names)
     }
 }
 
@@ -477,5 +498,52 @@ mod tests {
         assert!(!observed.failed());
         fs::remove_file(fixture.join("unrelated")).unwrap();
         fs::remove_dir(fixture).unwrap();
+    }
+
+    // The proof survives a watched folder being deleted or moved away; only
+    // the path's next name appearing in a watched folder defeats it.
+    #[test]
+    fn missing_parent_proof_survives_deleted_and_moved_folders() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/saqta-tests");
+        fs::create_dir_all(&fixtures).unwrap();
+        let fixture = fixtures.join(format!(
+            "missing-moved-{}-{}",
+            std::process::id(),
+            journal::now()
+        ));
+        let tree = fixture.join("tree");
+        let target = tree.join("sub/missing/file");
+        let reset = || {
+            let _ = fs::remove_dir_all(&fixture);
+            fs::create_dir_all(tree.join("sub")).unwrap();
+        };
+
+        reset();
+        let observed = MissingParent::watch(std::process::id(), &target).unwrap();
+        fs::remove_dir(tree.join("sub")).unwrap();
+        fs::remove_dir(&tree).unwrap();
+        assert!(observed.failed(), "deleted folders keep the proof");
+
+        reset();
+        let observed = MissingParent::watch(std::process::id(), &target).unwrap();
+        fs::rename(&tree, fixture.join("elsewhere")).unwrap();
+        assert!(observed.failed(), "a folder moved away keeps the proof");
+
+        reset();
+        let observed = MissingParent::watch(std::process::id(), &target).unwrap();
+        fs::remove_dir(tree.join("sub")).unwrap();
+        fs::create_dir(tree.join("sub")).unwrap();
+        assert!(!observed.failed(), "the next name appearing defeats it");
+
+        reset();
+        fs::create_dir_all(fixture.join("other/sub/missing")).unwrap();
+        let observed = MissingParent::watch(std::process::id(), &target).unwrap();
+        fs::remove_dir_all(&tree).unwrap();
+        fs::rename(fixture.join("other"), &tree).unwrap();
+        assert!(
+            !observed.failed(),
+            "a folder moved into the path defeats it"
+        );
+        fs::remove_dir_all(&fixture).unwrap();
     }
 }

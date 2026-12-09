@@ -1886,3 +1886,112 @@ fn proc_spellings_in_another_namespace_still_meet_the_deny_floor() {
     );
     assert!(failures.is_empty(), "not refused: {failures:?}");
 }
+
+// ------------------------------------------------- parallel removal (0037)
+// Two removers race over one tree. Every file is kept by whichever removes
+// it, and the other's failed attempts are proven failed: no gaps, and undo
+// brings the whole tree back.
+#[test]
+fn parallel_removal_of_one_tree_leaves_no_gaps() {
+    let (s, p) = capture_fixture("parallel-removal");
+    let mut removers = vec![(
+        "rm -rf and xargs rm -f",
+        "find tree -type f -print0 > ../list; rm -rf tree & xargs -0 rm -f < ../list & wait",
+    )];
+    let threads = "python3 -c '
+import os
+from concurrent.futures import ThreadPoolExecutor
+def rm(top):
+    for d, ds, fs in os.walk(top, topdown=False):
+        for f in fs:
+            try: os.unlink(os.path.join(d, f))
+            except OSError: pass
+        try: os.rmdir(d)
+        except OSError: pass
+with ThreadPoolExecutor(2) as ex: list(ex.map(rm, [\"tree\", \"tree\"]))
+'";
+    if python(&s) {
+        removers.push(("two Python threads", threads));
+    } else {
+        println!("SKIP: python3 is missing, so only the shell removers run");
+    }
+    removers.push(("two rm -rf", "rm -rf tree & rm -rf tree & wait"));
+    let mut failures = Vec::new();
+    for (name, command) in removers {
+        for round in 0..8 {
+            for d in 0..20 {
+                fs::create_dir_all(p.join(format!("tree/d{d}/sub"))).unwrap();
+                for f in 0..15 {
+                    fs::write(p.join(format!("tree/d{d}/sub/f{f}")), format!("{d} {f}\n")).unwrap();
+                }
+            }
+            let before = tree_hash(&p.join("tree"));
+            let o = script(&s, &p, command);
+            assert!(o.status.code().is_some(), "{name}");
+            assert!(!p.join("tree").exists(), "{name}: the tree is gone");
+            let id = last_id(&s);
+            let log: serde_json::Value =
+                serde_json::from_slice(&run(s.saqta(&["log", "--json"])).stdout).unwrap();
+            let gaps = log[0]["counts"]["not_protected"].as_u64().unwrap();
+            assert_success(&undo(&s, id));
+            let restored = p.join("tree").exists() && tree_hash(&p.join("tree")) == before;
+            if gaps != 0 || !restored {
+                failures.push(format!(
+                    "{name}, round {round}: {gaps} gaps, restored: {restored}"
+                ));
+            }
+            fs::remove_dir_all(p.join("tree")).ok();
+        }
+    }
+    let _ = fs::remove_file(p.parent().unwrap().join("list"));
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// Dogfood session 2, command 230: build threads race to make dist/assets
+// before dist exists, as Node's recursive mkdir does. No create can lose data,
+// so the race leaves no gaps.
+#[test]
+fn racing_recursive_mkdirs_leave_no_gaps() {
+    let (s, p) = capture_fixture("racing-mkdir");
+    if !python(&s) {
+        println!("SKIP: python3 is missing");
+        return;
+    }
+    let code = r#"
+import os, threading
+barrier = threading.Barrier(4)
+def make(path):
+    barrier.wait()
+    try:
+        os.mkdir(path)
+    except FileNotFoundError:
+        try:
+            os.mkdir(os.path.dirname(path))
+        except FileExistsError:
+            pass
+        try:
+            os.mkdir(path)
+        except FileExistsError:
+            pass
+    except FileExistsError:
+        pass
+threads = [threading.Thread(target=make, args=("dist/assets",)) for _ in range(4)]
+[t.start() for t in threads]
+[t.join() for t in threads]
+"#;
+    let mut gaps = Vec::new();
+    for round in 0..10 {
+        let _ = fs::remove_dir_all(p.join("dist"));
+        let mut c = s.exec(&["--", "python3", "-c", code]);
+        c.current_dir(&p);
+        assert_success(&run(c));
+        assert!(p.join("dist/assets").is_dir());
+        let log: serde_json::Value =
+            serde_json::from_slice(&run(s.saqta(&["log", "--json"])).stdout).unwrap();
+        let count = log[0]["counts"]["not_protected"].as_u64().unwrap();
+        if count != 0 {
+            gaps.push((round, count));
+        }
+    }
+    assert!(gaps.is_empty(), "rounds with gaps: {gaps:?}");
+}

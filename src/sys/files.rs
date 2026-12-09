@@ -249,7 +249,8 @@ pub fn inotify() -> io::Result<OwnedFd> {
     // SAFETY: ownership of the successful descriptor is transferred here.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
-pub fn watch_directory(fd: i32, path: &CStr, mask: u32) -> io::Result<()> {
+/// Watch a folder; returns the watch descriptor.
+pub fn watch_directory(fd: i32, path: &CStr, mask: u32) -> io::Result<i32> {
     // SAFETY: path is terminated and the kernel validates the inotify descriptor.
     cv(unsafe {
         libc::inotify_add_watch(
@@ -258,42 +259,45 @@ pub fn watch_directory(fd: i32, path: &CStr, mask: u32) -> io::Result<()> {
             mask | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW | libc::IN_MASK_ADD,
         )
     })
-    .map(|_| ())
 }
-pub fn entry_stayed_missing(fd: i32, name: &[u8]) -> bool {
-    let mut buffer = [0; 4096];
-    // SAFETY: buffer is writable and fd is a nonblocking inotify descriptor.
-    let len = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-    if len < 0 {
-        return io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
-    }
-    let mut events = &buffer[..len as usize];
-    while let Some((header, rest)) = events.split_first_chunk::<16>() {
-        // Linux inotify_event starts with four native-endian 32-bit fields.
-        let mask = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
-        let len = u32::from_ne_bytes([header[12], header[13], header[14], header[15]]) as usize;
-        let Some((entry, tail)) = rest.split_at_checked(len) else {
-            return false;
-        };
-        if mask
-            & (libc::IN_DELETE_SELF
-                | libc::IN_MOVE_SELF
-                | libc::IN_UNMOUNT
-                | libc::IN_IGNORED
-                | libc::IN_Q_OVERFLOW)
-            != 0
-            || entry.split(|&byte| byte == 0).next() == Some(name)
-        {
+/// True when no watched folder gained the name it watches for, and the
+/// queue neither overflowed nor lost a filesystem. `names` pairs each watch
+/// descriptor with the one name that matters in that folder.
+pub fn entry_stayed_missing(fd: i32, names: &[(i32, Vec<u8>)]) -> bool {
+    let mut buffer = [0u8; 4096];
+    // A busy folder can keep the queue filling. Past this many reads, say no.
+    for _ in 0..256 {
+        // SAFETY: buffer is writable and fd is a nonblocking inotify descriptor.
+        let len = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if len < 0 {
+            return io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
+        }
+        if len == 0 {
             return false;
         }
-        events = tail;
+        let mut events = &buffer[..len as usize];
+        while let Some((header, rest)) = events.split_first_chunk::<16>() {
+            // Linux inotify_event starts with four native-endian 32-bit fields.
+            let wd = i32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
+            let mask = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
+            let len = u32::from_ne_bytes([header[12], header[13], header[14], header[15]]) as usize;
+            let Some((entry, tail)) = rest.split_at_checked(len) else {
+                return false;
+            };
+            let name = entry.split(|&byte| byte == 0).next().unwrap_or_default();
+            if mask & (libc::IN_UNMOUNT | libc::IN_Q_OVERFLOW) != 0
+                || mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
+                    && names.iter().any(|(w, n)| *w == wd && n == name)
+            {
+                return false;
+            }
+            events = tail;
+        }
+        if !events.is_empty() {
+            return false;
+        }
     }
-    let mut watch = [libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    }];
-    events.is_empty() && super::poll(&mut watch, 0) == 0
+    false
 }
 pub fn link_at(from: i32, name: &CStr, to: i32, dest: &CStr) -> io::Result<()> {
     // SAFETY: both names are terminated. Zero flags preserves the final symlink itself.
