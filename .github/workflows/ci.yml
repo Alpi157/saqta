@@ -59,3 +59,16 @@ jobs:
             tests/harness.proptest-regressions
             target/saqta-tests/**/logs/
             target/saqta-tests/harness-*/
+  models:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Check the design models with TLC
+        run: scripts/check-models.sh

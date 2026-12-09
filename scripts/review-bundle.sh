@@ -53,6 +53,7 @@ check clippy cargo clippy --all-targets --locked -- -D warnings
 check test cargo test --locked
 check proc-mem env SAQTA_FORCE_PROC_MEM=1 cargo test --locked --test capture
 check harness-256 env SAQTA_HARNESS_CASES=256 cargo test --locked --test harness
+check models scripts/check-models.sh
 if [[ "$milestone" == m5-speed* ]]; then
   check proc-cache env SAQTA_FORCE_PROC_MEM=1 cargo test --locked --test speed
   check release cargo check --release --locked
