@@ -882,6 +882,66 @@ fn gone_claude_process_is_closed_by_session_start_and_gc() {
     assert_eq!(p.status(alive), "pending");
 }
 
+// Replays the counterexample of docs/models/ClaudeFileCalls-decide-by-event.cfg:
+// a write with no PostToolUse is still recorded, whichever event closes it.
+#[test]
+fn write_without_post_tool_use_is_recorded() {
+    let p = setup("files-no-post");
+    // SessionEnd arrives before PostToolUse.
+    let file = p.project.join("edit-me.txt");
+    assert_eq!(p.hook(&p.pre("toolu_fixture02")), "");
+    let ended = p.id_of("toolu_fixture02");
+    replace_like_claude(&file, b"one\nTWO\nthree\n");
+    p.quiet(&p.in_session(p.event("SessionEnd"), S1));
+    // Claude Code crashes after the write; the next session closes the call.
+    let hard = p.project.join("hard.txt");
+    assert_eq!(p.hook(&p.pre("toolu_fixture14")), "");
+    let crashed = p.id_of("toolu_fixture14");
+    replace_like_claude(&hard, b"A\n");
+    p.set_call(crashed, |c| c["claude_pid"] = json!(reaped_pid()));
+    p.quiet(&p.event("SessionStart"));
+    for (id, path, before) in [
+        (ended, &file, b"one\ntwo\nthree\n".as_slice()),
+        (crashed, &hard, b"a\n".as_slice()),
+    ] {
+        let shown = p.show(id);
+        assert_eq!(shown["status"], "finished");
+        assert_eq!(shown["exit_status"], 1);
+        assert_eq!(p.ops(id), ["delete", "create"]);
+        let copy = p
+            .quarantine(id)
+            .join(shown["effects"][0]["quarantine"].as_str().unwrap());
+        assert_eq!(read(&copy), before);
+        assert_success(&p.undo(id));
+        assert_eq!(read(path), before);
+    }
+}
+
+// Replays the counterexample of docs/models/ClaudeFileCalls-prompt-closes-all.cfg:
+// a subagent's call still waiting for approval keeps its copy through Stop and
+// the next prompt.
+#[test]
+fn waiting_subagent_call_survives_stop_and_prompt() {
+    let p = setup("files-subagent-waits");
+    let file = p.project.join("sub.txt");
+    assert_eq!(p.hook(&p.pre("toolu_fixture23")), "");
+    let id = p.id_of("toolu_fixture23");
+    p.quiet(&p.event("Stop"));
+    p.quiet(&p.event("UserPromptSubmit"));
+    assert_eq!(p.status(id), "pending");
+    let copies = p.copies(id);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(read(&p.quarantine(id).join(&copies[0])), b"a\nb\n");
+    // Approved after the prompt: the write is recorded.
+    replace_like_claude(&file, b"A\nb\n");
+    assert_eq!(p.hook(&p.post("toolu_fixture23")), "");
+    assert_eq!(p.status(id), "finished");
+    assert_eq!(p.show(id)["exit_status"], 0);
+    assert_eq!(p.ops(id), ["delete", "create"]);
+    assert_success(&p.undo(id));
+    assert_eq!(read(&file), b"a\nb\n");
+}
+
 // A dry run changes nothing, not even to record a call whose process is gone.
 #[test]
 fn dry_run_never_closes_a_pending_call() {

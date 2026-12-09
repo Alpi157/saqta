@@ -1,0 +1,13 @@
+# Each config in docs/models and what TLC must report for it: "pass", or the
+# invariant it must find violated first. scripts/check-models.sh reads this.
+ClaudeFileCalls.cfg                        pass
+ClaudeFileCalls-decide-by-event.cfg        EveryWriteIsKept
+ClaudeFileCalls-prompt-closes-all.cfg      NeverDropWhileWritable
+ClaudeFileCalls-stop-closes-all.cfg        NeverDropWhileWritable
+ClaudeFileCalls-no-gone-sweep.cfg          NothingLeftOpen
+ClaudeMarkers.cfg                          pass
+ClaudeMarkers-no-markers.cfg               YourCommandsStayYours
+ClaudeMarkers-no-transcript-check.cfg      YourCommandsStayYours
+ClaudeMarkers-no-agent-transcript.cfg      YourCommandsStayYours
+ClaudeMarkers-background-any-result.cfg    ClaudesCommandsGetRules
+ClaudeMarkers-batch-clears-background.cfg  ClaudesCommandsGetRules
