@@ -139,6 +139,8 @@ fn patch_add_update_delete_move_and_undo() {
     assert_success(&undo(&s, id));
     assert_tree(&before, &p);
 }
+// A patch to the store is denied (ADR 0033). A patch whose PostToolUse never
+// comes leaves an incomplete command.
 #[test]
 fn patch_deny_floor_and_missing_post() {
     let s = Sandbox::new("patch-deny");
@@ -149,15 +151,306 @@ fn patch_deny_floor_and_missing_post() {
         "*** Begin Patch\n*** Delete File: {}\n*** End Patch\n",
         path.display()
     );
-    assert_success(&hook(
+    let o = hook(
         &s,
         &payload("apply_patch", "PreToolUse", &s.dir, &patch),
         false,
-    ));
+    );
+    assert_success(&o);
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), deny_output(&path));
+    assert_eq!(commands(&s), 0);
+    // A patch to an ordinary file with no PostToolUse stays incomplete.
+    fs::write(s.dir.join("ordinary"), b"old").unwrap();
+    let patch = "*** Begin Patch\n*** Delete File: ordinary\n*** End Patch\n";
+    let o = hook(
+        &s,
+        &payload("apply_patch", "PreToolUse", &s.dir, patch),
+        false,
+    );
+    assert_success(&o);
+    assert!(o.stdout.is_empty());
     let r = shown(&s, last_id(&s));
     assert_eq!(r["status"], "incomplete");
-    assert_eq!(r["effects"][0]["op"], "not protected");
-    assert_eq!(r["effects"][0]["quarantine"], "");
+    assert_eq!(r["effects"][0]["op"], "delete");
+    assert_ne!(r["effects"][0]["quarantine"], "");
+}
+fn deny_output(path: &Path) -> String {
+    let reason = format!(
+        "Saqta protects {}. A person can change it from their own terminal, for example with saqta uninstall --codex.",
+        path.to_str().unwrap()
+    );
+    serde_json::to_string(&json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}})).unwrap()
+}
+fn commands(s: &Sandbox) -> usize {
+    let o = run(s.saqta(&["log", "--json"]));
+    assert_success(&o);
+    serde_json::from_slice::<Vec<Value>>(&o.stdout)
+        .unwrap()
+        .len()
+}
+// ADR 0033: a patch that touches a protected path is denied before anything
+// is journaled, whichever header names it.
+#[test]
+fn patch_to_protected_files_is_denied() {
+    let (s, p) = capture_fixture("patch-guard");
+    init_project(&s, &p);
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let user = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("HOME")]);
+    fs::write(p.join("ordinary"), b"old\n").unwrap();
+    fs::write(home.join("keep"), b"secret").unwrap();
+    let hooks = fs::read(p.join(".codex/hooks.json")).unwrap();
+    let cases = [
+        (
+            "*** Update File: .codex/hooks.json\n@@\n-{\n+{}\n".to_owned(),
+            p.join(".codex/hooks.json"),
+        ),
+        (
+            "*** Update File: ordinary\n*** Move to: .codex/config.toml\n@@\n-old\n+new\n".to_owned(),
+            p.join(".codex/config.toml"),
+        ),
+        (
+            format!("*** Add File: {}\n+[features]\n", user.join(".codex/config.toml").display()),
+            user.join(".codex/config.toml"),
+        ),
+        (
+            format!("*** Delete File: {}\n", home.join("keep").display()),
+            home.join("keep"),
+        ),
+        (
+            "*** Update File: ordinary\n@@\n-old\n+new\n*** Update File: .codex/hooks.json\n@@\n-{\n+{}\n".to_owned(),
+            p.join(".codex/hooks.json"),
+        ),
+    ];
+    for (body, protected) in cases {
+        let patch = format!("*** Begin Patch\n{body}*** End Patch\n");
+        let o = hook(&s, &payload("apply_patch", "PreToolUse", &p, &patch), false);
+        assert_success(&o);
+        assert_eq!(
+            String::from_utf8(o.stdout).unwrap(),
+            deny_output(&protected),
+            "{body}"
+        );
+        assert!(o.stderr.is_empty());
+        assert_eq!(commands(&s), 0, "{body}");
+    }
+    assert_eq!(fs::read(p.join(".codex/hooks.json")).unwrap(), hooks);
+    assert_eq!(fs::read(home.join("keep")).unwrap(), b"secret");
+    let patch = "*** Begin Patch\n*** Update File: ordinary\n@@\n-old\n+new\n*** End Patch\n";
+    let o = hook(&s, &payload("apply_patch", "PreToolUse", &p, patch), false);
+    assert_success(&o);
+    assert!(o.stdout.is_empty());
+    assert_eq!(commands(&s), 1);
+    assert_eq!(shown(&s, last_id(&s))["effects"][0]["op"], "modify");
+}
+// Codex's parser trims each line before it matches a header, and accepts CRLF
+// line ends, blank lines around the patch and a `<<'EOF'` wrapper
+// (codex-rs/apply-patch). Each of these is denied like an exact header.
+#[test]
+fn lenient_patches_to_protected_files_are_denied() {
+    let (s, p) = capture_fixture("patch-guard-lenient");
+    init_project(&s, &p);
+    fs::write(p.join("ordinary"), b"old\n").unwrap();
+    let hooks = p.join(".codex/hooks.json");
+    let before = fs::read(&hooks).unwrap();
+    let base = "*** Begin Patch\n*** Update File: .codex/hooks.json\n@@\n-{\n+{}\n*** End Patch\n";
+    let cases = [
+        (base.replace("*** Update", "  *** Update"), &hooks),
+        (base.replace("*** Update", "\t*** Update"), &hooks),
+        (base.replace("hooks.json\n", "hooks.json \n"), &hooks),
+        (format!("\n{base}"), &hooks),
+        (format!("<<'EOF'\n{base}EOF\n"), &hooks),
+        (base.replace('\n', "\r\n"), &hooks),
+        (
+            "*** Begin Patch\n*** Update File: ordinary\n*** Move to: .codex/config.toml  \n@@\n-old\n+new\n*** End Patch\n".to_owned(),
+            &p.join(".codex/config.toml"),
+        ),
+    ];
+    for (patch, protected) in &cases {
+        let o = hook(&s, &payload("apply_patch", "PreToolUse", &p, patch), false);
+        assert_success(&o);
+        assert_eq!(
+            String::from_utf8(o.stdout).unwrap(),
+            deny_output(protected),
+            "{patch:?}"
+        );
+        assert_eq!(commands(&s), 0, "{patch:?}");
+    }
+    assert_eq!(fs::read(&hooks).unwrap(), before);
+}
+// A header Codex reads gets a copy, however it is padded. A path with a NUL
+// can't exist, so it is skipped and the rest of the patch is still kept.
+#[test]
+fn padded_deletes_keep_their_copies() {
+    let (s, p) = capture_fixture("patch-padded-delete");
+    for name in ["one", "two", "three"] {
+        fs::write(p.join(name), name).unwrap();
+    }
+    let before = tree_hash(&p);
+    let patch = "*** Begin Patch\n*** Delete File: one \n  *** Delete File: two\r\n*** Delete File: three\n*** Delete File: bad\0name\n*** End Patch\n";
+    let pre = payload("apply_patch", "PreToolUse", &p, patch);
+    let o = hook(&s, &pre, false);
+    assert_success(&o);
+    assert!(o.stdout.is_empty());
+    for name in ["one", "two", "three"] {
+        fs::remove_file(p.join(name)).unwrap();
+    }
+    let mut post = pre;
+    post["hook_event_name"] = json!("PostToolUse");
+    assert_success(&hook(&s, &post, false));
+    let id = last_id(&s);
+    let shown = shown(&s, id);
+    assert_eq!(shown["status"], "finished");
+    let effects: Vec<(String, String)> = shown["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["op"].as_str().unwrap().to_owned(),
+                e["path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let canonical = fs::canonicalize(&p).unwrap();
+    let expected: Vec<(String, String)> = ["one", "three", "two"]
+        .iter()
+        .map(|n| {
+            (
+                "delete".to_owned(),
+                canonical.join(n).to_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(effects, expected);
+    assert_success(&undo(&s, id));
+    assert_tree(&before, &p);
+}
+// Saqta reads every trimmed line, so it can find a header Codex doesn't: here
+// an indented one in an update's context lines. The extra copy is harmless:
+// undo restores the update and leaves the other file as it was.
+#[test]
+fn header_text_in_context_lines_is_kept_and_undo_still_works() {
+    let (s, p) = capture_fixture("patch-context-header");
+    fs::write(p.join("notes.md"), "  *** Delete File: keep.txt\nold\n").unwrap();
+    fs::write(p.join("keep.txt"), b"keep\n").unwrap();
+    let before = tree_hash(&p);
+    let patch = "*** Begin Patch\n*** Update File: notes.md\n@@\n   *** Delete File: keep.txt\n-old\n+new\n*** End Patch\n";
+    let pre = payload("apply_patch", "PreToolUse", &p, patch);
+    assert_success(&hook(&s, &pre, false));
+    fs::write(p.join("notes.md"), "  *** Delete File: keep.txt\nnew\n").unwrap();
+    let mut post = pre;
+    post["hook_event_name"] = json!("PostToolUse");
+    assert_success(&hook(&s, &post, false));
+    let id = last_id(&s);
+    let ops: Vec<String> = shown(&s, id)["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["op"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ops, ["delete", "modify"]);
+    assert_success(&undo(&s, id));
+    assert_tree(&before, &p);
+}
+// A path with `..` has two readings: by text, as current Codex joins it, and
+// through the kernel, as an older Codex does (ADR 0033). Both files are kept,
+// each once, and nothing is recorded for a path that neither reading names.
+#[test]
+fn dotdot_patch_paths_keep_both_readings() {
+    let (s, p) = capture_fixture("patch-dotdot");
+    let elsewhere = p.parent().unwrap().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("dir")).unwrap();
+    fs::write(p.join("ordinary"), "A").unwrap();
+    fs::write(elsewhere.join("ordinary"), "B").unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("dir"), p.join("link")).unwrap();
+    let before = tree_hash(&p);
+    let patch = "*** Begin Patch\n*** Delete File: missing/../ordinary\n*** Delete File: link/../ordinary\n*** End Patch\n";
+    let pre = payload("apply_patch", "PreToolUse", &p, patch);
+    let o = hook(&s, &pre, false);
+    assert_success(&o);
+    assert!(o.stdout.is_empty());
+    // As Codex does, then PostToolUse.
+    fs::remove_file(p.join("ordinary")).unwrap();
+    let mut post = pre;
+    post["hook_event_name"] = json!("PostToolUse");
+    assert_success(&hook(&s, &post, false));
+    let id = last_id(&s);
+    let shown = shown(&s, id);
+    assert_eq!(shown["status"], "finished");
+    let mut effects: Vec<(String, String, bool)> = shown["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["op"].as_str().unwrap().to_owned(),
+                e["path"].as_str().unwrap().to_owned(),
+                !e["quarantine"].as_str().unwrap().is_empty(),
+            )
+        })
+        .collect();
+    effects.sort();
+    let named = |path: &Path| {
+        fs::canonicalize(path.parent().unwrap())
+            .unwrap()
+            .join("ordinary")
+    };
+    let mut expected: Vec<(String, String, bool)> = [
+        named(&elsewhere.join("ordinary")),
+        named(&p.join("ordinary")),
+    ]
+    .iter()
+    .map(|path| ("delete".to_owned(), path.to_str().unwrap().to_owned(), true))
+    .collect();
+    expected.sort();
+    assert_eq!(effects, expected);
+    assert!(effects.iter().all(|e| !e.1.contains("missing")));
+    assert_success(&undo(&s, id));
+    assert_tree(&before, &p);
+    assert_eq!(fs::read_to_string(elsewhere.join("ordinary")).unwrap(), "B");
+}
+// The guard checks both readings, and follows symlinks in each one.
+#[test]
+fn dotdot_patch_paths_to_protected_files_are_denied() {
+    let (s, p) = capture_fixture("patch-dotdot-guard");
+    init_project(&s, &p);
+    let elsewhere = p.parent().unwrap().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::create_dir(p.join(".codex/inner")).unwrap();
+    fs::write(p.join("ordinary"), b"old\n").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, p.join("link")).unwrap();
+    std::os::unix::fs::symlink(".codex/hooks.json", p.join("alias")).unwrap();
+    std::os::unix::fs::symlink(p.join(".codex/inner"), p.join("inlink")).unwrap();
+    let hooks = fs::read(p.join(".codex/hooks.json")).unwrap();
+    for name in [
+        // By text this is `alias`, a symlink to the hooks file. The kernel goes
+        // through `link` first and finds nothing.
+        "link/../alias",
+        // By text this is `hooks.json` in the project. Through the kernel it
+        // is `.codex/hooks.json`.
+        "inlink/../hooks.json",
+        "missing/../.codex/hooks.json",
+    ] {
+        let patch =
+            format!("*** Begin Patch\n*** Update File: {name}\n@@\n-{{\n+{{}}\n*** End Patch\n");
+        let o = hook(&s, &payload("apply_patch", "PreToolUse", &p, &patch), false);
+        assert_success(&o);
+        assert_eq!(
+            String::from_utf8(o.stdout).unwrap(),
+            deny_output(&p.join(name)),
+            "{name}"
+        );
+        assert!(o.stderr.is_empty());
+        assert_eq!(commands(&s), 0, "{name}");
+    }
+    assert_eq!(fs::read(p.join(".codex/hooks.json")).unwrap(), hooks);
+    // An ordinary file through the same folders is not denied.
+    let patch =
+        "*** Begin Patch\n*** Update File: link/../ordinary\n@@\n-old\n+new\n*** End Patch\n";
+    let o = hook(&s, &payload("apply_patch", "PreToolUse", &p, patch), false);
+    assert_success(&o);
+    assert!(o.stdout.is_empty());
+    assert_eq!(commands(&s), 1);
 }
 fn init(s: &Sandbox, project: &Path, remove: bool) -> Output {
     let mut c = s.saqta(&[if remove { "uninstall" } else { "init" }, "--codex"]);

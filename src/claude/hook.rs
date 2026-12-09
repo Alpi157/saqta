@@ -266,8 +266,17 @@ fn guard(joined: &Path) -> Result<Option<Value>> {
     Ok(None)
 }
 
+/// Whether a file tool or a patch could write a protected file through this
+/// path. A path with `..` has two readings. Removing `..` by text (as Codex
+/// does) can give a different file than the kernel does, because the kernel
+/// follows a symlink before it applies `..`. Both readings count, and each
+/// one is followed through symlinks: `dir/../link` is protected when `link`
+/// points at a protected file, wherever `dir` points.
 pub fn protected_target(protected: &crate::paths::Protected, path: &Path) -> bool {
-    protected.denies(&normalize(path), false) || protected.denies(&resolve(path), false)
+    let by_text = normalize(path);
+    protected.denies(&by_text, false)
+        || protected.denies(&resolve(path), false)
+        || protected.denies(&resolve(&by_text), false)
 }
 
 /// Resolve symlinks in the parents and in the final name when it exists, as

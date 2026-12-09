@@ -39,8 +39,18 @@ apply_patch runs. It saves post-state after the matching tool call. Missing
 post events leave incomplete commands, just as an interrupted supervised command
 does. Use `saqta log`, `saqta show ID` and `saqta undo ID` outside the supervised
 shell to review and restore. M2's conflict checks and copy size limit still apply.
-Paths in the store and agent settings get no patch pre-images. The patch is not
-blocked. Other tools have no hook coverage.
+The patch hook denies a patch that touches the store, Saqta's config, or the
+agent settings of a protected project or your home directory
+(`.codex/hooks.json`, `.codex/config.toml`, `.claude/settings*.json`). It
+answers with the deny response that Codex documents. This hasn't been checked
+against a live Codex yet: if Codex ignored the answer, the patch would run as
+before. Saqta reads file headers at least as leniently as Codex does, so extra
+spaces, CRLF line ends or a heredoc wrapper don't hide a file from it. Header
+text inside a changed file's context lines also counts: that file gets an
+extra copy, or the patch is denied if the file is protected. A path with `..`
+is read two ways, by text as current Codex does and through the kernel as an
+older Codex would. Both files get a copy, and the patch is denied if either one
+is protected. Other tools have no hook coverage.
 
 Codex binds each writable root separately. A delete usually needs a copy rather
 than a hard link, even when both roots use the same filesystem. The journal

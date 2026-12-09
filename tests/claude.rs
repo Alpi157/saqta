@@ -1410,6 +1410,11 @@ fn guard_denies_protected_file_edits() {
     )
     .unwrap();
     std::os::unix::fs::symlink(c.project.join(".claude"), c.project.join("cfg")).unwrap();
+    // The kernel goes through `dirlink` before it applies `..`, so it never
+    // reaches the settings. By text, `dirlink/..` is the project itself.
+    let elsewhere = c.s.dir.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, c.project.join("dirlink")).unwrap();
     let edit = |tool: &str, key: &str, path: &str| {
         let mut p = payload(if tool == "Write" {
             "pre-write.json"
@@ -1436,6 +1441,8 @@ fn guard_denies_protected_file_edits() {
         ("Edit", "file_path", "link.json"),
         ("Write", "file_path", "cfg/settings.local.json"),
         ("Edit", "file_path", "src/../.claude/settings.local.json"),
+        ("Edit", "file_path", "dirlink/../link.json"),
+        ("Write", "file_path", "dirlink/../cfg/settings.local.json"),
     ] {
         assert_eq!(
             String::from_utf8(edit(tool, key, path)).unwrap(),
