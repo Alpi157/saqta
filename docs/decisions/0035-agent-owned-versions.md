@@ -3,8 +3,8 @@
 ## Context
 
 In dogfood session 2, command 214, the agent appended to a committed file and
-then restored it with Git. R2 held the file as the person's work: Saqta only
-counted files created by the same command as the agent's.
+then restored it with Git. R2 held it as the person's work because it never
+asked who made a change; R3 and R4 relied on births.
 
 ## Decision
 

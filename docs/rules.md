@@ -58,12 +58,12 @@ can write its own copies of the settings.
 
 A path through `/proc` means what it means to the command: `/proc/self`,
 `/proc/thread-self`, `/dev/fd/N`, `/dev/stdout` and a process's `root`, `cwd`
-and `fd/N` links reach the file the kernel reaches. A thread's write to its
-own `/proc/self/task/<tid>/comm` lands in procfs and records nothing. Those calls are kept and
-checked against the deny floor like any path. A link to a pipe, socket,
-terminal or unnamed file records nothing. In another mount or PID namespace
-Saqta can't follow them: the call is `not protected`, and it is refused if any
-reading Saqta can compute falls under the deny floor. See
+and `fd/N` links reach the file the kernel reaches. Those calls are kept and
+checked against the deny floor like any path. A thread's write to its own
+`/proc/self/task/<tid>/comm` lands in procfs and records nothing, and so does
+a link to a pipe, socket, terminal or unnamed file. In another mount or PID
+namespace Saqta can't follow these links: the call is `not protected`, and it
+is refused if any reading Saqta can compute falls under the deny floor. See
 [0036](decisions/0036-proc-links-and-the-deny-floor.md).
 
 `saqta show` and the GAPS column in `saqta log` report `not protected` when
@@ -76,7 +76,8 @@ keeps that proof; only the missing name appearing, an inotify overflow or an
 unmount defeats it. So two processes removing one tree leave no gaps: each
 file is kept by whichever removes it, and the other's attempt is proven
 failed. A create (mkdir, mknod, symlink) whose folder is missing can't lose
-data and is journaled only once proven failed. See
+data and is journaled only once proven failed. Without that proof it isn't
+journaled, so undo may leave behind a folder or link it made. See
 [0037](decisions/0037-missing-path-proof.md). An uncertain outcome stays
 visible. An empty
 directory can be restored from its recorded mode and timestamps. A symlink
