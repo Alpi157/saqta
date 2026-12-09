@@ -153,14 +153,6 @@ pub fn internal(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
         for error in errors {
             sys::write(log_fd, format!("rules configuration: {error}\n").as_bytes());
         }
-        if let Some(session) = &session {
-            match hold::prior(&home, session, capture.journal.meta.id) {
-                Ok(created) => capture.prior_created = created,
-                Err(error) => {
-                    sys::write(log_fd, format!("session history: {error}\n").as_bytes());
-                }
-            }
-        }
     }
     let mut prefix = home.join("run").into_os_string().as_bytes().to_vec();
     prefix.push(b'/');
@@ -510,6 +502,7 @@ fn assess(
     let j = &capture.journal;
     let record = crate::journal::load(&j.home, j.meta.id)?;
     let mut decision = classify::evaluate(
+        &j.home,
         &record,
         &j.folder,
         &j.quarantine,
@@ -520,6 +513,12 @@ fn assess(
     )?;
     if capture.tripped() {
         decision.interrupted_locks = capture.interrupted_git_locks()?;
+    }
+    let evidence = j.folder.join("agent-changes.json");
+    if !decision.agent_changes.is_empty() {
+        crate::journal::json_write(&evidence, &decision.agent_changes)?;
+    } else if evidence.exists() {
+        std::fs::remove_file(&evidence)?;
     }
     Ok(Some((record, decision)))
 }

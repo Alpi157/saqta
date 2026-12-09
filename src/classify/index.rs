@@ -133,6 +133,11 @@ impl Index {
         )
     }
 
+    /// Every blob the index names, at any path.
+    pub fn blobs(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries.values().flatten().map(|e| e.hash.as_slice())
+    }
+
     pub fn entry(&self, name: &[u8]) -> Option<&IndexEntry> {
         self.entries.get(name).and_then(|entries| entries.first())
     }

@@ -1,6 +1,6 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
 use crate::{
-    classify::{self, Birth, Decision},
+    classify::{self, Decision},
     journal::{self, Detail, Effect, Journal, Record, State},
     paths,
     restore::{self, Apply},
@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     ffi::{CString, OsString},
     fs::{self, OpenOptions},
     io::{self, IsTerminal},
@@ -92,6 +92,18 @@ pub fn restored_sequences(home: &Path, id: u64) -> Result<BTreeSet<u64>> {
     Ok(BTreeSet::new())
 }
 
+/// For a held command: the effects its automatic restore reversed, and the
+/// states it left on their paths. None when the command has no ready hold.
+pub fn restored(home: &Path, id: u64) -> Result<Option<(BTreeSet<u64>, Posts)>> {
+    let folder = directory(home, id);
+    if !folder.join("ready").exists() {
+        return Ok(None);
+    }
+    let plan: Hold = read(&folder.join("plan"))?;
+    let posts: Posts = read(&folder.join("restored-posts"))?;
+    Ok(Some((plan.effects, posts)))
+}
+
 pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> Result<()> {
     let folder = directory(home, record.meta.id);
     if folder.join("ready").exists() {
@@ -127,14 +139,6 @@ fn session_commands(home: &Path, session: &str, before: u64) -> Result<Vec<(u64,
     }
     commands.sort_by_key(|(id, _)| *id);
     Ok(commands)
-}
-
-pub fn prior(home: &Path, session: &str, id: u64) -> Result<HashSet<Birth>> {
-    Ok(session_commands(home, session, id)?
-        .into_iter()
-        .filter_map(|(_, p)| read::<HashSet<Birth>>(&p.join("created")).ok())
-        .flatten()
-        .collect())
 }
 
 pub fn notices(home: &Path, session: &str) {

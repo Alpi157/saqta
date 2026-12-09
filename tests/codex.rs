@@ -1065,3 +1065,51 @@ fn doctor_inside_systemd_named_namespace_checks_actual_capture() {
     );
     assert!(!s.dir.join(".saqta-doctor").exists());
 }
+
+// A Codex patch is an agent command of its session (docs/decisions/0035): the
+// session's own Bash command may discard it without a hold. Another session's
+// command may not.
+#[test]
+fn discarding_a_patch_of_the_same_session_is_silent() {
+    for (session, held) in [("synthetic-session", false), ("other-session", true)] {
+        let (mut s, p) = capture_fixture("patch-ownership");
+        s.env.remove(std::ffi::OsStr::new("SAQTA_RULES"));
+        let git = |args: &[&str]| {
+            let mut c = s.command("git");
+            c.current_dir(&p).arg("--no-optional-locks").args(args);
+            assert_success(&run(c));
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Saqta"]);
+        git(&["config", "user.email", "saqta@example.invalid"]);
+        fs::write(p.join("app.ts"), "committed\n").unwrap();
+        git(&["add", "app.ts"]);
+        git(&["commit", "-qm", "initial"]);
+        let patch =
+            "*** Begin Patch\n*** Update File: app.ts\n@@\n-committed\n+patched\n*** End Patch\n";
+        let pre = payload("apply_patch", "PreToolUse", &p, patch);
+        assert_success(&hook(&s, &pre, false));
+        // Codex writes the updated file in place.
+        fs::write(p.join("app.ts"), "patched\n").unwrap();
+        let mut post = pre;
+        post["hook_event_name"] = json!("PostToolUse");
+        assert_success(&hook(&s, &post, false));
+        let mut c = s.exec(&[
+            "--session",
+            session,
+            "-c",
+            "git --no-optional-locks checkout -- app.ts",
+        ]);
+        c.current_dir(&p);
+        let o = run(c);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        if held {
+            assert_eq!(o.status.code(), Some(77), "{stderr}");
+            assert_eq!(fs::read_to_string(p.join("app.ts")).unwrap(), "patched\n");
+        } else {
+            assert_eq!(o.status.code(), Some(0), "{stderr}");
+            assert_eq!(stderr, "");
+            assert_eq!(fs::read_to_string(p.join("app.ts")).unwrap(), "committed\n");
+        }
+    }
+}

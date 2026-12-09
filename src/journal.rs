@@ -339,6 +339,15 @@ impl Effect {
         })
     }
 }
+/// A change the rules left alone because it was the agent's own: which test
+/// decided it and the commands it relied on (`agent-changes.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentChange {
+    pub path: String,
+    pub test: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<u64>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Post {
     pub path: String,
@@ -703,6 +712,8 @@ pub struct Record {
     pub effects: Vec<Effect>,
     pub warning: Option<String>,
     pub recovery_note: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_changes: Vec<AgentChange>,
     #[serde(skip)]
     pub outcomes: BTreeMap<u64, bool>,
 }
@@ -944,6 +955,11 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         warning: fs::read_to_string(folder.join("error")).ok(),
         recovery_note: read_json_optional::<TailRecovery>(&folder.join("tail-recovery.json"))?
             .map(|r| r.note),
+        // Evidence only: a damaged file never stops show or undo.
+        agent_changes: read_json_optional(&folder.join("agent-changes.json"))
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
         outcomes,
     })
 }

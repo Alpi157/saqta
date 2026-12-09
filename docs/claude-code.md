@@ -75,7 +75,10 @@ A call is "pending" until Claude Code reports it finished. Undo refuses a
 pending call. A call you reject, or one that fails, is listed with exit code 1
 and changes nothing. File edits get no automatic restore and no hold: the rules
 in [rules.md](rules.md) don't apply to them. Claude Code's own checkpoints
-cover that.
+cover that. A finished Write or Edit is still an agent command of its session,
+so a later Bash command that discards the file's version doesn't hold it (see
+"Whose change it is" in [rules.md](rules.md)). A call still pending on a path
+leaves that path's change the person's.
 
 Saqta knows a call is over from PostToolUse, PostToolUseFailure, PostToolBatch
 or Stop. A rejection at the prompt sends none of these, so at the next prompt
@@ -100,7 +103,9 @@ journal entry.
 
 A command you type with `!` fires no hook, so Saqta knows it is yours. It runs
 supervised and is journaled as `! <command>`, so `saqta undo` works for it. The
-rules never stop, restore or hold it. Protected settings stay protected.
+rules never stop, restore or hold it. Protected settings stay protected. What
+it changes stays yours: if the agent later discards that version, Saqta holds
+it as it would your editor's edit.
 
 When Claude Code ends a tool batch, Saqta clears the marker of any call that
 never ran. Claude Code sends no such event when your rejection ends the turn, so
