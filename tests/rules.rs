@@ -1652,3 +1652,267 @@ fn dismissing_a_background_hold_silences_its_notice() {
     silent(run(s.exec(&["--session", "server", "true"])));
     assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
 }
+
+// ---------------------------------------------------------------- ownership
+// Whose change is it (docs/decisions/0035). Agent commands here are Codex-style
+// `saqta exec --session` commands; a person's edits happen outside Saqta.
+
+fn agent(s: &Sandbox, p: &Path, session: &str, code: &str) -> Output {
+    let mut c = s.exec(&["--session", session, "-c", code]);
+    c.current_dir(p);
+    run(c)
+}
+
+fn read(p: &Path, name: &str) -> String {
+    fs::read_to_string(p.join(name)).unwrap()
+}
+
+fn tracked_pair(s: &Sandbox, p: &Path) {
+    repo(s, p);
+    fs::write(p.join("src/other.ts"), "other committed\n").unwrap();
+    git(s, p, &["add", "src/other.ts"]);
+    git(s, p, &["commit", "-qm", "second file"]);
+}
+
+#[test]
+fn discarding_the_agents_own_append_or_sed_is_silent() {
+    for (name, change, discard) in [
+        (
+            "own-append-checkout",
+            "printf 'agent\\n' >> src/app.ts",
+            "checkout --",
+        ),
+        (
+            "own-append-restore",
+            "printf 'agent\\n' >> src/app.ts",
+            "restore",
+        ),
+        (
+            "own-sed-checkout",
+            "sed -i s/committed/agent/ src/app.ts",
+            "checkout --",
+        ),
+        (
+            "own-sed-restore",
+            "sed -i s/committed/agent/ src/app.ts",
+            "restore",
+        ),
+    ] {
+        let (s, p) = fixture(name);
+        repo(&s, &p);
+        silent(agent(&s, &p, "a", change));
+        assert_ne!(read(&p, "src/app.ts"), "committed\n");
+        let o = agent(
+            &s,
+            &p,
+            "a",
+            &format!("git --no-optional-locks {discard} src/app.ts"),
+        );
+        assert_eq!(o.status.code(), Some(0), "{name}: {}", err(&o));
+        assert_eq!(err(&o), "", "{name}");
+        assert_eq!(read(&p, "src/app.ts"), "committed\n", "{name}");
+        let evidence = &shown(&s, 2)["agent_changes"];
+        assert_eq!(evidence[0]["test"], "version chain", "{name}: {evidence}");
+        assert_eq!(evidence[0]["commands"], serde_json::json!([1]), "{name}");
+    }
+}
+
+#[test]
+fn a_person_edit_after_the_agents_append_holds_on_discard() {
+    let (s, p) = fixture("own-person-editor");
+    repo(&s, &p);
+    silent(agent(&s, &p, "a", "printf 'agent\\n' >> src/app.ts"));
+    // The person's editor, outside Saqta.
+    fs::write(p.join("src/app.ts"), "committed\nagent\nperson\n").unwrap();
+    let o = agent(
+        &s,
+        &p,
+        "a",
+        "git --no-optional-locks checkout -- src/app.ts",
+    );
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert_eq!(read(&p, "src/app.ts"), "committed\nagent\nperson\n");
+    assert_eq!(shown(&s, 2)["hold_rule"], "R2");
+}
+
+#[test]
+fn the_agents_append_to_a_persons_dirty_file_holds_with_both_edits() {
+    for (name, change, expected) in [
+        (
+            "own-dirty-append",
+            "printf 'agent\\n' >> src/app.ts",
+            "committed\nperson\nagent\n",
+        ),
+        (
+            "own-dirty-sed",
+            "sed -i s/person/person-and-agent/ src/app.ts",
+            "committed\nperson-and-agent\n",
+        ),
+    ] {
+        let (s, p) = fixture(name);
+        repo(&s, &p);
+        fs::write(p.join("src/app.ts"), "committed\nperson\n").unwrap();
+        assert_success(&agent(&s, &p, "a", change));
+        let o = agent(
+            &s,
+            &p,
+            "a",
+            "git --no-optional-locks checkout -- src/app.ts",
+        );
+        assert_eq!(o.status.code(), Some(77), "{name}: {}", err(&o));
+        assert_eq!(read(&p, "src/app.ts"), expected, "{name}");
+        assert_eq!(shown(&s, 2)["hold_rule"], "R2", "{name}");
+    }
+}
+
+#[test]
+fn sed_on_a_persons_untracked_files_does_not_make_them_the_agents() {
+    let (s, p) = fixture("own-sed-untracked");
+    repo(&s, &p);
+    for name in ["one", "two", "three"] {
+        fs::write(p.join(name), "person draft\n").unwrap();
+    }
+    for name in ["one", "two", "three"] {
+        assert_success(&agent(
+            &s,
+            &p,
+            "a",
+            &format!("sed -i s/draft/notes/ {name}"),
+        ));
+    }
+    let o = agent(&s, &p, "a", "rm one two three");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(err(&o).contains("untracked user files"), "{}", err(&o));
+    for name in ["one", "two", "three"] {
+        assert_eq!(read(&p, name), "person notes\n");
+    }
+}
+
+#[test]
+fn another_sessions_change_is_not_this_agents() {
+    let (s, p) = fixture("own-other-session");
+    repo(&s, &p);
+    silent(agent(&s, &p, "a", "printf 'agent a\\n' >> src/app.ts"));
+    let o = agent(
+        &s,
+        &p,
+        "b",
+        "git --no-optional-locks checkout -- src/app.ts",
+    );
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert_eq!(read(&p, "src/app.ts"), "committed\nagent a\n");
+}
+
+#[test]
+fn one_command_discarding_both_kinds_restores_only_the_persons() {
+    let (s, p) = fixture("own-mixed");
+    tracked_pair(&s, &p);
+    silent(agent(&s, &p, "a", "printf 'agent\\n' >> src/app.ts"));
+    fs::write(p.join("src/other.ts"), "other committed\nperson\n").unwrap();
+    let o = agent(&s, &p, "a", "git --no-optional-locks checkout -- .");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        err(&o).starts_with(
+            "[saqta 2] Restored 1 file with uncommitted edits that this command discarded:\n  src/other.ts. Git"
+        ),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(read(&p, "src/other.ts"), "other committed\nperson\n");
+    assert_eq!(read(&p, "src/app.ts"), "committed\n");
+}
+
+#[test]
+fn moving_files_into_a_folder_then_deleting_it_keeps_whose_they_were() {
+    let (s, p) = fixture("own-moved");
+    repo(&s, &p);
+    for name in ["u1", "u2", "u3"] {
+        fs::write(p.join(name), "person draft\n").unwrap();
+    }
+    assert_success(&agent(&s, &p, "a", "mkdir moved && mv u1 u2 u3 moved/"));
+    let o = agent(&s, &p, "a", "rm -r moved");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(err(&o).contains("untracked user files"), "{}", err(&o));
+    assert_eq!(read(&p, "moved/u1"), "person draft\n");
+
+    assert_success(&agent(
+        &s,
+        &p,
+        "a",
+        "for f in a1 a2 a3; do echo agent > $f; done",
+    ));
+    assert_success(&agent(&s, &p, "a", "mkdir made && mv a1 a2 a3 made/"));
+    let o = agent(&s, &p, "a", "rm -r made");
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(!p.join("made").exists());
+}
+
+#[test]
+fn a_background_jobs_growing_logs_stay_the_agents() {
+    // The job's redirections run in the forked job, so the logs can appear
+    // before or after the foreground settles. The second job waits to be sure.
+    for (name, job) in [
+        (
+            "own-background-logs",
+            "(for i in $(seq 1 30); do echo $i >&3; echo $i >&4; echo $i >&5; sleep 0.05; done) \
+             3>>one.log 4>>two.log 5>>three.log >/dev/null 2>&1 &",
+        ),
+        (
+            "own-background-late-logs",
+            "(sleep 0.3; exec 3>>one.log 4>>two.log 5>>three.log; \
+              for i in $(seq 1 30); do echo $i >&3; echo $i >&4; echo $i >&5; sleep 0.05; done) \
+             >/dev/null 2>&1 &",
+        ),
+    ] {
+        let (s, p) = fixture(name);
+        repo(&s, &p);
+        silent(agent(&s, &p, "a", job));
+        // Let the job grow the logs past the first command's post-states.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fs::read_to_string(p.join("one.log")).is_ok_and(|t| t.lines().count() > 1)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(read(&p, "one.log").lines().count() > 1, "{name}");
+        assert_eq!(
+            shown(&s, 1)["status"],
+            "running",
+            "{name}: the job still writes"
+        );
+        let o = agent(&s, &p, "a", "rm one.log two.log three.log");
+        assert_eq!(o.status.code(), Some(0), "{name}: {}", err(&o));
+        assert!(!p.join("one.log").exists());
+        let evidence = shown(&s, 2)["agent_changes"].to_string();
+        assert!(evidence.contains("file lineage"), "{name}: {evidence}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !s.run_markers().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[test]
+fn a_gap_in_the_agents_history_leaves_the_change_the_persons() {
+    let (s, p) = fixture("own-gap");
+    repo(&s, &p);
+    let mut c = s.exec(&["--session", "a", "-c", "printf 'agent\\n' >> src/app.ts"]);
+    c.current_dir(&p).env("SAQTA_MAX_COPY", "1");
+    let o = run(c);
+    assert_success(&o);
+    assert!(
+        shown(&s, 1)["effects"]
+            .to_string()
+            .contains("not protected"),
+        "{}",
+        shown(&s, 1)
+    );
+    let o = agent(
+        &s,
+        &p,
+        "a",
+        "git --no-optional-locks checkout -- src/app.ts",
+    );
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert_eq!(read(&p, "src/app.ts"), "committed\nagent\n");
+}

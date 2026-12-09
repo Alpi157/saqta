@@ -323,7 +323,6 @@ pub struct Capture {
     qfd: OwnedFd,
     protected: crate::paths::Protected,
     pub policy: Option<Policy>,
-    pub prior_created: std::collections::HashSet<crate::classify::Birth>,
     pub(crate) breaker: Breaker,
     pub indexes: Indexes,
     pending_git_deletions: Vec<GitDeletion>,
@@ -362,7 +361,6 @@ impl Capture {
             qfd,
             protected,
             policy: None,
-            prior_created: Default::default(),
             breaker: Breaker::default(),
             indexes: Indexes::default(),
             pending_git_deletions: Vec::new(),
@@ -988,15 +986,14 @@ impl Capture {
                 if e.note.regenerable {
                     continue;
                 }
+                // Created earlier in this command. Earlier commands of the
+                // session are checked at assessment (classify::ownership).
                 e.note.agent_created = self.created.contains(path.as_os_str())
                     && !e
                         .note
                         .before
                         .as_ref()
-                        .is_some_and(|st| self.original_links.contains_key(&(st.dev, st.ino)))
-                    || (!self.prior_created.is_empty()
-                        && crate::classify::Birth::read(&path)
-                            .is_some_and(|id| self.prior_created.contains(&id)));
+                        .is_some_and(|st| self.original_links.contains_key(&(st.dev, st.ino)));
                 let database = classify::git_database(&path);
                 if database {
                     e.note.git = classify::git_process(n.pid);
@@ -1544,11 +1541,6 @@ impl Capture {
         )?;
         let mut next = Self::new(j)?;
         next.policy = self.policy.clone();
-        next.prior_created = self.prior_created.clone();
-        next.prior_created.extend(
-            self.created_paths()
-                .filter_map(crate::classify::Birth::read),
-        );
         Ok(next)
     }
 

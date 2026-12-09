@@ -1,7 +1,9 @@
 //! Compare retained versions with the command's post-state and Git's reachable copies.
+mod history;
 mod index;
+mod ownership;
 use crate::{
-    journal::{self, Effect, Record},
+    journal::{self, AgentChange, Effect, Record},
     rules::{Breaker, Policy, Rule},
 };
 use anyhow::{Result, bail};
@@ -70,6 +72,19 @@ impl Birth {
             created: st.created().ok()?,
         })
     }
+
+    /// The same file as a recorded state with a birth time.
+    pub fn matches(&self, state: &journal::State) -> bool {
+        let Some((sec, nsec)) = state.incarnation.birth else {
+            return false;
+        };
+        let Ok(sec) = u64::try_from(sec) else {
+            return false;
+        };
+        self.dev == state.dev
+            && self.ino == state.ino
+            && self.created == SystemTime::UNIX_EPOCH + Duration::new(sec, nsec)
+    }
 }
 
 struct Change<'a> {
@@ -82,6 +97,8 @@ struct Change<'a> {
     git_post_matches: bool,
     agent: bool,
     tracked: bool,
+    /// Git answered for this path's repository.
+    classified: bool,
     ignored: bool,
     clean: bool,
     git_has: Option<bool>,
@@ -92,6 +109,8 @@ pub struct Decision {
     pub groups: BTreeMap<Rule, BTreeSet<PathBuf>>,
     pub valuable: usize,
     pub interrupted_locks: BTreeSet<u64>,
+    /// Changes exempted as the agent's, with the test that decided each.
+    pub agent_changes: Vec<AgentChange>,
 }
 
 impl Decision {
@@ -185,7 +204,9 @@ fn same_prefix(saved: &Path, current: &Path, old: &journal::State, new: &journal
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate(
+    home: &Path,
     record: &Record,
     folder: &Path,
     quarantine: &Path,
@@ -255,6 +276,7 @@ pub fn evaluate(
             git_post_matches: false,
             agent: e.note.agent_created,
             tracked: false,
+            classified: false,
             ignored: false,
             clean: false,
             git_has: None,
@@ -265,6 +287,7 @@ pub fn evaluate(
         groups: BTreeMap::new(),
         valuable: 0,
         interrupted_locks: BTreeSet::new(),
+        agent_changes: Vec::new(),
     };
     if breaker.is_some() {
         decision.groups.insert(Rule::R1, BTreeSet::new());
@@ -280,18 +303,27 @@ pub fn evaluate(
             repositories.entry(root.to_owned()).or_default().push(i);
         }
     }
+    let mut views = BTreeMap::new();
     for (root, entries) in repositories {
-        if let Err(error) = git_classify(&root, folder, &mut changes, &entries, indexes.get(&root))
-        {
-            let _ = writeln!(
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(folder.join("rules-diagnostics"))?,
-                "{error:#}"
-            );
+        match git_classify(&root, folder, &mut changes, &entries, indexes.get(&root)) {
+            Ok(view) => {
+                for &i in &entries {
+                    changes[i].classified = true;
+                }
+                views.insert(root, view);
+            }
+            Err(error) => diagnose(folder, &error),
         }
     }
+    let context = ownership::Context {
+        home,
+        session: record.meta.session.as_deref(),
+        current: record.meta.id,
+        policy,
+        indexes,
+        folder,
+    };
+    decision.agent_changes = assign_owners(&mut changes, &context, &mut views, breaker.is_some());
 
     let untracked = changes
         .iter()
@@ -314,7 +346,10 @@ pub fn evaluate(
         let candidates = [
             (
                 Rule::R2,
-                c.tracked && c.git_has == Some(false) && (c.removed || c.git_post_matches),
+                c.tracked
+                    && c.git_has == Some(false)
+                    && (c.removed || c.git_post_matches)
+                    && !c.agent,
             ),
             (
                 Rule::R3,
@@ -359,6 +394,129 @@ pub fn evaluate(
         }
     }
     Ok(decision)
+}
+
+/// Whether a change needs to know if it is the agent's: a rule or the kept
+/// notice would treat the agent's change differently from the person's.
+fn needs_owner(c: &Change<'_>, policy: &Policy, breaker: bool) -> bool {
+    if c.agent || c.effect.note.regenerable || policy.regenerable(&c.path) || git_database(&c.path)
+    {
+        return false;
+    }
+    let r1 = breaker && c.removed && c.git_has != Some(true);
+    let r2 = c.tracked && c.git_has == Some(false) && (c.removed || c.git_post_matches);
+    let r3 = c.git_has == Some(false) && !c.tracked && !c.ignored && c.removed;
+    let r4 = (c.replaced || c.effect.op == "delete" || c.effect.flags & libc::O_TRUNC as u64 != 0)
+        && !c.in_stash
+        && policy.precious(&c.path);
+    let kept = !breaker && !c.in_stash && !c.clean && (!c.ignored || policy.config_file(&c.path));
+    r1 || r2 || r3 || r4 || kept
+}
+
+/// Decide who made each change that needs it, and mark the agent's.
+fn assign_owners(
+    changes: &mut [Change<'_>],
+    context: &ownership::Context<'_>,
+    views: &mut BTreeMap<PathBuf, GitView>,
+    breaker: bool,
+) -> Vec<AgentChange> {
+    let mut owned: Vec<AgentChange> = changes
+        .iter()
+        .filter(|c| c.agent)
+        .map(|c| AgentChange {
+            path: journal::display(&c.path),
+            test: "created by this command".into(),
+            commands: Vec::new(),
+        })
+        .collect();
+    let needed: Vec<usize> = (0..changes.len())
+        .filter(|&i| needs_owner(&changes[i], context.policy, breaker))
+        .collect();
+    // An assessment with nothing to decide reads no earlier command.
+    if needed.is_empty() {
+        return owned;
+    }
+    let versions: Vec<journal::State> = needed
+        .iter()
+        .map(|&i| changes[i].effect.note.before.clone())
+        .collect::<Option<_>>()
+        .unwrap_or_default();
+    if versions.len() != needed.len() {
+        return owned;
+    }
+    let queries: Vec<ownership::Query<'_>> = needed
+        .iter()
+        .zip(&versions)
+        .map(|(&i, version)| ownership::Query {
+            path: &changes[i].path,
+            version,
+            // Without Git's answer, only the stricter test applies.
+            tracked: changes[i].tracked
+                || (!changes[i].classified
+                    && repository(&changes[i].path, context.policy).is_some()),
+        })
+        .collect();
+    let started = Instant::now();
+    let (verdicts, mut stats) = ownership::decide(&queries, context, views);
+    let elapsed = started.elapsed().as_micros();
+    for (&i, verdict) in needed.iter().zip(verdicts) {
+        if let Some(change) = verdict {
+            changes[i].agent = true;
+            owned.push(change);
+        }
+    }
+    stats.queries = needed.len();
+    let _ = journal::json_write(
+        &context.folder.join("ownership-stats.json"),
+        &serde_json::json!({"stats": stats, "micros": elapsed}),
+    );
+    owned
+}
+
+fn diagnose(folder: &Path, error: &anyhow::Error) {
+    if let Ok(mut log) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("rules-diagnostics"))
+    {
+        let _ = writeln!(log, "{error:#}");
+    }
+}
+
+/// Git's view of one repository at assessment time: the blobs in its index,
+/// HEAD and stash. Kept from the classification for the ownership tests.
+struct GitView {
+    /// None when the index hasn't changed since the command's first look.
+    index: Option<Vec<u8>>,
+    head: Vec<u8>,
+    stash: Vec<u8>,
+}
+
+impl GitView {
+    /// Query a repository the classification didn't. Returns the number of
+    /// git processes too.
+    fn load(root: &Path, folder: &Path) -> Result<(Self, usize)> {
+        let (code, index) = git(root, folder, &["ls-files", "-sz"], b"")?;
+        if code != 0 {
+            bail!("git index query failed");
+        }
+        let view = Self {
+            index: Some(index),
+            head: head_tree(root, folder)?,
+            stash: stash_objects(root, folder)?,
+        };
+        Ok((view, 3))
+    }
+
+    fn blobs<'a>(&'a self, initial: Option<&'a Index>) -> HashSet<&'a [u8]> {
+        let mut blobs: HashSet<&[u8]> = match &self.index {
+            Some(index) => git_entries(index).into_values().flatten().collect(),
+            None => initial.map(Index::blobs).into_iter().flatten().collect(),
+        };
+        blobs.extend(git_entries(&self.head).into_values().flatten());
+        blobs.extend(self.stash.split(|&b| b == b'\n').filter(|h| !h.is_empty()));
+        blobs
+    }
 }
 
 fn git(root: &Path, folder: &Path, args: &[&str], input: &[u8]) -> Result<(i32, Vec<u8>)> {
@@ -424,7 +582,7 @@ fn git_classify(
     changes: &mut [Change<'_>],
     entries: &[usize],
     initial: Option<&Index>,
-) -> Result<()> {
+) -> Result<GitView> {
     let names: Vec<_> = entries
         .iter()
         .map(|&i| {
@@ -434,7 +592,7 @@ fn git_classify(
                 .map(|p| p.as_os_str().as_bytes())
         })
         .collect::<Result<_, _>>()?;
-    let final_index;
+    let mut final_index = None;
     let index = if let Some(current) = initial.and_then(|index| index.current_hashes(root)) {
         current
     } else {
@@ -442,12 +600,11 @@ fn git_classify(
         if code != 0 {
             bail!("git index query failed");
         }
-        final_index = data;
-        git_entries(&final_index)
+        git_entries(final_index.insert(data))
     };
     let index_blobs: HashSet<_> = index.values().flatten().copied().collect();
-    let head = head_tree(root, folder)?;
-    let head = git_entries(&head);
+    let head_tree = head_tree(root, folder)?;
+    let head = git_entries(&head_tree);
     let head_blobs: HashSet<_> = head.values().flatten().copied().collect();
     let stdin: Vec<_> = names
         .iter()
@@ -533,7 +690,12 @@ fn git_classify(
             })
         });
     }
-    Ok(())
+    drop(index);
+    Ok(GitView {
+        index: final_index,
+        head: head_tree,
+        stash: stash_objects,
+    })
 }
 
 /// A deletion whose index stat could not prove that Git has the retained bytes.

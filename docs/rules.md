@@ -12,12 +12,12 @@ end and that Saqta put back only the listed files.
 | --- | --- | --- |
 | R0 | Refuse operations on the Saqta store, Saqta config directory, and agent settings protected by the deny floor. | A script tries to replace `~/.config/saqta/config.toml`. |
 | R1 | Stop the tree after it destroys more than 200 non-regenerable files, 1,000,000,000 bytes, or 20 files in irreplaceable folders. Count deletions of data Git cannot recover and overwrites or truncations of precious files or files outside the project. Exclude clean tracked versions. | A recursive delete starts removing a home directory. A large checkout that discards mostly dirty files also suggests `git stash -u`. |
-| R2 | Restore a dirty tracked file if it is deleted or reverted to its index or HEAD version, and Git has no copy of the prior content. | `git checkout -- .` discards unstaged work. Use `git stash -u` to set changes aside. |
+| R2 | Restore a dirty tracked file if it is deleted or reverted to its index or HEAD version, Git has no copy of the prior content, and that content isn't the agent's own (see Whose change it is). | `git checkout -- .` discards unstaged work. Use `git stash -u` to set changes aside. |
 | R3 | Restore deleted untracked, non-ignored user files when the command deletes more than two. Overwrites follow R7 unless another rule applies. | `git clean -fd` removes three local drafts. |
-| R4 | Restore a discarded precious file that the agent did not create in the current session. A copy kept by a stash remains available through Git. | An installer replaces `.env`, or `git clean -fdx` removes a local database. |
+| R4 | Restore a discarded precious file unless its version is the agent's own (see Whose change it is). A copy kept by a stash remains available through Git. | An installer replaces `.env`, or `git clean -fdx` removes a local database. |
 | R5 | Restore repository database files discarded by a process other than Git. | A script unlinks `.git/description`. |
 | R6 | Restore discarded files in irreplaceable folders outside the project. | A script deletes a draft under `$HOME/Documents`. |
-| R7 | Keep other valuable changes and print their undo ID. | A script updates an existing untracked project file. |
+| R7 | Keep other valuable changes and print their undo ID. Versions that are the agent's own aren't counted. | A script updates an existing untracked project file. |
 
 Formatters, `sed -i`, and other dirty-file rewrites that produce new content
 remain edits. A move within the project also preserves the file. A clean
@@ -70,6 +70,38 @@ session. The Codex Bash hook supplies the tool payload's session ID. Without a
 session ID each command has its own scope. A background job can outlive the
 wrapper. A rule that fires after the wrapper returns is reported by the next
 `saqta exec` in the same session after the job has been restored.
+
+## Whose change it is
+
+R2, R3, R4, the R1 restore set at assessment and the R7 notice skip versions
+that are the agent's own. The live R1 breaker doesn't ask. An agent command is
+one of the same session that a person didn't type: Claude Code Bash and file
+calls, Codex Bash with `--session`, and Codex patches. A version is the
+agent's when either test passes.
+
+- Version chain. Walking back from the discarded version through the
+  session's finished agent commands, each step finds the command that left
+  that version and continues from the one it started with. In-place edits,
+  creations and moves are followed. The chain must end at an absent file or
+  at content Git has. A gap record, an open file call, a missing kept copy or a
+  loop fails it.
+- File lineage, for untracked files only. An agent command created the file
+  at a path that didn't exist before, and no person command changed it since.
+  A background job that creates a log after its command's foreground ended
+  counts through its create call, when the file was born within a second of
+  it.
+
+Tracked files use the version chain only. Untracked files pass with either. A
+command that discards both kinds holds, restores and lists only the person's
+files. `saqta show ID --json` lists each agent change under `agent_changes`,
+with the test and the commands it read.
+
+Limits: reads Saqta can't see, and copies, count as the agent's. A person's
+editor edit to an agent-created untracked file still passes file lineage. A
+same-size edit in the same clock tick looks unchanged. A whole-file rewrite
+over the person's version, including a Claude Write, counts as derived from
+it, so it holds. A new Claude Code session is a new scope. See
+[0035](decisions/0035-agent-owned-versions.md).
 
 ## Your own commands in Claude Code
 

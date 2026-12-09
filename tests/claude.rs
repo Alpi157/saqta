@@ -1766,6 +1766,171 @@ fn person_dismiss_through_claude_code_is_refused() {
     );
 }
 
+// ---------------------------------------------------------------- ownership
+// Whose change is it (docs/decisions/0035), with Claude Code's own origins.
+
+impl Claude {
+    // An agent Bash call: its PreToolUse marker, then the call.
+    fn agent(&self, command: &str, tool_use_id: &str) -> Output {
+        self.mark(command, tool_use_id);
+        if command.contains('<') {
+            self.tool_own_input(command, &CwdFile::new())
+        } else {
+            self.tool(command)
+        }
+    }
+    // A file call as Claude Code runs it: PreToolUse, the file replaced
+    // through a temp file in the same folder (a new inode, as Step 0 of
+    // dogfood2-fixes measured for Write and Edit), then PostToolUse unless
+    // the call stays open.
+    fn file_call(
+        &self,
+        tool: &str,
+        tool_use_id: &str,
+        name: &str,
+        bytes: Option<&[u8]>,
+        close: bool,
+    ) {
+        let path = self.project.join(name);
+        let mut pre = payload(if tool == "Write" {
+            "pre-write.json"
+        } else {
+            "pre-edit.json"
+        });
+        pre["tool_use_id"] = json!(tool_use_id);
+        pre["cwd"] = json!(self.project);
+        pre["transcript_path"] = json!(self.s.dir.join("transcript.jsonl"));
+        pre["tool_input"]["file_path"] = json!(path);
+        assert!(self.hook(&pre).stdout.is_empty());
+        if let Some(bytes) = bytes {
+            let file = path.file_name().unwrap().to_str().unwrap();
+            let temp = path.with_file_name(format!(".{file}.tmp.claude"));
+            fs::write(&temp, bytes).unwrap();
+            fs::rename(&temp, &path).unwrap();
+        }
+        if close {
+            let mut post = pre;
+            post["hook_event_name"] = json!("PostToolUse");
+            post["tool_response"] = json!({"filePath": path});
+            assert!(self.hook(&post).stdout.is_empty());
+        }
+    }
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.project.join(name)).unwrap()
+    }
+}
+
+// Dogfood session 2, command 214: the agent appended to a committed file with
+// `cat >>`, then discarded its own change with git restore. No hold, no notice.
+#[test]
+fn discarding_the_agents_own_append_after_a_write_and_commit_is_silent() {
+    let c = setup("claude-own-214");
+    assert_success(&c.init());
+    let helpers = "export function load(file: string) {\n    return file;\n}\n";
+    c.file_call(
+        "Write",
+        "toolu_01OwnWrite",
+        "src/helpers.ts",
+        Some(helpers.as_bytes()),
+        true,
+    );
+    assert_success(&c.agent(
+        "git --no-optional-locks add src/helpers.ts && git --no-optional-locks commit -q -m 'Share helpers'",
+        "toolu_01OwnCommit",
+    ));
+    let append = "cd src && cat >> helpers.ts <<'EOF'\n\n/** EXPERIMENT: cached loader. */\nexport const cache = new Map<string, string>();\nEOF\necho \"// scratch experiment\" > experiment.ts";
+    assert_success(&c.agent(append, "toolu_01OwnAppend"));
+    assert_ne!(c.read("src/helpers.ts"), helpers);
+    let discard = "git --no-optional-locks restore src/helpers.ts && git --no-optional-locks clean -n && git --no-optional-locks clean -f src/experiment.ts && git --no-optional-locks status --short | wc -l && tail -3 src/helpers.ts";
+    let o = c.agent(discard, "toolu_01OwnRestore");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stderr(&o), "");
+    assert_eq!(c.read("src/helpers.ts"), helpers);
+    assert!(!c.project.join("src/experiment.ts").exists());
+    let shown = shown(&c.s, 4);
+    assert_eq!(shown["held"], false);
+    assert_eq!(shown["meta"]["origin"], "claude");
+    assert_eq!(shown["meta"]["session"], SESSION);
+    assert!(
+        shown["agent_changes"].to_string().contains("helpers.ts"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_persons_bang_command_between_append_and_discard_holds() {
+    let c = setup("claude-own-person-between");
+    assert_success(&c.init());
+    assert_success(&c.agent("printf 'agent\\n' >> src/app.ts", "toolu_01OwnAgentAppend"));
+    let o = c.tool("printf 'person\\n' >> src/app.ts");
+    assert_success(&o);
+    assert_eq!(shown(&c.s, 2)["meta"]["origin"], "person");
+    let o = c.agent(
+        "git --no-optional-locks checkout -- src/app.ts",
+        "toolu_01OwnDiscard",
+    );
+    assert_eq!(o.status.code(), Some(77), "{}", stderr(&o));
+    assert_eq!(c.read("src/app.ts"), "committed\nagent\nperson\n");
+}
+
+#[test]
+fn a_precious_file_the_agent_wrote_and_edited_is_its_own() {
+    let c = setup("claude-own-precious");
+    assert_success(&c.init());
+    c.file_call(
+        "Write",
+        "toolu_01OwnDb",
+        "data.sqlite",
+        Some(b"agent rows v1\0"),
+        true,
+    );
+    let before = fs::metadata(c.project.join("data.sqlite")).unwrap();
+    c.file_call(
+        "Edit",
+        "toolu_01OwnDbEdit",
+        "data.sqlite",
+        Some(b"agent rows v2\0"),
+        true,
+    );
+    use std::os::unix::fs::MetadataExt;
+    assert_ne!(
+        fs::metadata(c.project.join("data.sqlite")).unwrap().ino(),
+        before.ino(),
+        "the Edit replaces the inode, like Claude Code"
+    );
+    let o = c.agent("rm data.sqlite", "toolu_01OwnDbRm");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!c.project.join("data.sqlite").exists());
+
+    // The person's own precious files: made outside Saqta, and with `!`.
+    fs::write(c.project.join("person.sqlite"), b"person rows\0").unwrap();
+    let o = c.agent("rm person.sqlite", "toolu_01OwnPersonRm");
+    assert_eq!(o.status.code(), Some(77), "{}", stderr(&o));
+    assert_eq!(
+        fs::read(c.project.join("person.sqlite")).unwrap(),
+        b"person rows\0"
+    );
+    assert_success(&c.tool("printf 'bang rows' > bang.sqlite"));
+    let o = c.agent("rm bang.sqlite", "toolu_01OwnBangRm");
+    assert_eq!(o.status.code(), Some(77), "{}", stderr(&o));
+    assert_eq!(c.read("bang.sqlite"), "bang rows");
+}
+
+#[test]
+fn an_open_file_call_on_the_path_leaves_the_change_the_persons() {
+    let c = setup("claude-own-open-call");
+    assert_success(&c.init());
+    assert_success(&c.agent("printf 'agent\\n' >> src/app.ts", "toolu_01OwnOpenAppend"));
+    // An Edit that Claude Code hasn't reported finished, and that could still write.
+    c.file_call("Edit", "toolu_01OwnOpenEdit", "src/app.ts", None, false);
+    let o = c.agent(
+        "git --no-optional-locks checkout -- src/app.ts",
+        "toolu_01OwnOpenDiscard",
+    );
+    assert_eq!(o.status.code(), Some(77), "{}", stderr(&o));
+    assert_eq!(c.read("src/app.ts"), "committed\nagent\n");
+}
+
 mod quoting {
     use super::*;
     use proptest::prelude::*;
