@@ -22,7 +22,7 @@ if [ -z "$base" ]; then
   for b in origin/main main; do g rev-parse -q --verify "$b^{commit}" >/dev/null && base=$b && break; done
 fi
 [ -n "$base" ] || base=$(g rev-list --max-parents=0 HEAD | tail -n 1)
-[ -f review/REPORT.md ] || { echo "review/REPORT.md is missing: write it first (template in AGENTS.md)" >&2; exit 2; }
+[ -f review/REPORT.md ] || { echo "review/REPORT.md is missing: write it first" >&2; exit 2; }
 
 stamp=$(date +%Y%m%d-%H%M)
 out=review/$stamp-$milestone
