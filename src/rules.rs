@@ -335,6 +335,7 @@ impl Rule {
         project: &Path,
         mixed: bool,
         mostly_dirty: bool,
+        also: &BTreeSet<String>,
     ) -> String {
         let count = names.len();
         let files = if count == 1 { "file" } else { "files" };
@@ -389,10 +390,32 @@ impl Rule {
                 "\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay."
             }
         };
+        let also = also_put_back(also, project);
         format!(
-            "[saqta {id}] {title}\n  {listed}{advice}{ran}\n  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
+            "[saqta {id}] {title}\n  {listed}{advice}{ran}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
+}
+
+/// The hold message's line for other names of a held file that the hold
+/// put back (decision 0048).
+fn also_put_back(also: &BTreeSet<String>, project: &Path) -> String {
+    if also.is_empty() {
+        return String::new();
+    }
+    let mut listed = also
+        .iter()
+        .take(3)
+        .map(|name| {
+            let p = Path::new(name);
+            message_path(p.strip_prefix(project).unwrap_or(p))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if also.len() > 3 {
+        listed.push_str(&format!(" (+{} more)", also.len() - 3));
+    }
+    format!("  Also put back, as other names of the same files: {listed}\n")
 }
 
 fn message_path(path: &Path) -> String {
