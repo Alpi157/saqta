@@ -11,13 +11,13 @@ It also found undo --force stopping partway when a later command had turned a pa
 ## Decision
 
 - The live file serves as the prefix only if it passed the conflict check. The same inode proves nothing: a later write can rewrite it in place.
-- Otherwise the first later command, not undone, that recorded the same file decides. If it kept a copy of the file as this command left it, that copy serves. If it changed the file otherwise, undo refuses: undo that command first.
+- Otherwise the first later command, not undone, that recorded the same file decides. An undone one only lends a kept copy still unchanged. If it kept a copy of the file as this command left it, that copy serves. If it changed the file otherwise, undo refuses: undo that command first.
 - If no later command recorded it, someone replaced it outside Saqta. --force leaves it as it is and says so. The rest is undone. Without --force the conflict refusal comes first.
 - A path undo must make again whose parent is gone or is now a file, where this command doesn't bring the folder back, is a conflict (see 0045).
 
 ## Alternatives considered
 
-Copying before growth costs a copy per append. Moving a blocking file aside touches a path the command never named.
+Copying before growth costs a copy per append.
 
 ## Consequences
 

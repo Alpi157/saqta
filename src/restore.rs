@@ -396,7 +396,8 @@ impl Undo {
     }
     /// Where the original prefix of a file that grew in command `id` is,
     /// when the file at its name no longer has it. The first later command
-    /// not undone that recorded the same file decides: if it kept a copy of the file
+    /// not undone that recorded the same file decides (an undone one only
+    /// lends its kept copy): if it kept a copy of the file
     /// exactly as `id` left it, that copy's first bytes are the original.
     /// If it changed the file some other way, undo that command first.
     /// --force, and a folder above `p` is gone or is now a file: a later
@@ -468,19 +469,22 @@ impl Undo {
         ids.sort_unstable();
         for later in ids {
             let folder = self.home.join("cmd").join(later.to_string());
-            // An undone command's changes were reversed, and its undo may
-            // have used up its kept copies.
-            if folder.join("undone").exists() {
-                continue;
-            }
+            // An undone command's changes were reversed: it decides nothing,
+            // but a kept copy it still has can serve.
+            let undone = folder.join("undone").exists();
             let Ok(effects) = journal::read_effects(&folder) else {
+                if undone {
+                    continue;
+                }
                 return Prefix::Later(later);
             };
-            for e in effects
-                .iter()
-                .filter(|e| matches!(e.op.as_str(), "rename" | "exchange"))
-            {
-                name = name.map(|p| moved_name(&p, e));
+            if !undone {
+                for e in effects
+                    .iter()
+                    .filter(|e| matches!(e.op.as_str(), "rename" | "exchange"))
+                {
+                    name = name.map(|p| moved_name(&p, e));
+                }
             }
             let Some((e, kept)) = effects.iter().find_map(|e| {
                 e.note
@@ -508,6 +512,9 @@ impl Undo {
                 {
                     return Prefix::Copy(copy);
                 }
+            }
+            if undone {
+                continue;
             }
             return Prefix::Later(later);
         }
