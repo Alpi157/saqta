@@ -310,8 +310,11 @@ fn select(record: &Record, decision: &Decision, after: u64) -> Result<BTreeSet<u
             if selected.contains(&e.seq) {
                 continue;
             }
-            let directory = e.note.before.as_ref().is_some_and(State::directory);
-            let overlaps = |p: &Path| {
+            // Each name was a directory or not on its own: an exchange can
+            // swap a file with the directory that held a selected path.
+            let first_directory = e.note.before.as_ref().is_some_and(State::directory);
+            let second_directory = e.note.before2.as_ref().is_some_and(State::directory);
+            let overlaps = |p: &Path, directory: bool| {
                 paths.contains(p)
                     || p.ancestors().skip(1).any(|p| subtrees.contains(p))
                     || (directory
@@ -321,13 +324,17 @@ fn select(record: &Record, decision: &Decision, after: u64) -> Result<BTreeSet<u
                             .is_some_and(|child| child.starts_with(p)))
             };
             if (all && e.op == "rmdir")
-                || overlaps(first)
-                || second.as_ref().is_some_and(|p| overlaps(p))
+                || overlaps(first, first_directory)
+                || second
+                    .as_ref()
+                    .is_some_and(|p| overlaps(p, second_directory))
             {
                 selected.insert(e.seq);
                 paths.insert(first.clone());
                 paths.extend(second.iter().cloned());
-                if directory && matches!(e.op.as_str(), "rename" | "exchange") {
+                if (first_directory || second_directory)
+                    && matches!(e.op.as_str(), "rename" | "exchange")
+                {
                     subtrees.insert(first.clone());
                     subtrees.extend(second.iter().cloned());
                 }

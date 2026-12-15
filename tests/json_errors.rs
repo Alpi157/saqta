@@ -76,6 +76,7 @@ fn resume_json_errors_identify_state_json_and_state_log() {
         "state.log",
         "directory-observations.json",
         "alias-observations.json",
+        "alias-times.json",
         "copy-1-1.json",
     ] {
         let s = fixture();
