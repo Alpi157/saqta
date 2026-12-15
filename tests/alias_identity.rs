@@ -5,7 +5,7 @@ mod common;
 mod sys;
 use common::*;
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{fs, io::Write, os::unix::fs::MetadataExt, path::Path};
 
 fn home(s: &Sandbox) -> std::path::PathBuf {
     s.env[std::ffi::OsStr::new("SAQTA_HOME")].clone().into()
@@ -79,6 +79,80 @@ fn recycled_inode_in_lineage_is_a_conflict_and_keeps_the_new_file() {
     );
     assert_tree(&snapshot, &root);
     assert_eq!(fs::read(alias).unwrap(), b"new unrelated work");
+}
+
+/// The person replaced a recorded alias with a new file since: plain undo
+/// refuses, and --force restores the command's own path while the person's
+/// file at the alias name stays.
+#[test]
+fn force_undo_leaves_an_alias_the_person_replaced_since() {
+    let (s, root) = capture_fixture("alias-replaced");
+    let f = root.join("f");
+    let alias = root.join("alias");
+    fs::write(&f, b"original").unwrap();
+    fs::hard_link(&f, &alias).unwrap();
+    assert_success(&script(&s, &root, "printf changed > f"));
+    let id = last_id(&s);
+    lineage(&s, &alias, before(&s, id), post(&s, id));
+    fs::write(root.join("saved"), b"the person's file").unwrap();
+    fs::rename(root.join("saved"), &alias).unwrap();
+    let snapshot = tree_hash(&root);
+    let result = undo(&s, id);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot verify alias"));
+    assert_tree(&snapshot, &root);
+    let forced = run(s.saqta(&["undo", &id.to_string(), "--force"]));
+    assert_success(&forced);
+    assert!(String::from_utf8_lossy(&forced.stdout).contains("left as it is"));
+    assert_eq!(fs::read(&f).unwrap(), b"original");
+    assert_eq!(fs::read(&alias).unwrap(), b"the person's file");
+}
+
+/// A kept copy is a hard link: an edit through another name changes it.
+/// Plain undo refuses; --force copies the changed file into the recovery
+/// folder, leaves the deleted path as it is and leaves the other name alone.
+#[test]
+fn force_undo_keeps_a_kept_copy_changed_through_another_name() {
+    let (s, root) = capture_fixture("preimage-changed");
+    fs::write(root.join("f"), b"original").unwrap();
+    fs::hard_link(root.join("f"), root.join("link")).unwrap();
+    assert_success(&script(&s, &root, "rm f"));
+    let id = last_id(&s);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("link"))
+        .unwrap()
+        .write_all(b" edited by hand")
+        .unwrap();
+    let snapshot = tree_hash(&root);
+    let result = undo(&s, id);
+    assert!(!result.status.success());
+    let refusal = String::from_utf8_lossy(&result.stderr);
+    assert!(refusal.contains("pre-image changed") && refusal.contains("--force"));
+    assert!(refusal.contains(&root.join("f").display().to_string()));
+    // Plain undo changes nothing before it refuses: not the tree, not the store.
+    assert_tree(&snapshot, &root);
+    assert!(!home(&s).join(format!("cmd/{id}/undo-in-progress")).exists());
+    assert!(
+        !fs::read_dir(home(&s).join("q/main"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("undo-"))
+    );
+    let forced = run(s.saqta(&["undo", &id.to_string(), "--force"]));
+    assert_success(&forced);
+    assert!(String::from_utf8_lossy(&forced.stdout).contains("its kept copy changed since"));
+    assert_tree(&snapshot, &root);
+    let recovery = fs::read_dir(home(&s).join("q/main"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("undo-"))
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read(recovery.join("1")).unwrap(),
+        b"original edited by hand"
+    );
 }
 
 #[test]
