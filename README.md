@@ -23,7 +23,7 @@ hold and keeps your files as they are. See [rules and configuration](docs/rules.
 For Claude Code, run `saqta init --claude` in the project from your own terminal
 and restart Claude Code. See [Claude Code](docs/claude-code.md) and [Codex](docs/codex.md).
 
-Undo runs in your own terminal. It refuses while a command's background tree is running, after a previous undo, or when a touched path has changed since the command. `saqta undo 1 --force` restores despite newer paths and keeps displaced entries under the printed undo folder with a recovery map. `--dry-run` lists conflicts and the proposed changes. A refreshed `.git/index` or `.git/worktrees/*/index` never blocks undo: Saqta keeps the newer index and restores the matching pre-command index. Existing M2 journals need no migration. `log` shows local time and duration; `log` and `show` also accept `--json` with raw nanoseconds.
+Undo runs in your own terminal. It refuses while a command's background tree is running, after a previous undo, or when a touched path has changed since the command. `saqta undo 1 --force` restores despite newer paths and keeps displaced entries under the printed undo folder with a recovery map. When a folder above a path it must make again is gone or is now a file, plain undo refuses; `--force` moves the file aside like any newer version and makes the folder. If the folder a command renamed is no longer at its new name, `--force` makes the old folder again, empty, and restores the paths below it. A file the command only grew keeps no copy. If a later command changed it, undo it first; if it was replaced outside Saqta, `--force` leaves it as it is, says so, and undoes the rest. `--dry-run` lists conflicts and the proposed changes. A refreshed `.git/index` or `.git/worktrees/*/index` never blocks undo: Saqta keeps the newer index and restores the matching pre-command index. Existing M2 journals need no migration. `log` shows local time and duration; `log` and `show` also accept `--json` with raw nanoseconds.
 
 Undo prints category counts, elapsed time, up to ten example paths, every unprotected item and the location of displaced versions. `--verbose` lists every effect, including with `--dry-run`. Closing stdout, for example with `saqta undo 1 | head -1`, silences further output and lets the full restore finish.
 
@@ -69,7 +69,11 @@ The model harness runs 64 cases per property in `cargo test --locked`.
 `SAQTA_HARNESS_CASES=5000 cargo test --locked --test harness` runs the nightly
 workload. Saved seeds in `tests/harness.proptest-regressions` replay automatically.
 Failures keep fixtures, JSON operations, syscall results and journals under
-`target/saqta-tests/harness-*`. The harness uses `SAQTA_RULES=off` for explicit undo. The nightly and manual GitHub workflow uploads them
+`target/saqta-tests/harness-*`. The harness uses `SAQTA_RULES=off` for explicit undo.
+One property, `holds_release_and_undo_keep_every_version`, runs with rules on in
+a Git project: agent commands under one session, with hand edits, release, undo
+of a release, dismiss and `undo --force` between them. It runs 8 cases by
+default and 2,000 nightly; `SAQTA_HARNESS_RULES_CASES` sets its count. The nightly and manual GitHub workflow uploads them
 on failure. The fixed-namespace syscall helper and `SAQTA_TEST_ABORT_AFTER` undo
 hook exist only in debug builds. Metadata-only changes are outside the model.
 

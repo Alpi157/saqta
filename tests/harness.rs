@@ -933,3 +933,1097 @@ fn preserved_created_hard_link_is_immutable_after_later_write() {
 fn regression_write_new_alias_after_removing_origin_repairs_surviving_inode() {
     check_interrupted(vec![op(12, 11, 17), op(9, 11, 0), op(1, 17, 0)], 1);
 }
+
+/// A file that only grew keeps no copy: its original is the live file's
+/// prefix. When the person replaces that file, `undo --force` must not take
+/// the first bytes of the person's file as the original. It leaves the file
+/// as it is, says so, and still undoes the rest of the command.
+#[test]
+fn force_undo_leaves_a_replaced_grown_file_and_restores_the_rest() {
+    let (s, root) = capture_fixture("harness-grown-replaced");
+    seed(&root);
+    let id = execute(&s, &root, vec![vec![op(5, 6, 0), op(9, 7, 0)]]);
+    assert_eq!(fs::metadata(root.join("d0/f0")).unwrap().len(), 64);
+    let person = vec![b'p'; 100];
+    fs::write(root.join("d0/.save"), &person).unwrap();
+    fs::rename(root.join("d0/.save"), root.join("d0/f0")).unwrap();
+    let refused = undo(&s, id);
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refusing to overwrite newer work"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let o = run(s.saqta(&["undo", &id.to_string(), "--force"]));
+    assert_success(&o);
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("no kept copy has its original bytes"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert_eq!(fs::read(root.join("d0/f0")).unwrap(), person);
+    assert_eq!(fs::read(root.join("d0/f1")).unwrap(), b"original 0 1\0");
+}
+
+/// A later command made an ancestor of this command's path a file. Undo
+/// without --force refuses, changing nothing. With --force it moves that
+/// file aside like any newer version, makes the folder and goes on, instead
+/// of stopping partway. Every version stays in the tree or an undo folder.
+#[test]
+fn force_undo_moves_aside_a_file_where_a_parent_folder_was() {
+    let (s, root) = capture_fixture("harness-parent-file");
+    seed(&root);
+    let start = snapshot(&root);
+    // d0/f0 <-> d4, then d4 (now the file) <-> d0: d0 is a file.
+    let first = execute(&s, &root, vec![vec![op(8, 6, 4)]]);
+    let second = execute(&s, &root, vec![vec![op(8, 4, 0)]]);
+    let after = tree_hash(&root);
+    let o = run(s.saqta(&["undo", &first.to_string()]));
+    assert_eq!(o.status.code(), Some(125));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("refusing to overwrite newer work"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_tree(&after, &root);
+    assert_success(&run(s.saqta(&["undo", &first.to_string(), "--force"])));
+    assert!(root.join("d0").is_dir());
+    let o = run(s.saqta(&["undo", &second.to_string(), "--force"]));
+    assert!(o.status.success() || documented(&o), "{o:?}");
+    let mut found: Vec<Vec<u8>> = snapshot(&root)
+        .into_values()
+        .filter_map(|e| match e {
+            Entry::File(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    let q = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]).join("q/main");
+    for folder in fs::read_dir(&q).unwrap().flatten() {
+        if folder.file_name().to_string_lossy().starts_with("undo-") {
+            found.extend(
+                snapshot(&folder.path())
+                    .into_values()
+                    .filter_map(|e| match e {
+                        Entry::File(c) => Some(c),
+                        _ => None,
+                    }),
+            );
+        }
+    }
+    for (name, entry) in &start {
+        if let Entry::File(c) = entry {
+            assert!(found.contains(c), "{} is lost", name.display());
+        }
+    }
+}
+
+// ------------------------------------------------- Holds and release, rules on
+//
+// Agent commands from the op set run in a Git project under one session, with
+// rules on. Between them the person edits files by hand, releases, undoes a
+// release, dismisses and undoes with --force. Checks 1 to 5 of the pre-alpha
+// milestone are marked below.
+
+/// A file system entry as the person sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Entry {
+    File(Vec<u8>),
+    Dir,
+    Link(std::path::PathBuf),
+}
+type Tree = std::collections::BTreeMap<std::path::PathBuf, Entry>;
+
+#[derive(Clone, Debug, serde::Serialize)]
+enum Step {
+    Agent(Vec<Op>),
+    Hand(u8, Vec<u8>),
+    Release(u8),
+    UndoRelease(u8),
+    Dismiss(u8),
+    UndoForce(u8),
+}
+
+/// Ops biased toward deletes and truncates, the ones rules watch.
+fn rules_operation() -> impl Strategy<Value = Op> {
+    let kind = prop_oneof![
+        4 => Just(9u8),
+        2 => 4u8..=6,
+        2 => prop_oneof![0u8..=3, Just(14u8)],
+        1 => 7u8..=8,
+        1 => 10u8..=13,
+    ];
+    (
+        kind,
+        0u8..18,
+        0u8..18,
+        any::<u8>(),
+        proptest::collection::vec(any::<u8>(), 0..24),
+    )
+        .prop_map(|(kind, a, b, n, data)| Op {
+            kind,
+            a,
+            b,
+            n,
+            data,
+        })
+}
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        5 => proptest::collection::vec(rules_operation(), 1..=12).prop_map(Step::Agent),
+        2 => (6u8..18, proptest::collection::vec(any::<u8>(), 0..16))
+            .prop_map(|(slot, data)| Step::Hand(slot, data)),
+        2 => any::<u8>().prop_map(Step::Release),
+        1 => any::<u8>().prop_map(Step::UndoRelease),
+        1 => any::<u8>().prop_map(Step::Dismiss),
+        1 => any::<u8>().prop_map(Step::UndoForce),
+    ]
+}
+fn rules_config() -> Config {
+    Config {
+        cases: std::env::var("SAQTA_HARNESS_RULES_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8),
+        ..config()
+    }
+}
+
+/// The project tree without .git.
+fn snapshot(root: &Path) -> Tree {
+    fn walk(root: &Path, p: &Path, out: &mut Tree) {
+        for e in fs::read_dir(p).unwrap() {
+            let path = e.unwrap().path();
+            let name = path.strip_prefix(root).unwrap().to_path_buf();
+            if name == Path::new(".git") {
+                continue;
+            }
+            let m = fs::symlink_metadata(&path).unwrap();
+            if m.file_type().is_symlink() {
+                out.insert(name, Entry::Link(fs::read_link(&path).unwrap()));
+            } else if m.is_dir() {
+                out.insert(name, Entry::Dir);
+                walk(root, &path, out);
+            } else {
+                out.insert(name, Entry::File(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Tree::new();
+    walk(root, root, &mut out);
+    out
+}
+fn git(s: &Sandbox, root: &Path, args: &[&str]) {
+    let mut c = s.command("git");
+    c.current_dir(root).arg("--no-optional-locks").args(args);
+    assert_success(&run(c));
+}
+/// Committed d0/*, d1/*; person edits on d0/f1 and d1/f1; six untracked
+/// files; d2/f0 precious.
+fn seed_rules(s: &Sandbox, root: &Path) {
+    for i in 0..6 {
+        fs::create_dir(root.join(format!("d{i}"))).unwrap();
+    }
+    for name in ["d0/f0", "d0/f1", "d1/f0", "d1/f1"] {
+        fs::write(root.join(name), format!("committed {name}\0")).unwrap();
+    }
+    fs::write(root.join(".saqta.toml"), "precious = [\"d2/f0\"]\n").unwrap();
+    git(s, root, &["init", "-q"]);
+    git(s, root, &["config", "user.name", "Saqta"]);
+    git(s, root, &["config", "user.email", "saqta@example.invalid"]);
+    git(s, root, &["add", "d0", "d1", ".saqta.toml"]);
+    git(s, root, &["commit", "-qm", "seed"]);
+    for name in ["d0/f1", "d1/f1"] {
+        fs::write(root.join(name), format!("person edit {name}\0")).unwrap();
+    }
+    for name in ["d2/f0", "d2/f1", "d3/f0", "d3/f1", "d4/f0", "d5/f0"] {
+        fs::write(root.join(name), format!("untracked {name}\0")).unwrap();
+    }
+}
+/// The command's own result: the same ops on a copy, without Saqta.
+fn shadow_result(s: &Sandbox, root: &Path, ops: &[Op]) -> Tree {
+    let shadow = s.dir.join("shadow");
+    if shadow.exists() {
+        fs::remove_dir_all(&shadow).unwrap();
+    }
+    fs::create_dir(&shadow).unwrap();
+    // One cp call, so hard links between folders stay links in the copy.
+    let names: Vec<_> = (0..6)
+        .map(|i| format!("d{i}"))
+        .chain([".saqta.toml".into()])
+        .map(|name| root.join(name))
+        .filter(|path| fs::symlink_metadata(path).is_ok())
+        .collect();
+    let mut c = s.command("cp");
+    c.arg("-a").args(&names).arg(&shadow);
+    assert_success(&run(c));
+    let batch = serde_json::to_vec(&Batch {
+        processes: vec![ops.to_vec()],
+    })
+    .unwrap();
+    let mut c = s.saqta(&["__harness"]);
+    c.arg(&shadow);
+    assert_success(&Running::spawn(c, Some(&batch)).output());
+    snapshot(&shadow)
+}
+/// Each path's entry, or None when it is absent.
+fn at(tree: &Tree, names: &[std::path::PathBuf]) -> Vec<Option<Entry>> {
+    names.iter().map(|n| tree.get(n).cloned()).collect()
+}
+/// Refusals the docs describe. Any other failure breaks check 5.
+const DOCUMENTED: &[&str] = &[
+    "refusing to overwrite newer work",
+    "changed after automatic restore",
+    "kept both versions",
+    "--force cannot bypass directory traversal checks; nothing restored",
+    "changed it since; undo command",
+];
+fn documented(o: &std::process::Output) -> bool {
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    o.status.code() != Some(0) && DOCUMENTED.iter().any(|d| stderr.contains(d))
+}
+fn step_failed(o: &std::process::Output, what: &str) -> ! {
+    panic!(
+        "check 5: {what} failed: status {:?}; stdout: {}; stderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[derive(PartialEq)]
+enum HoldState {
+    Open,
+    Released(u64),
+    Closed,
+}
+struct Held {
+    id: u64,
+    names: Vec<std::path::PathBuf>,
+    before: Vec<Option<Entry>>,
+    result: Vec<Option<Entry>>,
+    /// The held paths right after the last Saqta step that set them.
+    settled: Vec<Option<Entry>>,
+    state: HoldState,
+}
+
+/// Pick the `pick`th hold in `state`, if any.
+fn pick_hold(holds: &mut [Held], pick: u8, open: bool) -> Option<&mut Held> {
+    let mut matching: Vec<&mut Held> = holds
+        .iter_mut()
+        .filter(|h| {
+            if open {
+                h.state == HoldState::Open
+            } else {
+                matches!(h.state, HoldState::Released(_))
+            }
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    let i = usize::from(pick) % matching.len();
+    Some(matching.swap_remove(i))
+}
+fn undone(s: &Sandbox, id: u64) -> bool {
+    let o = run(s.saqta(&["show", &id.to_string(), "--json"]));
+    assert_success(&o);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["undone"] == true
+}
+fn all_ids(s: &Sandbox) -> Vec<u64> {
+    let o = run(s.saqta(&["log", "--json", "-n", "1000"]));
+    assert_success(&o);
+    let log: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    log.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_u64().unwrap())
+        .collect()
+}
+fn hold_names(s: &Sandbox, root: &Path, id: u64) -> Vec<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join(format!("holds/{id}/plan"))).unwrap()).unwrap();
+    plan["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            Path::new(n.as_str().unwrap())
+                .strip_prefix(root)
+                .unwrap()
+                .to_path_buf()
+        })
+        .collect()
+}
+
+/// Returns how many agent commands ran and how many of them were held.
+fn check_holds(steps: Vec<Step>) -> (usize, usize) {
+    let (mut s, root) = capture_fixture("harness-rules");
+    s.env.remove(std::ffi::OsStr::new("SAQTA_RULES"));
+    let config =
+        std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("HOME")]).join(".config/saqta");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "release_without_terminal = true\n",
+    )
+    .unwrap();
+    fs::write(
+        s.dir.join("case.json"),
+        serde_json::to_vec_pretty(&steps).unwrap(),
+    )
+    .unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+    seed_rules(&s, &root);
+    // Check 4's ledger: (snapshot, path, content) for every file on disk at
+    // the start of an agent command or Saqta action, and the entries that a
+    // hand edit exempted.
+    let mut snapshots: Vec<Tree> = Vec::new();
+    let mut exempt: std::collections::BTreeSet<(usize, std::path::PathBuf)> = Default::default();
+    let mut replaced_by_hand: std::collections::HashSet<Vec<u8>> = Default::default();
+    let mut holds: Vec<Held> = Vec::new();
+    let mut fired = 0;
+    let mut commands = 0;
+    for (i, step) in steps.into_iter().enumerate() {
+        let note = |what: &str| {
+            let _ = fs::write(s.dir.join("last-step.txt"), format!("step {i}: {what}"));
+        };
+        match step {
+            Step::Agent(ops) => {
+                note("agent");
+                commands += 1;
+                let before = snapshot(&root);
+                snapshots.push(before.clone());
+                let result = shadow_result(&s, &root, &ops);
+                let batch = serde_json::to_vec(&Batch {
+                    processes: vec![ops],
+                })
+                .unwrap();
+                let mut c = s.exec(&["--session", "harness", "--", BIN, "__harness"]);
+                c.arg(&root).current_dir(&root);
+                let o = Running::spawn(c, Some(&batch)).output();
+                let after = snapshot(&root);
+                match o.status.code() {
+                    Some(0) => assert_eq!(
+                        after, result,
+                        "a command without a hold left its own result"
+                    ),
+                    Some(77) => {
+                        fired += 1;
+                        let id = last_id(&s);
+                        let names = hold_names(&s, &root, id);
+                        // Check 1: every held path has its content from before.
+                        assert_eq!(
+                            at(&after, &names),
+                            at(&before, &names),
+                            "check 1: held paths {names:?} of command {id}"
+                        );
+                        holds.push(Held {
+                            id,
+                            before: at(&before, &names),
+                            result: at(&result, &names),
+                            settled: at(&after, &names),
+                            names,
+                            state: HoldState::Open,
+                        });
+                    }
+                    _ => step_failed(&o, "agent command"),
+                }
+            }
+            Step::Hand(slot, data) => {
+                note("hand");
+                let name = ops_name(slot);
+                let path = root.join(&name);
+                let parent_is_dir = path
+                    .parent()
+                    .and_then(|p| fs::symlink_metadata(p).ok())
+                    .is_some_and(|m| m.is_dir());
+                let current = fs::symlink_metadata(&path).ok();
+                if !parent_is_dir || current.as_ref().is_some_and(|m| m.is_dir()) {
+                    continue;
+                }
+                // Content this edit replaces is exempt, wherever it was
+                // required: the person destroyed it, not Saqta. So are the
+                // contents the file only grew from since the last snapshot
+                // that saw something else there: Saqta keeps no copy of
+                // growth, the original is the live prefix.
+                if let Some(Entry::File(old)) = snapshot(&root).get(&name) {
+                    replaced_by_hand.insert(old.clone());
+                    for (k, tree) in snapshots.iter().enumerate().rev() {
+                        match tree.get(&name) {
+                            Some(Entry::File(c)) if old.starts_with(c) => {
+                                exempt.insert((k, name.clone()));
+                            }
+                            _ => break,
+                        }
+                    }
+                    // The file may have grown under another name and been
+                    // moved here since (a rename or an exchange): its
+                    // earlier, shorter contents are its prefix.
+                    for (k, tree) in snapshots.iter().enumerate() {
+                        for (p, entry) in tree {
+                            if let Entry::File(c) = entry
+                                && !c.is_empty()
+                                && c.len() < old.len()
+                                && old.starts_with(c)
+                            {
+                                exempt.insert((k, p.clone()));
+                            }
+                        }
+                    }
+                }
+                // An editor's save: a new file renamed over the old name, so
+                // a kept hard link of the old file is never written through.
+                let temp = path.with_file_name(".hand-edit");
+                fs::write(&temp, &data).unwrap();
+                fs::rename(&temp, &path).unwrap();
+            }
+            Step::Release(pick) => {
+                let Some(hold) = pick_hold(&mut holds, pick, true) else {
+                    continue;
+                };
+                note(&format!("release {}", hold.id));
+                let start = snapshot(&root);
+                snapshots.push(start.clone());
+                let o = run(s.saqta(&["release", &hold.id.to_string()]));
+                if o.status.success() {
+                    let rid = last_id(&s);
+                    let now = snapshot(&root);
+                    // Check 2: the held paths have the command's own result,
+                    // unless something changed them after the hold.
+                    if at(&start, &hold.names) == hold.settled {
+                        assert_eq!(
+                            at(&now, &hold.names),
+                            hold.result,
+                            "check 2: release of {} left {:?}",
+                            hold.id,
+                            hold.names
+                        );
+                    }
+                    hold.settled = at(&now, &hold.names);
+                    hold.state = HoldState::Released(rid);
+                } else if !documented(&o) {
+                    step_failed(&o, "release");
+                }
+            }
+            Step::UndoRelease(pick) => {
+                let Some(hold) = pick_hold(&mut holds, pick, false) else {
+                    continue;
+                };
+                let HoldState::Released(rid) = hold.state else {
+                    continue;
+                };
+                note(&format!("undo release {rid}"));
+                let start = snapshot(&root);
+                snapshots.push(start.clone());
+                let o = undo(&s, rid);
+                if o.status.success() {
+                    // Check 2: undoing the release brings back the content
+                    // from before the command.
+                    if at(&start, &hold.names) == hold.settled {
+                        assert_eq!(
+                            at(&snapshot(&root), &hold.names),
+                            hold.before,
+                            "check 2: undo of release {rid} left {:?}",
+                            hold.names
+                        );
+                    }
+                    hold.state = HoldState::Closed;
+                } else if !documented(&o) {
+                    step_failed(&o, "undo of a release");
+                }
+            }
+            Step::Dismiss(pick) => {
+                let Some(hold) = pick_hold(&mut holds, pick, true) else {
+                    continue;
+                };
+                note(&format!("dismiss {}", hold.id));
+                let start = snapshot(&root);
+                snapshots.push(start.clone());
+                let o = run(s.saqta(&["dismiss", &hold.id.to_string()]));
+                if !o.status.success() {
+                    step_failed(&o, "dismiss");
+                }
+                // Check 3: dismiss changes nothing on disk.
+                assert_eq!(snapshot(&root), start, "check 3: dismiss of {}", hold.id);
+                hold.state = HoldState::Closed;
+            }
+            Step::UndoForce(pick) => {
+                let ids: Vec<u64> = all_ids(&s)
+                    .into_iter()
+                    .filter(|&id| !undone(&s, id))
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let id = ids[usize::from(pick) % ids.len()];
+                note(&format!("undo --force {id}"));
+                snapshots.push(snapshot(&root));
+                let o = run(s.saqta(&["undo", &id.to_string(), "--force"]));
+                if !o.status.success() && !documented(&o) {
+                    step_failed(&o, "undo --force");
+                }
+                // A hold whose command or release is undone is over.
+                for h in &mut holds {
+                    if h.id == id || h.state == HoldState::Released(id) {
+                        h.state = HoldState::Closed;
+                    }
+                }
+            }
+        }
+    }
+    // Check 4: undo everything newest first, with --force after a refusal.
+    let _ = fs::write(s.dir.join("last-step.txt"), "final undo");
+    snapshots.push(snapshot(&root));
+    for id in all_ids(&s) {
+        if undone(&s, id) {
+            continue;
+        }
+        let o = undo(&s, id);
+        if o.status.success() {
+            continue;
+        }
+        if !documented(&o) {
+            step_failed(&o, "final undo");
+        }
+        // A documented refusal even with --force leaves the command as it
+        // is; check 4 still finds every version or fails.
+        let o = run(s.saqta(&["undo", &id.to_string(), "--force"]));
+        if !o.status.success() && !documented(&o) {
+            step_failed(&o, "final undo --force");
+        }
+    }
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let mut kept = versions(&root);
+    for entry in fs::read_dir(home.join("q/main")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("undo-") {
+            kept.extend(versions(&entry.path()));
+        }
+    }
+    let kept: std::collections::HashSet<Vec<u8>> = kept.into_iter().collect();
+    for (k, tree) in snapshots.iter().enumerate() {
+        for (name, entry) in tree {
+            if let Entry::File(content) = entry
+                && !exempt.contains(&(k, name.clone()))
+                && !replaced_by_hand.contains(content)
+            {
+                assert!(
+                    kept.contains(content),
+                    "check 4: {name:?} from snapshot {k} is lost: {:?}",
+                    String::from_utf8_lossy(content)
+                );
+            }
+        }
+    }
+    (commands, fired)
+}
+fn ops_name(slot: u8) -> std::path::PathBuf {
+    let slot = slot % 18;
+    if slot < 6 {
+        std::path::PathBuf::from(format!("d{slot}"))
+    } else {
+        std::path::PathBuf::from(format!("d{}/f{}", (slot - 6) / 2, (slot - 6) % 2))
+    }
+}
+
+/// A hold's restore records which names alias the person's file. A later
+/// restore must not move those names through its own command's renames:
+/// they were written before it ran. Otherwise undoing a third command that
+/// edited the file refuses, even with --force, over a stale alias.
+#[test]
+fn hold_restore_aliases_are_not_moved_by_a_later_command() {
+    let delete = |slot| op(9, slot, 0);
+    check_holds(vec![
+        Step::Agent(vec![delete(7)]),
+        Step::Agent(vec![op(8, 7, 3), delete(3)]),
+        Step::Agent(vec![op(4, 7, 0)]),
+    ]);
+}
+
+/// The command deletes a precious file, then exchanges another file with
+/// the directory that held it. The hold must undo the exchange too, or it
+/// can't put the precious file back.
+#[test]
+fn hold_follows_an_exchange_of_the_held_files_directory() {
+    check_holds(vec![Step::Agent(vec![op(9, 10, 0), op(8, 6, 2)])]);
+}
+
+/// A later command deleted the grown file and kept it. Undoing the earlier
+/// growth with --force takes the original prefix from that kept copy instead
+/// of giving up on it.
+#[test]
+fn force_undo_finds_a_grown_files_prefix_in_a_later_kept_copy() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 8, 0)]),
+        Step::Agent(vec![op(9, 8, 0)]),
+        Step::UndoForce(7),
+    ]);
+}
+
+/// A later command truncated the grown file and kept a copy of it as the
+/// earlier command left it. That copy's first bytes are the original.
+#[test]
+fn force_undo_finds_a_grown_files_prefix_in_a_later_copy() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 9, 0)]),
+        Step::Agent(vec![op(4, 9, 0)]),
+        Step::UndoForce(7),
+    ]);
+}
+
+/// A later command rewrote the grown file in place, same inode and size
+/// large enough. Its bytes are not the original: the prefix comes from the
+/// copy that command kept.
+#[test]
+fn force_undo_ignores_a_grown_file_rewritten_in_place() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 9, 0)]),
+        Step::Agent(vec![op_with_data(1, 9, 0, &[0; 18])]),
+        Step::UndoForce(7),
+    ]);
+}
+
+/// A later command's hold put the grown file back, the person replaced it
+/// by hand, and that command is undone. Its record no longer counts: the
+/// prefix is gone, and --force still restores the rest of the first command.
+#[test]
+fn force_undo_skips_undone_later_commands_when_looking_for_a_prefix() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 9, 0), op(9, 8, 0)]),
+        Step::Agent(vec![op(9, 9, 0)]),
+        Step::Hand(9, vec![]),
+    ]);
+}
+
+/// A later command moved the folder of a file this command deleted. Undo
+/// --force makes the folder again for it, instead of stopping partway.
+#[test]
+fn force_undo_makes_again_a_folder_a_later_command_moved_away() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 6, 0)]),
+        Step::Agent(vec![op(9, 13, 0), op(7, 0, 13)]),
+        Step::UndoForce(125),
+    ]);
+}
+
+/// Undo --force of the first command moves aside the folder a later
+/// command renamed onto its path. Undoing the later command afterwards must
+/// still find every version.
+#[test]
+fn force_undo_then_undo_of_the_command_that_moved_a_folder_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 13, 0)]),
+        Step::Agent(vec![op(4, 6, 0), op(7, 0, 13)]),
+        Step::UndoForce(125),
+    ]);
+}
+
+/// Like the case above, but undo --force of the later command runs first,
+/// while the folder it moved is still at its new name.
+#[test]
+fn force_undo_of_a_folder_move_then_of_the_delete_it_covered_keeps_every_version() {
+    let full = |kind, a, b, n, data: &[u8]| Op {
+        kind,
+        a,
+        b,
+        n,
+        data: data.to_vec(),
+    };
+    check_holds(vec![
+        Step::Agent(vec![op(9, 13, 0)]),
+        Step::Agent(vec![
+            full(14, 14, 12, 192, &[]),
+            full(
+                9,
+                0,
+                9,
+                19,
+                &[234, 251, 188, 66, 92, 143, 90, 153, 217, 21, 73],
+            ),
+            full(
+                6,
+                7,
+                5,
+                128,
+                &[
+                    191, 140, 210, 182, 152, 146, 15, 55, 73, 219, 205, 179, 200, 242, 107, 151,
+                    103, 5, 49, 251, 177,
+                ],
+            ),
+            full(
+                13,
+                14,
+                12,
+                144,
+                &[
+                    12, 198, 19, 56, 245, 172, 3, 15, 18, 176, 134, 92, 209, 255, 146, 174, 73,
+                    244, 88, 131, 248, 67,
+                ],
+            ),
+            full(
+                2,
+                3,
+                6,
+                36,
+                &[
+                    105, 139, 101, 208, 232, 138, 21, 116, 67, 215, 167, 135, 29, 15, 168, 227, 60,
+                    122, 244, 237, 176, 57, 153,
+                ],
+            ),
+            full(
+                9,
+                13,
+                4,
+                133,
+                &[88, 223, 190, 169, 77, 200, 237, 74, 158, 68, 143, 67],
+            ),
+            full(7, 0, 13, 80, &[17, 38, 190, 143, 7]),
+        ]),
+        Step::UndoForce(149),
+    ]);
+}
+
+/// Command 2 only grows a file command 1 cut. Undo --force of command 1
+/// moves the grown file aside; undo of command 2 then takes the original
+/// prefix from that recovery copy.
+#[test]
+fn force_undo_finds_a_grown_files_prefix_in_an_earlier_undos_recovery_copy() {
+    let grow = |n| Op {
+        kind: 4,
+        a: 13,
+        b: 0,
+        n,
+        data: vec![],
+    };
+    check_holds(vec![
+        Step::Agent(vec![grow(1)]),
+        Step::Agent(vec![grow(2)]),
+        Step::UndoForce(65),
+    ]);
+}
+
+/// A hold puts back a deleted file and records its name as an alias. A
+/// later command exchanges that name with a folder and the next one cuts
+/// the file. Undo of the cut must not refuse over the out-of-date alias.
+#[test]
+fn undo_ignores_an_alias_a_later_command_moved() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 7, 0)]),
+        Step::Agent(vec![op(8, 3, 7)]),
+        Step::Agent(vec![op(4, 3, 0)]),
+    ]);
+}
+
+/// A command truncates a file that is hard-linked into another folder. The
+/// model's copy without Saqta must keep that link to know the result.
+#[test]
+fn shadow_keeps_hard_links_between_folders() {
+    check_holds(vec![
+        Step::Agent(vec![op(0, 17, 0)]),
+        Step::Agent(vec![op(9, 9, 0), op(12, 16, 9), op(9, 0, 0)]),
+        Step::Agent(vec![op(4, 9, 0)]),
+    ]);
+}
+
+/// A file grows under one name and an exchange moves it to another, which
+/// the person then replaces by hand. Its original bytes were only the grown
+/// file's prefix: the person destroyed them, not Saqta.
+#[test]
+fn hand_replacing_a_moved_grown_file_exempts_its_prefix() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 10, 0), op(9, 11, 0), op(9, 12, 0)]),
+        Step::Agent(vec![op(5, 16, 0)]),
+        Step::Agent(vec![op(8, 11, 16)]),
+        Step::Hand(11, vec![]),
+    ]);
+}
+
+/// Undo --force out of order: command 2 first, then command 3 puts back a
+/// file where command 1's folder was. Undo --force of command 1 moves that
+/// file aside and makes the folder again.
+#[test]
+fn force_undo_out_of_order_makes_the_folder_a_later_file_took() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 6, 0), op(9, 11, 0)]),
+        Step::Agent(vec![op(7, 0, 11), op(14, 0, 0)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::UndoForce(202),
+    ]);
+}
+
+/// A grown file's folder is exchanged with another by a later command.
+/// Undo --force of the growth follows the file to its new name for the
+/// original prefix instead of calling it replaced.
+#[test]
+fn force_undo_follows_a_grown_file_whose_folder_moved() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(5, 10, 0)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(8, 2, 0)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::UndoForce(208),
+    ]);
+}
+
+/// A replayed seed: release, undo --force and dismiss between agent
+/// commands that move folders and grow files.
+#[test]
+fn release_force_undo_and_dismiss_around_folder_moves_keep_every_version() {
+    let full = |kind, a, b, n, data: &[u8]| Op {
+        kind,
+        a,
+        b,
+        n,
+        data: data.to_vec(),
+    };
+    check_holds(vec![
+        Step::Agent(vec![
+            full(9, 3, 2, 7, &[217, 143, 2, 25, 85, 145, 22]),
+            full(9, 5, 5, 99, &[60, 179, 128, 35, 23, 140, 167, 193]),
+            full(9, 11, 4, 118, &[39, 79, 103, 193, 71, 172, 41, 179, 0, 84]),
+            full(9, 13, 10, 47, &[37, 9, 1]),
+        ]),
+        Step::Release(172),
+        Step::Agent(vec![
+            full(
+                5,
+                3,
+                13,
+                123,
+                &[
+                    10, 104, 132, 37, 12, 118, 197, 255, 252, 46, 181, 89, 79, 0, 206, 9, 80, 45,
+                    230,
+                ],
+            ),
+            full(9, 13, 17, 136, &[224, 47, 201, 248, 173]),
+            full(14, 14, 12, 192, &[]),
+            full(
+                9,
+                0,
+                9,
+                19,
+                &[234, 251, 188, 66, 92, 143, 90, 153, 217, 21, 73],
+            ),
+            full(
+                6,
+                7,
+                5,
+                128,
+                &[
+                    191, 140, 210, 182, 152, 146, 15, 55, 73, 219, 205, 179, 200, 242, 107, 151,
+                    103, 5, 49, 251, 177,
+                ],
+            ),
+            full(
+                13,
+                14,
+                12,
+                144,
+                &[
+                    12, 198, 19, 56, 245, 172, 3, 15, 18, 176, 134, 92, 209, 255, 146, 174, 73,
+                    244, 88, 131, 248, 67,
+                ],
+            ),
+            full(
+                2,
+                3,
+                6,
+                36,
+                &[
+                    105, 139, 101, 208, 232, 138, 21, 116, 67, 215, 167, 135, 29, 15, 168, 227, 60,
+                    122, 244, 237, 176, 57, 153,
+                ],
+            ),
+            full(
+                9,
+                13,
+                4,
+                133,
+                &[88, 223, 190, 169, 77, 200, 237, 74, 158, 68, 143, 67],
+            ),
+            full(7, 0, 13, 80, &[17, 38, 190, 143, 7]),
+        ]),
+        Step::UndoForce(149),
+        Step::Agent(vec![
+            full(
+                1,
+                15,
+                14,
+                235,
+                &[
+                    203, 173, 82, 84, 126, 63, 62, 178, 165, 244, 218, 146, 111, 9, 156,
+                ],
+            ),
+            full(
+                14,
+                2,
+                12,
+                178,
+                &[
+                    91, 55, 147, 250, 184, 165, 35, 194, 147, 33, 183, 205, 221, 149, 225, 197,
+                    235, 2, 199, 128, 44, 69,
+                ],
+            ),
+            full(
+                9,
+                16,
+                7,
+                142,
+                &[
+                    239, 147, 119, 64, 208, 111, 48, 84, 243, 76, 181, 15, 100, 115, 82, 146, 183,
+                    0,
+                ],
+            ),
+        ]),
+        Step::Release(30),
+        Step::Dismiss(106),
+    ]);
+}
+
+/// A file grows in command 1 and command 2 sets the same size again. Undo
+/// --force of command 1 refuses cleanly (undo command 2 first) or restores,
+/// never stopping partway.
+#[test]
+fn force_undo_of_a_growth_a_later_command_repeated() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 14, 0)]),
+        Step::Agent(vec![op(5, 14, 0)]),
+        Step::UndoForce(43),
+    ]);
+}
+
+/// Two hand edits: the second new file reuses the inode number the first
+/// freed. Undo --force must see a different file there, not refuse midway.
+#[test]
+fn force_undo_skips_a_new_file_that_reused_an_inode_number() {
+    let full = |kind, a, b, n, data: &[u8]| Op {
+        kind,
+        a,
+        b,
+        n,
+        data: data.to_vec(),
+    };
+    check_holds(vec![
+        Step::Agent(vec![
+            full(9, 0, 1, 126, &[198, 68, 144, 167]),
+            full(
+                6,
+                12,
+                17,
+                48,
+                &[
+                    1, 229, 190, 132, 230, 120, 30, 9, 1, 89, 162, 220, 9, 54, 18, 53, 117,
+                ],
+            ),
+        ]),
+        Step::Agent(vec![
+            full(
+                8,
+                16,
+                15,
+                223,
+                &[
+                    72, 89, 14, 109, 48, 77, 59, 28, 249, 133, 3, 151, 216, 79, 196, 118, 150, 34,
+                    205, 20, 31, 84,
+                ],
+            ),
+            full(
+                9,
+                1,
+                5,
+                190,
+                &[84, 80, 0, 68, 48, 54, 121, 252, 52, 40, 80, 175, 154],
+            ),
+            full(14, 7, 13, 132, &[138]),
+            full(5, 8, 5, 27, &[167, 190, 207]),
+            full(
+                9,
+                1,
+                9,
+                223,
+                &[
+                    252, 195, 110, 153, 214, 111, 28, 197, 249, 95, 95, 139, 233, 101, 187,
+                ],
+            ),
+            full(12, 4, 0, 27, &[194, 64, 128, 107]),
+            full(
+                9,
+                9,
+                15,
+                28,
+                &[
+                    218, 200, 88, 235, 148, 113, 216, 154, 86, 73, 72, 87, 246, 183, 120, 6, 65,
+                ],
+            ),
+            full(
+                6,
+                6,
+                4,
+                202,
+                &[134, 118, 184, 31, 196, 238, 161, 64, 211, 241],
+            ),
+            full(
+                14,
+                7,
+                1,
+                54,
+                &[
+                    73, 161, 90, 29, 60, 12, 106, 213, 132, 177, 119, 188, 45, 142, 248,
+                ],
+            ),
+            full(
+                11,
+                2,
+                5,
+                97,
+                &[
+                    230, 143, 1, 79, 97, 58, 154, 65, 238, 143, 199, 116, 14, 201, 228, 87, 50,
+                ],
+            ),
+            full(
+                5,
+                8,
+                2,
+                239,
+                &[
+                    127, 61, 206, 109, 229, 230, 160, 123, 159, 218, 246, 224, 225, 184, 85, 108,
+                    145, 78, 140, 157, 234, 54, 49,
+                ],
+            ),
+        ]),
+        Step::Hand(7, vec![116]),
+        Step::Hand(6, vec![]),
+    ]);
+}
+
+/// Undo --force of command 1 moves aside the folder command 2 exchanged
+/// onto its path. Undoing command 2 then can't bring that folder back, so
+/// --force makes it again for the file it restores.
+#[test]
+fn force_undo_makes_a_folder_an_earlier_undo_moved_aside() {
+    check_holds(vec![
+        Step::Agent(vec![op(14, 15, 0)]),
+        Step::Agent(vec![op(9, 12, 0), op(8, 15, 3)]),
+        Step::UndoForce(29),
+    ]);
+}
+
+static HOLDS_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static AGENT_COMMANDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RULES_CASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+proptest! {
+    #![proptest_config(rules_config())]
+    #[test]
+    fn holds_release_and_undo_keep_every_version(steps in proptest::collection::vec(step(), 1..=8)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (ran, fired) = check_holds(steps);
+        let cases = RULES_CASES.fetch_add(1, Relaxed) + 1;
+        let commands = AGENT_COMMANDS.fetch_add(ran, Relaxed) + ran;
+        let holds = HOLDS_FIRED.fetch_add(fired, Relaxed) + fired;
+        if cases.is_multiple_of(50) {
+            eprintln!("holds property: {cases} cases, {commands} agent commands, {holds} held");
+        }
+    }
+}

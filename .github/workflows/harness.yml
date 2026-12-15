@@ -11,6 +11,10 @@ jobs:
     timeout-minutes: 90
     env:
       SAQTA_HARNESS_CASES: '5000'
+      # The rules-on holds property (tests/harness.rs) took 0.24 s a case
+      # locally, run alone; recent nightlies took 8 to
+      # 21 minutes, so 2,000 cases keep the job well under the 90 minutes.
+      SAQTA_HARNESS_RULES_CASES: '2000'
       PROPTEST_MAX_SHRINK_ITERS: '20000'
     steps:
       - uses: actions/checkout@v4
