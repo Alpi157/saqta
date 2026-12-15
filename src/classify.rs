@@ -413,6 +413,24 @@ fn needs_owner(c: &Change<'_>, policy: &Policy, breaker: bool) -> bool {
     r1 || r2 || r3 || r4 || kept
 }
 
+/// The changes that need an owner, each with the version it destroyed. A
+/// change without a recorded version is skipped alone: it stays the person's.
+fn to_decide<'a>(
+    changes: &[Change<'a>],
+    policy: &Policy,
+    breaker: bool,
+) -> Vec<(usize, &'a journal::State)> {
+    changes
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| needs_owner(c, policy, breaker))
+        .filter_map(|(i, c)| {
+            let effect: &'a Effect = c.effect;
+            effect.note.before.as_ref().map(|v| (i, v))
+        })
+        .collect()
+}
+
 /// Decide who made each change that needs it, and mark the agent's.
 fn assign_owners(
     changes: &mut [Change<'_>],
@@ -429,24 +447,17 @@ fn assign_owners(
             commands: Vec::new(),
         })
         .collect();
-    let needed: Vec<usize> = (0..changes.len())
-        .filter(|&i| needs_owner(&changes[i], context.policy, breaker))
-        .collect();
+    let (needed, versions): (Vec<usize>, Vec<&journal::State>) =
+        to_decide(changes, context.policy, breaker)
+            .into_iter()
+            .unzip();
     // An assessment with nothing to decide reads no earlier command.
     if needed.is_empty() {
         return owned;
     }
-    let versions: Vec<journal::State> = needed
-        .iter()
-        .map(|&i| changes[i].effect.note.before.clone())
-        .collect::<Option<_>>()
-        .unwrap_or_default();
-    if versions.len() != needed.len() {
-        return owned;
-    }
     let queries: Vec<ownership::Query<'_>> = needed
         .iter()
-        .zip(&versions)
+        .zip(versions)
         .map(|(&i, version)| ownership::Query {
             path: &changes[i].path,
             version,
@@ -1037,4 +1048,72 @@ fn hash_path(input: &mut Vec<u8>, path: &Path) -> io::Result<()> {
     }
     input.extend_from_slice(b"\"\n");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect(path: &str, before: Option<journal::State>) -> Effect {
+        Effect {
+            seq: 1,
+            time_ns: 0,
+            pid: 1,
+            op: "delete".into(),
+            path: path.into(),
+            path2: String::new(),
+            quarantine: "1-1".into(),
+            flags: 0,
+            note: journal::Detail {
+                before,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn change<'a>(path: &str, effect: &'a Effect) -> Change<'a> {
+        Change {
+            path: PathBuf::from(path),
+            effect,
+            retained: PathBuf::new(),
+            removed: true,
+            replaced: true,
+            current: None,
+            git_post_matches: false,
+            agent: false,
+            tracked: false,
+            classified: true,
+            ignored: false,
+            clean: false,
+            git_has: Some(false),
+            in_stash: false,
+        }
+    }
+
+    /// F21: a change with no recorded version doesn't stop the others from
+    /// getting an owner.
+    #[test]
+    fn a_change_without_a_version_is_skipped_alone() {
+        let project = std::env::temp_dir().join("saqta-no-project");
+        let (policy, _) = Policy::load(&project);
+        let version = journal::State {
+            mode: libc::S_IFREG | 0o644,
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime: 4,
+            mtime_ns: 5,
+            incarnation: Default::default(),
+        };
+        let a = effect("/saqta-fixture/a", None);
+        let b = effect("/saqta-fixture/b", Some(version.clone()));
+        let changes = [
+            change("/saqta-fixture/a", &a),
+            change("/saqta-fixture/b", &b),
+        ];
+        let decided = to_decide(&changes, &policy, false);
+        assert_eq!(decided.len(), 1);
+        assert_eq!(decided[0].0, 1);
+        assert_eq!(decided[0].1, &version);
+    }
 }

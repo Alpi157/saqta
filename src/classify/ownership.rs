@@ -344,6 +344,18 @@ fn tool_origin(c: &Command, path: &str, file: &State) -> Origin {
     if unclear(c, &[path.to_owned()]) {
         return Origin::Unclear;
     }
+    // A Codex move writes the source's file to the destination, like mv
+    // followed by an edit: its versions continue from the source's.
+    if let Some(source) = c.moves.get(path) {
+        if unclear(c, std::slice::from_ref(source)) {
+            return Origin::Unclear;
+        }
+        let mut sources = vec![(source.clone(), start_at(c, source))];
+        if let start @ Start::Present(..) = start_at(c, path) {
+            sources.push((path.to_owned(), start));
+        }
+        return Origin::Born { sources };
+    }
     match start_at(c, path) {
         Start::Present(start, copy) if same_file(&start, file) => Origin::Kept {
             name: path.to_owned(),
@@ -500,7 +512,8 @@ fn lineage(history: &History, path: &str, version: &State) -> Option<u64> {
         .filter(|c| c.births.iter().any(|b| b.matches(version)) && born_during(c, version))
         .find(|c| {
             c.posts.iter().any(|(left, post)| {
-                post.as_ref().is_some_and(|s| same_file(s, version))
+                !c.moves.contains_key(left)
+                    && post.as_ref().is_some_and(|s| same_file(s, version))
                     && matches!(start_at(c, left), Start::Absent)
                     && !unclear(c, std::slice::from_ref(left))
             })

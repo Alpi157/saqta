@@ -611,3 +611,66 @@ fn person_made_temp_file_keeps_one_day_retention() {
     assert_eq!(item["kind"], "regenerable", "{result}");
     assert_eq!(kept_names(&s, 2), 0);
 }
+/// A command held by R4 (a deleted .env), with rules on and release allowed
+/// without a terminal.
+fn held_command(name: &str) -> (Sandbox, PathBuf) {
+    let (mut s, p) = capture_fixture(name);
+    s.env.remove(OsStr::new("SAQTA_RULES"));
+    let config = PathBuf::from(&s.env[OsStr::new("HOME")]).join(".config/saqta");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "release_without_terminal = true\n",
+    )
+    .unwrap();
+    fs::write(p.join(".env"), "SECRET=1\n").unwrap();
+    let o = script(&s, &p, "rm .env");
+    assert_eq!(
+        o.status.code(),
+        Some(77),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    (s, p)
+}
+/// F8: a dismissed hold ages out with its command.
+#[test]
+fn dismissed_hold_ages_out_with_its_command() {
+    let (s, p) = held_command("gc-dismissed-hold");
+    assert_success(&run(s.saqta(&["dismiss", "1"])));
+    pad(&s, &p);
+    age(&s, 1, 10);
+    gc(&s, &["--older-than", "7d"]);
+    assert!(!home(&s).join("cmd/1").exists());
+    assert!(!home(&s).join("holds/1").exists());
+}
+/// F8: a released hold stays while its release command can be undone, and
+/// goes at the next collection after that command ages out.
+#[test]
+fn released_hold_ages_out_after_its_release_command() {
+    let (s, p) = held_command("gc-released-hold");
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert!(home(&s).join("cmd/2").exists(), "release is command 2");
+    pad(&s, &p);
+    age(&s, 1, 10);
+    age(&s, 2, 10);
+    gc(&s, &["--older-than", "7d"]);
+    assert!(!home(&s).join("cmd/2").exists());
+    assert!(
+        home(&s).join("holds/1").exists(),
+        "kept while release 2 existed"
+    );
+    gc(&s, &["--older-than", "7d"]);
+    assert!(!home(&s).join("cmd/1").exists());
+    assert!(!home(&s).join("holds/1").exists());
+}
+/// An open hold keeps its command however old it is, by design.
+#[test]
+fn open_hold_keeps_its_command_past_the_age_limit() {
+    let (s, p) = held_command("gc-open-hold");
+    pad(&s, &p);
+    age(&s, 1, 30);
+    gc(&s, &["--older-than", "7d"]);
+    assert!(home(&s).join("cmd/1").exists());
+    assert!(home(&s).join("holds/1").exists());
+}

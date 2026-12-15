@@ -138,6 +138,7 @@ pub fn prepare(home: &Path) -> io::Result<()> {
     }
     if fresh {
         json_write(&home.join("gc-attempt"), &now())?;
+        crate::sessions::start_complete(home)?;
     }
     private_file(&home.join("next-id"))?;
     Ok(())
@@ -472,6 +473,11 @@ impl Journal {
             agent_id: origin.agent_id,
             cwd_file: origin.cwd_file,
         };
+        // The session's list first: it may name a command without a meta,
+        // never the other way round (docs/decisions/0042).
+        if let Some(session) = &meta.session {
+            crate::sessions::append(&home, session, id);
+        }
         json_write(&folder.join("meta"), &meta)?;
         sys::debug_timestamp(debug_fd, b"meta_end");
         let effects = OpenOptions::new()
