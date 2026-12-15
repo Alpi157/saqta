@@ -34,6 +34,8 @@ pub(super) struct Command {
     /// Paths of "not protected" and failed-lookup records. An empty string
     /// stands for a record whose path Saqta couldn't read.
     pub(super) unclear: Vec<String>,
+    /// A Codex patch's moves: destination to source.
+    pub(super) moves: HashMap<String, String>,
     /// Effect positions by recorded path, built on first use.
     by_path: OnceCell<HashMap<String, Vec<usize>>>,
 }
@@ -74,22 +76,12 @@ pub(super) struct History {
 impl History {
     pub(super) fn load(home: &Path, session: &str, current: u64) -> Self {
         let mut history = Self::default();
-        let Ok(entries) = fs::read_dir(home.join("cmd")) else {
+        // The session's own list: the cost follows the session, not the store.
+        let Ok(commands) = crate::sessions::commands(home, session) else {
             return history;
         };
-        let mut folders: Vec<(u64, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let id = entry.file_name().to_str()?.parse().ok()?;
-                (id != current).then(|| (id, entry.path()))
-            })
-            .collect();
-        folders.sort_by_key(|(id, _)| *id);
-        for (id, folder) in folders {
-            let Ok(meta) = journal::read_json::<Meta>(&folder.join("meta")) else {
-                continue;
-            };
-            if meta.session.as_deref() != Some(session) {
+        for (id, folder, meta) in commands {
+            if id == current {
                 continue;
             }
             history.commands_read += 1;
@@ -181,6 +173,15 @@ fn read_command(
         births,
         quarantine: home.join("q/main").join(id.to_string()),
         unclear: Vec::new(),
+        moves: journal::read_json_optional::<Vec<(String, String)>>(
+            &folder.join(crate::hook::PATCH_MOVES),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(from, to)| (to, from))
+        .collect(),
         by_path: OnceCell::new(),
     };
     for e in effects {

@@ -1972,3 +1972,39 @@ fn editing_bashrc_still_prints_kept_notice() {
     );
 }
 
+/// F26: a store from before the session lists. The first command that needs
+/// an owner rebuilds them, so the agent's own notes still count as its own.
+#[test]
+fn session_lists_are_rebuilt_for_an_existing_store() {
+    let (s, p) = fixture("session-lists-rebuilt");
+    repo(&s, &p);
+    silent(agent(
+        &s,
+        &p,
+        "a",
+        "for n in 1 2 3; do echo note > n$n.md; done",
+    ));
+    let home = PathBuf::from(&s.env[OsStr::new("SAQTA_HOME")]);
+    fs::remove_dir_all(home.join("sessions")).unwrap();
+    silent(agent(&s, &p, "a", "rm n1.md n2.md n3.md"));
+    assert!(home.join("sessions/.complete").exists());
+}
+
+/// F26: commands of one session that run at the same time all reach its
+/// list, so deleting their notes afterwards is the agent's own business.
+#[test]
+fn concurrent_commands_of_a_session_all_reach_its_list() {
+    let (s, p) = fixture("session-lists-concurrent");
+    repo(&s, &p);
+    let running: Vec<Running> = (0..8)
+        .map(|i| {
+            let mut c = s.exec(&["--session", "a", "-c", &format!("echo note > n{i}.md")]);
+            c.current_dir(&p);
+            Running::spawn(c, None)
+        })
+        .collect();
+    for r in running {
+        assert_success(&r.output());
+    }
+    silent(agent(&s, &p, "a", "rm n*.md"));
+}

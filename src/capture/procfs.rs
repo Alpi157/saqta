@@ -482,7 +482,8 @@ impl Walk<'_> {
 
     /// The object a magic link reached, found again by its name in Saqta's
     /// view so capture can pin its folder. A pipe, socket, device or file with
-    /// no name left has nothing to keep.
+    /// no name left has nothing to keep. A file whose opening name is gone but
+    /// which has other names can't be found again: it is not protected.
     fn object(&self, object: OwnedFd) -> io::Result<Resolved> {
         let stat = sys::stat_fd(object.as_raw_fd())?;
         let kind = stat.st_mode & libc::S_IFMT;
@@ -490,12 +491,13 @@ impl Walk<'_> {
             return Err(Outcome::Nameless.error());
         }
         let path = fd_path(&object)?;
-        if !path.is_absolute()
-            || path.as_os_str().as_bytes().ends_with(b" (deleted)")
-            || (kind == libc::S_IFREG && stat.st_nlink == 0)
-        {
+        // A file with no name left can't lose data through its link. One
+        // whose link text says " (deleted)" may still have other names: the
+        // literal name must then be that file, or the call is not protected.
+        if !path.is_absolute() || stat.st_nlink == 0 {
             return Err(Outcome::Nameless.error());
         }
+        let removed = path.as_os_str().as_bytes().ends_with(b" (deleted)");
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             // The root folder itself: no call through it can lose file data.
             return Err(Outcome::Nameless.error());
@@ -514,7 +516,11 @@ impl Walk<'_> {
             .as_ref()
             .is_some_and(|s| (s.st_dev, s.st_ino) == (stat.st_dev, stat.st_ino))
         {
-            return Err(io::Error::other("the object changed during lookup"));
+            return Err(io::Error::other(if removed {
+                "the name it was opened by is gone, and the file has other names"
+            } else {
+                "the object changed during lookup"
+            }));
         }
         Ok(resolved)
     }

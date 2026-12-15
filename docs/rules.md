@@ -132,7 +132,10 @@ agent's when either test passes.
 - Version chain. Walking back from the discarded version through the
   session's finished agent commands, each step finds the command that left
   that version and continues from the one it started with. In-place edits,
-  creations and moves are followed. The chain must end at an absent file or
+  creations and moves are followed. A Codex patch's `Move to` counts as a
+  move from its `Update File` path, paired the way Codex's parser pairs them:
+  only before the update's first chunk. A move Saqta can't pair still counts
+  as a file the patch created, so file lineage accepts it as the agent's. The chain must end at an absent file or
   at content Git has. A gap record, an open file call, a missing kept copy or a
   loop fails it.
 - File lineage, for untracked files only. An agent command created the file

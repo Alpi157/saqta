@@ -16,6 +16,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// In a patch's command folder: the (source, destination) pairs it moves.
+pub const PATCH_MOVES: &str = "patch-moves.json";
 pub fn quote(bytes: &[u8]) -> Vec<u8> {
     let mut out = vec![b'\''];
     for &b in bytes {
@@ -80,6 +82,94 @@ fn patch_paths(patch: &str) -> Vec<(&str, bool)> {
         })
         .filter(|(path, _)| !path.is_empty() && !path.contains('\0'))
         .collect()
+}
+/// The source and destination of each update that Codex moves, read the way
+/// Codex's streaming parser reads them
+/// (codex-rs/apply-patch/src/streaming_parser.rs): inside an update only
+/// trailing whitespace is trimmed, and `*** Move to: ` counts only before the
+/// update's first chunk line and only once. A blank line starts a chunk. An
+/// update with a move but no chunk fails the whole patch in Codex, so it gets
+/// no pair. Anything else leaves the file unpaired, as before.
+fn patch_moves(patch: &str) -> Vec<(&str, &str)> {
+    struct Update<'a> {
+        source: &'a str,
+        destination: Option<&'a str>,
+        chunks: bool,
+        /// Codex rejects the patch (a second move, or a move after a chunk).
+        broken: bool,
+    }
+    fn finish<'a>(update: Option<Update<'a>>, pairs: &mut Vec<(&'a str, &'a str)>) {
+        if let Some(Update {
+            source,
+            destination: Some(destination),
+            chunks: true,
+            broken: false,
+        }) = update
+            && destination != source
+        {
+            pairs.push((source, destination));
+        }
+    }
+    let mut pairs = Vec::new();
+    let mut current: Option<Update<'_>> = None;
+    for line in patch.lines() {
+        let line = if current.is_some() {
+            line.trim_end()
+        } else {
+            line.trim()
+        };
+        if line.starts_with("*** Add File: ")
+            || line.starts_with("*** Delete File: ")
+            || line.starts_with("*** Update File: ")
+            || line == "*** End Patch"
+        {
+            finish(current.take(), &mut pairs);
+            if let Some(source) = line.strip_prefix("*** Update File: ") {
+                current = Some(Update {
+                    source,
+                    destination: None,
+                    chunks: false,
+                    broken: false,
+                });
+            }
+            continue;
+        }
+        let Some(update) = current.as_mut() else {
+            continue;
+        };
+        if let Some(destination) = line.strip_prefix("*** Move to: ") {
+            if update.chunks || update.destination.is_some() {
+                update.broken = true;
+            } else {
+                update.destination = Some(destination);
+            }
+        } else if line == "*** End of File" && !update.chunks {
+        } else {
+            update.chunks = true;
+        }
+    }
+    finish(current, &mut pairs);
+    pairs
+        .into_iter()
+        .filter(|(s, d)| !s.contains('\0') && !d.contains('\0') && !d.is_empty())
+        .collect()
+}
+/// Each moved file's readings: the reading by text pairs with the reading by
+/// text, the kernel's with the kernel's. Mixed readings stay unpaired.
+fn move_targets(cwd: &Path, patch: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for (source, destination) in patch_moves(patch) {
+        let from = patch_targets(&cwd.join(source));
+        let to = patch_targets(&cwd.join(destination));
+        if from.len() == to.len() {
+            for (f, t) in from.iter().zip(&to) {
+                if f != t {
+                    pairs.push((journal::display(f), journal::display(t)));
+                }
+            }
+        }
+    }
+    pairs
 }
 /// The files a patch path, joined to the working directory, can name. A path
 /// without `..` names one. A path with `..` has two readings. Current Codex
@@ -225,6 +315,10 @@ fn handle() -> Result<()> {
                 j.folder.join("hook-reference"),
                 serde_json::to_vec(&reference)?,
             )?;
+            let moves = move_targets(cwd, patch);
+            if !moves.is_empty() {
+                journal::json_write(&j.folder.join(PATCH_MOVES), &moves)?;
+            }
             let mut capture = Capture::new(j)?;
             for (p, update) in capture_targets(&names) {
                 capture.patch_path(&p, update)?;
@@ -246,9 +340,19 @@ fn handle() -> Result<()> {
                             .and_then(|p| p.to_str())
                             .ok_or_else(|| anyhow::anyhow!("invalid command id"))?
                             .parse()?;
+                        // A move's destination holds the source's file: it
+                        // wasn't born here (ownership follows the source).
+                        let moved: HashSet<String> =
+                            journal::read_json_optional::<Vec<(String, String)>>(
+                                &folder.join(PATCH_MOVES),
+                            )?
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(_, to)| to)
+                            .collect();
                         let created: std::collections::HashSet<_> = journal::read_effects(&folder)?
                             .into_iter()
-                            .filter(|e| e.op == "create")
+                            .filter(|e| e.op == "create" && !moved.contains(&e.path))
                             .filter_map(|e| {
                                 crate::classify::Birth::read(&journal::path(&e.path).ok()?)
                             })
@@ -438,6 +542,53 @@ mod tests {
             let a=run(original); let b=run(wrapped);
             fs::remove_dir_all(&dir).unwrap();
             prop_assert_eq!((a.stdout,a.stderr,a.status.code()),(b.stdout,b.stderr,b.status.code()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::patch_moves;
+
+    #[test]
+    fn move_pairs_only_before_the_first_chunk_as_codex_reads_it() {
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            (
+                "*** Update File: a\n*** Move to: b\n@@\n-x\n+y\n",
+                &[("a", "b")],
+            ),
+            (
+                "*** Update File: a\r\n*** Move to: b  \r\n@@\r\n-x\r\n",
+                &[("a", "b")],
+            ),
+            (
+                "*** Update File: a\n*** End of File\n*** Move to: b\n@@\n-x\n",
+                &[("a", "b")],
+            ),
+            // A blank line starts a chunk; then Move to is a parse error.
+            ("*** Update File: a\n\n*** Move to: b\n@@\n-x\n", &[]),
+            // Leading whitespace makes it a context line in Codex.
+            ("*** Update File: a\n *** Move to: b\n@@\n-x\n", &[]),
+            ("*** Update File: a\n@@\n-x\n*** Move to: b\n", &[]),
+            (
+                "*** Update File: a\n*** Move to: b\n*** Move to: c\n@@\n-x\n",
+                &[],
+            ),
+            // A move with no chunk fails the whole patch in Codex.
+            (
+                "*** Update File: a\n*** Move to: b\n*** Delete File: c\n",
+                &[],
+            ),
+            ("*** Add File: a\n*** Move to: b\n+x\n", &[]),
+            ("*** Update File: a\n*** Move to: a\n@@\n-x\n", &[]),
+            ("*** Update File: a\n*** Move to: \n@@\n-x\n", &[]),
+            (
+                "*** Begin Patch\n*** Update File: a\n*** Move to: d/a\n@@\n-x\n+y\n*** Update File: b\n*** Move to: d/b\n@@\n-x\n*** End Patch\n",
+                &[("a", "d/a"), ("b", "d/b")],
+            ),
+        ];
+        for (patch, expected) in cases {
+            assert_eq!(patch_moves(patch), expected.to_vec(), "{patch:?}");
         }
     }
 }

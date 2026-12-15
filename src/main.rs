@@ -18,6 +18,7 @@ mod regenerable;
 mod restore;
 mod rotation;
 mod rules;
+mod sessions;
 mod supervisor;
 mod sys;
 

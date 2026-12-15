@@ -1995,3 +1995,42 @@ threads = [threading.Thread(target=make, args=("dist/assets",)) for _ in range(4
     }
     assert!(gaps.is_empty(), "rounds with gaps: {gaps:?}");
 }
+
+/// The name a descriptor was opened by is gone, but the file lives on under
+/// another name. Truncating through /proc/self/fd changes that file, so the
+/// call must be journaled as not protected, never as nothing.
+#[test]
+fn truncating_through_fd_of_unlinked_name_with_other_link_is_not_protected() {
+    let (s, p) = capture_fixture("procfs-deleted-linked");
+    fs::write(p.join("first"), "keep\n").unwrap();
+    fs::hard_link(p.join("first"), p.join("second")).unwrap();
+    let o = exec_in(
+        &s,
+        &p,
+        "exec 3<first; rm first; truncate -s 0 /proc/self/fd/3",
+        None,
+    );
+    assert_success(&o);
+    assert_eq!(fs::read(p.join("second")).unwrap(), b"");
+    let ops = ops(&s, last_id(&s));
+    assert!(ops.iter().any(|op| op == "not protected"), "{ops:?}");
+}
+
+/// A file really named "x (deleted)" is still found through its descriptor.
+#[test]
+fn file_named_deleted_suffix_through_proc_fd_is_kept() {
+    let (s, p) = capture_fixture("procfs-deleted-name");
+    let file = p.join("notes (deleted)");
+    fs::write(&file, "keep\n").unwrap();
+    let o = exec_in(
+        &s,
+        &p,
+        "exec 3<'notes (deleted)'; truncate -s 0 /proc/self/fd/3",
+        None,
+    );
+    assert_success(&o);
+    let id = last_id(&s);
+    assert!(!ops(&s, id).iter().any(|op| op == "not protected"));
+    assert_success(&undo(&s, id));
+    assert_eq!(fs::read(&file).unwrap(), b"keep\n");
+}

@@ -1113,3 +1113,85 @@ fn discarding_a_patch_of_the_same_session_is_silent() {
         }
     }
 }
+
+/// Three notes moved into a new folder by one Codex patch, then the folder
+/// deleted by a Bash command of the same session. Returns that command.
+fn move_notes_then_delete(
+    name: &str,
+    agent_created: bool,
+) -> (Sandbox, Output, std::path::PathBuf) {
+    let (mut s, p) = capture_fixture(name);
+    s.env.remove(std::ffi::OsStr::new("SAQTA_RULES"));
+    let git = |args: &[&str]| {
+        let mut c = s.command("git");
+        c.current_dir(&p).arg("--no-optional-locks").args(args);
+        assert_success(&run(c));
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Saqta"]);
+    git(&["config", "user.email", "saqta@example.invalid"]);
+    fs::write(p.join("app.ts"), "committed\n").unwrap();
+    git(&["add", "app.ts"]);
+    git(&["commit", "-qm", "initial"]);
+    let bash = |text: &str| {
+        let mut c = s.exec(&["--session", "synthetic-session", "-c", text]);
+        c.current_dir(&p);
+        run(c)
+    };
+    let notes = ["a", "b", "c"];
+    if agent_created {
+        assert_success(&bash(
+            "for n in a b c; do printf 'old %s\\n' $n > $n.md; done",
+        ));
+    } else {
+        for n in notes {
+            fs::write(p.join(format!("{n}.md")), format!("old {n}\n")).unwrap();
+        }
+    }
+    let mut patch = String::from("*** Begin Patch\n");
+    for n in notes {
+        patch.push_str(&format!(
+            "*** Update File: {n}.md\n*** Move to: notes/{n}.md\n@@\n-old {n}\n+new {n}\n"
+        ));
+    }
+    patch.push_str("*** End Patch\n");
+    let pre = payload("apply_patch", "PreToolUse", &p, &patch);
+    assert_success(&hook(&s, &pre, false));
+    // Codex writes each destination, then removes its source.
+    fs::create_dir(p.join("notes")).unwrap();
+    for n in notes {
+        fs::write(p.join(format!("notes/{n}.md")), format!("new {n}\n")).unwrap();
+        fs::remove_file(p.join(format!("{n}.md"))).unwrap();
+    }
+    let mut post = pre;
+    post["hook_event_name"] = json!("PostToolUse");
+    assert_success(&hook(&s, &post, false));
+    let o = bash("rm -rf notes");
+    (s, o, p)
+}
+
+/// F23: the destination of a Codex move is the person's file, not one the
+/// agent made, so deleting it holds under R3.
+#[test]
+fn codex_move_of_person_notes_then_delete_holds_r3() {
+    let (_s, o, p) = move_notes_then_delete("patch-move-person", false);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(77), "{stderr}");
+    assert!(stderr.contains("untracked user files"), "{stderr}");
+    for n in ["a", "b", "c"] {
+        assert_eq!(
+            fs::read_to_string(p.join(format!("notes/{n}.md"))).unwrap(),
+            format!("new {n}\n")
+        );
+    }
+}
+
+/// The same with notes the agent created earlier in the session: no hold.
+#[test]
+fn codex_move_of_agent_notes_then_delete_is_silent() {
+    let (_s, o, p) = move_notes_then_delete("patch-move-agent", true);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(!p.join("notes").exists());
+}

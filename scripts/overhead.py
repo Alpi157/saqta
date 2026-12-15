@@ -24,8 +24,16 @@ ENV = os.environ.copy()
 ENV.setdefault('RUSTUP_HOME', str(pathlib.Path.home() / '.rustup'))
 ENV.setdefault('CARGO_HOME', str(pathlib.Path.home() / '.cargo'))
 for key in ('SAQTA_SUPERVISED', 'SAQTA_STRICT', 'SAQTA_NO_SYNC_WAKE',
-            'SAQTA_FORCE_PROC_MEM', 'SAQTA_MAX_COPY', 'SAQTA_DEBUG'):
+            'SAQTA_FORCE_PROC_MEM', 'SAQTA_MAX_COPY', 'SAQTA_DEBUG', 'SAQTA_TEST_TEMP_ROOT'):
     ENV.pop(key, None)
+# These workloads measure capture. With rules on, R1 stops the 20,000-delete
+# workload after 200 files, so capture runs with rules off.
+ENV['SAQTA_RULES'] = 'off'
+SETTINGS = {key: ENV.get(key, '(unset)') for key in (
+    'SAQTA_RULES', 'SAQTA_NO_SYNC_WAKE', 'SAQTA_MAX_COPY', 'SAQTA_FORCE_PROC_MEM')}
+SETTINGS['SAQTA_STRICT'] = '1'
+SETTINGS['SAQTA_DEBUG'] = '(unset)'
+
 PARENT = ROOT / 'target/saqta-tests'
 PARENT.mkdir(parents=True, exist_ok=True)
 
@@ -110,13 +118,15 @@ def run():
     if COUNT <= 0 or REPS <= 0:
         raise SystemExit('N and REPS must be positive')
     output = pathlib.Path(os.environ.get('RESULTS', ROOT / 'target/overhead.json'))
-    report = dict(kernel=platform.release(), machine=platform.machine(), binary=str(BIN),
+    report = dict(kernel=platform.release(), machine=platform.machine(), binary=str(BIN), settings=SETTINGS,
                   count=COUNT, reps=REPS, rescue_directories=RESCUE_DIRS, rescue_files=RESCUE_DIRS // 3 * 100, rows=[])
     selected = os.environ.get('WORKLOADS', '|'.join(WORKLOADS)).split('|')
     if any(w not in WORKLOADS for w in selected):
         raise SystemExit('WORKLOADS contains an unknown workload')
     output.parent.mkdir(parents=True, exist_ok=True)
     print(f'Kernel: {report["kernel"]}; binary: {BIN}; N={COUNT}; REPS={REPS}', flush=True)
+    print('Settings: ' + ', '.join(f'{k}={v}' for k, v in SETTINGS.items())
+          + '; the no-sync variant sets SAQTA_NO_SYNC_WAKE=1', flush=True)
     for affinity in os.environ.get('AFFINITIES', 'all|0,1').split('|'):
         prefix = [] if affinity == 'all' else ['taskset', '-c', affinity]
         try:

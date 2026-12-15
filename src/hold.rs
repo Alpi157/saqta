@@ -120,25 +120,11 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
 }
 
 fn session_commands(home: &Path, session: &str, before: u64) -> Result<Vec<(u64, PathBuf)>> {
-    let mut commands = Vec::new();
-    for entry in fs::read_dir(home.join("cmd"))? {
-        let folder = entry?.path();
-        let Some(id) = folder
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        if id < before
-            && let Ok(meta) = read::<journal::Meta>(&folder.join("meta"))
-            && meta.session.as_deref() == Some(session)
-        {
-            commands.push((id, folder));
-        }
-    }
-    commands.sort_by_key(|(id, _)| *id);
-    Ok(commands)
+    Ok(crate::sessions::commands(home, session)?
+        .into_iter()
+        .filter(|(id, _, _)| *id < before)
+        .map(|(id, folder, _)| (id, folder))
+        .collect())
 }
 
 pub fn notices(home: &Path, session: &str) {
