@@ -1,5 +1,6 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
 mod checkpoints;
+mod relocate;
 mod steps;
 use crate::{
     journal::{self, Effect, State},
@@ -80,6 +81,14 @@ struct Recovery {
     origins: BTreeMap<String, (State, State)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     alias_parents: BTreeMap<String, State>,
+    /// Paths an earlier command's undo moved after this command ran, and
+    /// their names now (`relocate`). Kept so a resumed undo uses the same.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    places: BTreeMap<String, String>,
+    /// Effects whose kept copy changed since (--force): the copy moves to
+    /// the recovery folder and the path is left as it is.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    changed_preimages: BTreeSet<u64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     repaired_aliases: BTreeMap<String, (State, State)>,
     serial: u64,
@@ -250,6 +259,27 @@ impl Undo {
                 .or_else(|| self.data_handles.get(name))
                 .is_some_and(|recorded| current.same_inode(recorded))
     }
+    /// Copy a kept file that changed since its command into the recovery
+    /// folder, logged like a displaced version: the store's copy may be
+    /// collected, and its other names may change it again.
+    fn keep_changed_preimage(&mut self, e: &Effect) -> io::Result<()> {
+        let kept = self.qpath.join(&e.quarantine);
+        let Some(st) = self.state(&kept)? else {
+            return Ok(());
+        };
+        self.recovery.serial += 1;
+        writeln!(
+            self.log,
+            "{}\t{}\t{}",
+            self.recovery.serial,
+            journal::display(&kept),
+            serde_json::to_string(&st).map_err(io::Error::other)?
+        )?;
+        self.log.sync_data()?;
+        let copy = self.backup_path.join(self.recovery.serial.to_string());
+        self.push_copy(&kept, &copy);
+        Ok(())
+    }
     fn repair_target(&self, path: &Path) -> io::Result<()> {
         if path.starts_with(&self.home) {
             let name = journal::display(path);
@@ -296,48 +326,51 @@ impl Undo {
                 .before
                 .as_ref()
                 .ok_or_else(|| io::Error::other("missing size metadata"))?;
-            let source =
-                record
+            // Where the command left the grown file: its name followed
+            // through the command's own later renames. `moved_name`, not a
+            // join: an empty tail would add a trailing slash, and the name
+            // would no longer match its conflict entry.
+            let left = journal::path(&e.path).ok().map(|mut p| {
+                for later in record
                     .effects
                     .iter()
-                    .filter(|other| other.seq >= e.seq && !other.quarantine.is_empty())
-                    .find(|other| {
-                        other
-                            .note
-                            .before
-                            .as_ref()
-                            .is_some_and(|s| s.same_inode(before))
-                    })
-                    .map(|other| self.qpath.join(&other.quarantine))
-                    .or_else(|| {
-                        let mut p = journal::path(&e.path).ok()?;
-                        for later in record.effects.iter().filter(|v| {
-                            v.seq > e.seq && record.outcomes.get(&v.seq) != Some(&false)
-                        }) {
-                            if matches!(later.op.as_str(), "rename" | "exchange") {
-                                let a = journal::path(&later.path).ok()?;
-                                let b = journal::path(&later.path2).ok()?;
-                                if let Ok(tail) = p.strip_prefix(&a) {
-                                    p = b.join(tail);
-                                } else if later.op == "exchange"
-                                    && let Ok(tail) = p.strip_prefix(&b)
-                                {
-                                    p = a.join(tail);
-                                }
-                            }
-                        }
-                        self.state(&p)
-                            .ok()
-                            .flatten()
-                            .filter(|s| {
-                                s.mode & libc::S_IFMT == libc::S_IFREG
-                                    && s.size >= before.size
-                                    && !self.recovery.conflicts.contains(&journal::display(&p))
-                            })
-                            .map(|_| p)
-                    });
+                    .filter(|v| v.seq > e.seq && record.outcomes.get(&v.seq) != Some(&false))
+                {
+                    if matches!(later.op.as_str(), "rename" | "exchange") {
+                        p = moved_name(&p, later);
+                    }
+                }
+                p
+            });
+            let source = record
+                .effects
+                .iter()
+                .filter(|other| other.seq >= e.seq && !other.quarantine.is_empty())
+                .find(|other| {
+                    other
+                        .note
+                        .before
+                        .as_ref()
+                        .is_some_and(|s| s.same_inode(before))
+                })
+                .map(|other| self.qpath.join(&other.quarantine))
+                .or_else(|| {
+                    let p = left.clone()?;
+                    self.state(&p)
+                        .ok()
+                        .flatten()
+                        .filter(|s| {
+                            s.mode & libc::S_IFMT == libc::S_IFREG
+                                && s.size >= before.size
+                                && !self.recovery.conflicts.contains(&journal::display(&p))
+                        })
+                        .filter(|_| {
+                            !self.rewritten_since(before, record.meta.id, record.meta.start_ns)
+                        })
+                        .map(|_| p)
+                });
             let source = match source.map_or_else(
-                || self.later_prefix(record.meta.id, record.meta.start_ns, before),
+                || self.later_prefix(record.meta.id, record.meta.start_ns, before, left),
                 Prefix::Copy,
             ) {
                 Prefix::Copy(source) => source,
@@ -347,8 +380,18 @@ impl Undo {
                         e.path, record.meta.id
                     )));
                 }
+                // Replaced outside Saqta where no conflict check saw it (a
+                // folder above moved): the conflict refusal, as for any
+                // replaced path (decision 0043).
                 Prefix::Gone if !force => {
-                    return Err(io::Error::other("missing original prefix for grown file"));
+                    return Err(io::Error::other(format!(
+                        "missing original prefix for grown file; {}",
+                        conflict_message(
+                            record.meta.id,
+                            std::slice::from_ref(&e.path),
+                            &self.backup_path,
+                        )
+                    )));
                 }
                 Prefix::Gone => {
                     self.output.line(format_args!(
@@ -443,7 +486,15 @@ impl Undo {
     /// lends its kept copy): if it kept a copy of the file
     /// exactly as `id` left it, that copy's first bytes are the original.
     /// If it changed the file some other way, undo that command first.
-    fn later_prefix(&self, id: u64, start_ns: u64, before: &State) -> Prefix {
+    /// `left` is where the command left the file, for when no post-state
+    /// names it (a folder above it moved).
+    fn later_prefix(
+        &self,
+        id: u64,
+        start_ns: u64,
+        before: &State,
+        left: Option<PathBuf>,
+    ) -> Prefix {
         let unchanged = |a: &State, b: &State| {
             a.mode == b.mode && a.size == b.size && a.mtime == b.mtime && a.mtime_ns == b.mtime_ns
         };
@@ -457,7 +508,11 @@ impl Undo {
             });
         // Where the grown file is now, followed through later renames and
         // exchanges of it or of a folder above it.
-        let (mut name, grown) = found.map_or((None, None), |(name, s)| (name, Some(s)));
+        let (mut name, grown) = found.map_or((left, None), |(name, s)| (name, Some(s)));
+        // States of the file known to start with the original prefix: the
+        // command's own post-state, then those of later commands that only
+        // changed its size, never below the prefix.
+        let mut grown: Vec<State> = grown.into_iter().collect();
         let Ok(entries) = fs::read_dir(self.home.join("cmd")) else {
             return Prefix::Gone;
         };
@@ -486,19 +541,57 @@ impl Undo {
                     name = name.map(|p| moved_name(&p, e));
                 }
             }
-            let Some((e, kept)) = effects.iter().find_map(|e| {
-                e.note
-                    .before
-                    .as_ref()
-                    .filter(|b| b.same_inode(before))
-                    .map(|b| (e, b))
-            }) else {
+            // The command's changes to the file, in order, each with the
+            // state it found.
+            let same: Vec<(&journal::Effect, &State)> = effects
+                .iter()
+                .filter_map(|e| {
+                    e.note
+                        .before
+                        .as_ref()
+                        .filter(|b| b.same_inode(before))
+                        .map(|b| (e, b))
+                })
+                .collect();
+            let Some(&(mut e, first)) = same.first() else {
                 continue;
             };
-            if grown.as_ref().is_some_and(|g| unchanged(g, kept))
-                && !e.quarantine.is_empty()
-                && kept.size >= before.size
-            {
+            let carries = grown.iter().any(|g| unchanged(g, first));
+            // A growth that stays at or above the prefix keeps it: the state
+            // the command's next change found still starts with it, so a copy
+            // that change kept serves.
+            let mut kept = first;
+            if carries {
+                for pair in same.windows(2) {
+                    let ((x, _), (next, next_before)) = (pair[0], pair[1]);
+                    if x.op != "size" || next_before.size < before.size {
+                        break;
+                    }
+                    (e, kept) = (next, next_before);
+                }
+            }
+            let only_sizes = effects
+                .iter()
+                .filter(|x| x.note.before.as_ref().is_some_and(|b| b.same_inode(before)))
+                .all(|x| {
+                    x.op == "size"
+                        && x.note
+                            .before
+                            .as_ref()
+                            .is_some_and(|b| b.size >= before.size)
+                });
+            if only_sizes && carries {
+                grown.extend(
+                    journal::post_states(&folder)
+                        .ok()
+                        .into_iter()
+                        .flat_map(BTreeMap::into_values)
+                        .flatten()
+                        .filter(|s| s.same_inode(before) && s.size >= before.size),
+                );
+                continue;
+            }
+            if carries && !e.quarantine.is_empty() && kept.size >= before.size {
                 let copy = self
                     .home
                     .join("q/main")
@@ -518,13 +611,6 @@ impl Undo {
             }
             return Prefix::Later(later);
         }
-        if let Some(p) = &name
-            && self.state(p).ok().flatten().is_some_and(|s| {
-                s.same_inode(before) && grown.as_ref().is_some_and(|g| unchanged(g, &s))
-            })
-        {
-            return Prefix::Copy(p.clone());
-        }
         // An undo --force of an earlier command may have moved the grown file
         // aside, unchanged, into its recovery folder. Without a recorded
         // post-state (the command moved its folder), its last change must
@@ -535,9 +621,11 @@ impl Undo {
         .ok()
         .flatten()
         .map(|end| end.end_ns);
-        let kept_as_grown = |s: &State| match &grown {
-            Some(g) => unchanged(g, s),
-            None => end_ns.is_some_and(|end| {
+        let kept_as_grown = |s: &State| {
+            if !grown.is_empty() {
+                return grown.iter().any(|g| unchanged(g, s));
+            }
+            end_ns.is_some_and(|end| {
                 let changed = u64::try_from(s.mtime)
                     .unwrap_or(0)
                     .saturating_mul(1_000_000_000)
@@ -548,8 +636,19 @@ impl Undo {
                         .saturating_sub(u64::try_from(crate::rotation::BIRTH_SLACK_NS).unwrap_or(0))
                         ..=end)
                         .contains(&changed)
-            }),
+            })
         };
+        // Without a post-state, the file must also not have been rewritten
+        // in place by an earlier command's undo since.
+        if let Some(p) = &name
+            && self.state(p).ok().flatten().is_some_and(|s| {
+                s.same_inode(before)
+                    && kept_as_grown(&s)
+                    && (!grown.is_empty() || !self.rewritten_since(before, id, start_ns))
+            })
+        {
+            return Prefix::Copy(p.clone());
+        }
         self.aliases
             .iter()
             .chain(self.data_handles.keys())
@@ -564,6 +663,53 @@ impl Undo {
             .map(|(_, p)| p)
             .or_else(|| self.displaced_copy(before, &kept_as_grown))
             .map_or(Prefix::Gone, Prefix::Copy)
+    }
+    /// Whether the undo of a command before `id`, run after `since`, logged
+    /// this file in its recovery.log. An undo logs a file it repairs in
+    /// place, and such an undo writes back bytes from before command `id`:
+    /// the file no longer starts with what `id` left. (An undo of a later
+    /// command writes back that command's pre-image, which `id` left.) An
+    /// undo counts unless its command's `undone` time says it ran before
+    /// `since`; an unfinished one counts.
+    fn rewritten_since(&self, before: &State, id: u64, since: u64) -> bool {
+        let Ok(entries) = fs::read_dir(self.home.join("q/main")) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let Some(earlier) = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("undo-"))
+                    .and_then(|rest| rest.split('-').next())
+                    .and_then(|earlier| earlier.parse::<u64>().ok())
+                    .filter(|&earlier| earlier < id)
+                else {
+                    return false;
+                };
+                let undone = self
+                    .home
+                    .join("cmd")
+                    .join(earlier.to_string())
+                    .join("undone");
+                !journal::read_json_optional::<u64>(&undone)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|at| at <= since)
+            })
+            .map(|entry| entry.path())
+            .filter(|folder| folder != &self.backup_path)
+            .any(|folder| {
+                fs::read(folder.join("recovery.log")).is_ok_and(|log| {
+                    log.split(|&b| b == b'\n').any(|line| {
+                        line.splitn(3, |&b| b == b'\t')
+                            .nth(2)
+                            .and_then(|state| serde_json::from_slice::<State>(state).ok())
+                            .is_some_and(|logged| logged.same_inode(before))
+                    })
+                })
+            })
     }
     /// A copy that an earlier undo --force moved aside: its recovery.log
     /// records the state the file had then. Saqta's own recovery folders
@@ -603,6 +749,11 @@ impl Undo {
         for name in self.aliases.iter().chain(self.recovery.origins.keys()) {
             let candidate = journal::path(name)?;
             if let Ok(Some(current)) = self.state(&candidate) {
+                // A folder is never another name of a file, whatever an
+                // older entry says.
+                if current.mode & libc::S_IFMT != libc::S_IFREG {
+                    continue;
+                }
                 if candidate.starts_with(&self.home) && !self.verified_handle(name, &current) {
                     continue;
                 }
@@ -663,11 +814,11 @@ impl Undo {
             for (name, value) in old {
                 let p = journal::path(&name)?;
                 let p = if let Ok(tail) = p.strip_prefix(&b) {
-                    a.join(tail)
+                    under(&a, tail)
                 } else if e.op == "exchange"
                     && let Ok(tail) = p.strip_prefix(&a)
                 {
-                    b.join(tail)
+                    under(&b, tail)
                 } else {
                     p
                 };
@@ -743,17 +894,28 @@ impl Undo {
         Ok(())
     }
     fn plan(&mut self, e: &Effect) -> io::Result<()> {
+        if self.recovery.changed_preimages.contains(&e.seq) {
+            return self.keep_changed_preimage(e);
+        }
         let p = journal::path(&e.path)?;
         // Decided now, after the later effects were reversed: a folder the
         // preflight expected back may have been moved aside by another undo.
-        let parent_missing = || {
+        let parent_missing = |this: &Self, p: &Path| {
             p.parent()
-                .is_some_and(|parent| !matches!(self.state(parent), Ok(Some(s)) if s.directory()))
+                .is_some_and(|parent| !matches!(this.state(parent), Ok(Some(s)) if s.directory()))
         };
         if e.op != "create"
-            && (self.recovery.orphans.contains(&e.path) || (self.force && parent_missing()))
+            && (self.recovery.orphans.contains(&e.path) || (self.force && parent_missing(self, &p)))
         {
             self.make_parents(&p)?;
+        }
+        // An exchange puts something back at both names.
+        if e.op == "exchange" {
+            let p2 = journal::path(&e.path2)?;
+            if self.recovery.orphans.contains(&e.path2) || (self.force && parent_missing(self, &p2))
+            {
+                self.make_parents(&p2)?;
+            }
         }
         match e.op.as_str() {
             "modify" if !e.quarantine.is_empty() => {
@@ -943,9 +1105,12 @@ impl Undo {
             }
         }
         for (name, origin) in restored {
+            // Only a file can be another name of a file: --force may have
+            // left a folder at a name that held one.
             if !journal::path(&name)?.starts_with(home)
                 && origin.mode & libc::S_IFMT == libc::S_IFREG
                 && let Some(actual) = self.state(&journal::path(&name)?)?
+                && actual.mode & libc::S_IFMT == libc::S_IFREG
             {
                 times.insert(name.clone(), now);
                 alias_posts.insert(name, (origin, actual));
@@ -1058,17 +1223,19 @@ fn moved_by_a_later_command(home: &Path, p: &Path, since: u64) -> bool {
     })
 }
 
+/// `tail` under `base`. A plain join of an empty tail adds a trailing
+/// slash, and the name no longer matches the same path written without one.
+fn under(base: &Path, tail: &Path) -> PathBuf {
+    if tail.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(tail)
+    }
+}
 /// `p`'s name after a rename or exchange, of it or of a folder above it.
 fn moved_name(p: &Path, e: &Effect) -> PathBuf {
     let (Ok(a), Ok(b)) = (journal::path(&e.path), journal::path(&e.path2)) else {
         return p.to_path_buf();
-    };
-    let under = |base: &Path, tail: &Path| {
-        if tail.as_os_str().is_empty() {
-            base.to_path_buf()
-        } else {
-            base.join(tail)
-        }
     };
     if let Ok(tail) = p.strip_prefix(&a) {
         under(&b, tail)
@@ -1448,6 +1615,10 @@ fn restore_effects(
         undo.recovery.completed_through = Some(e.seq);
         // The next plan checkpoints this completion before its first mutation.
         // If killed first, replay recognizes the last action from its identities.
+        // A path left as it is (a changed kept copy) was not restored.
+        if undo.recovery.changed_preimages.contains(&e.seq) {
+            continue;
+        }
         summary.record(e);
         if verbose {
             undo.output
@@ -1575,7 +1746,7 @@ pub struct Apply<'a> {
     pub seal: Option<&'a Path>,
 }
 
-pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
+pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
     let Apply {
         home,
         folder,
@@ -1615,6 +1786,28 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
         );
     }
     let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
+    let resumed = if resuming {
+        Some(checkpoints::load(&backup_path)?)
+    } else {
+        None
+    };
+    let places = match &resumed {
+        Some(recovery) => recovery.places.clone(),
+        None if automatic => BTreeMap::new(),
+        None => relocate::places(home, root.as_raw_fd(), &r, &posts),
+    };
+    relocate::relocate(&mut r, &mut posts, &places);
+    if !places.is_empty() && !resuming {
+        output.line(format_args!(
+            "following {} path(s) the undo of an earlier command moved since",
+            places.len()
+        ));
+        if verbose {
+            for (from, to) in &places {
+                output.line(format_args!("{from}: now at {to}"));
+            }
+        }
+    }
     let observations: std::collections::BTreeMap<String, Option<State>> =
         journal::read_json_optional(&home.join("undo-posts.json"))?.unwrap_or_default();
     let mut conflicts = Vec::new();
@@ -1749,6 +1942,7 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
         libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         0,
     )?;
+    let mut changed_preimages = BTreeSet::new();
     for e in r.effects.iter().filter(|_| !resuming) {
         if r.outcomes.get(&e.seq) == Some(&false) {
             continue;
@@ -1768,7 +1962,23 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
                     || saved.st_mtime != expected.mtime
                     || saved.st_mtime_nsec != expected.mtime_ns)
             {
-                bail!("pre-image changed for {}; nothing restored", e.path);
+                // A kept copy is a hard link: another name of the file, or an
+                // undo repairing it in place, can change it. --force keeps it
+                // in the recovery folder and leaves this path as it is.
+                if automatic {
+                    bail!("pre-image changed for {}; nothing restored", e.path);
+                }
+                if !force {
+                    bail!(
+                        "pre-image changed for {}: its kept copy changed since the command; kept both versions. Run `saqta undo {id} --force` to undo the rest; the changed copy goes to the recovery folder",
+                        e.path
+                    );
+                }
+                output.line(format_args!(
+                    "{}: left as it is: its kept copy changed since; a copy of it goes to the recovery folder",
+                    e.path
+                ));
+                changed_preimages.insert(e.seq);
             }
         }
     }
@@ -1843,8 +2053,8 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
                         || before.same_inode(origin))
             })
     };
-    let recovery = if resuming {
-        checkpoints::load(&backup_path)?
+    let recovery = if let Some(recovery) = resumed {
+        recovery
     } else {
         let named: BTreeSet<_> = r
             .effects
@@ -1885,6 +2095,15 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
                 {
                     continue;
                 }
+                // --force: the name no longer holds the file an earlier
+                // restore put there, so it is not repaired. What is there
+                // stays, and this command's own paths get their versions.
+                if force && !current.same_inode(actual) {
+                    output.line(format_args!(
+                        "{name}: left as it is: it no longer holds the file an earlier undo restored there"
+                    ));
+                    continue;
+                }
                 bail!("paths changed: cannot verify alias {name}; kept both versions");
             }
         }
@@ -1918,6 +2137,8 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
                 .collect(),
             git_indexes: git_indexes.into_iter().collect(),
             orphans,
+            places,
+            changed_preimages,
             ..Recovery::default()
         }
     };

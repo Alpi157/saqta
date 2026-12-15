@@ -2022,6 +2022,282 @@ fn force_undo_of_a_cut_between_growth_and_delete_keeps_every_version() {
     ]);
 }
 
+/// Found by the nightly workflow: command 1 exchanges two folders, command 2
+/// grows a file in one of them, undo --force of command 1 moves the folders
+/// back. Undo of command 2 must follow the file to its folder's old name.
+#[test]
+fn undo_follows_a_grown_file_an_earlier_undo_moved_back() {
+    check_holds(vec![
+        Step::Agent(vec![op(8, 2, 1)]),
+        Step::Agent(vec![op(5, 8, 0)]),
+        Step::UndoForce(29),
+    ]);
+}
+
+/// Command 1 moves a folder, command 2 changes something in it, then both
+/// are undone with plain undo, command 1 first. The tree must be back as it
+/// started: command 2's undo follows the paths command 1's undo moved.
+fn undo_earlier_folder_move_first(label: &str, first: Vec<Op>, second: Vec<Op>) {
+    let (s, root) = capture_fixture(label);
+    seed(&root);
+    let start = tree_hash(&root);
+    let first = execute(&s, &root, vec![first]);
+    let second = execute(&s, &root, vec![second]);
+    assert_success(&undo(&s, first));
+    assert_success(&undo(&s, second));
+    assert_tree(&start, &root);
+}
+
+#[test]
+fn undo_follows_a_grown_file_after_plain_undo_of_a_folder_exchange() {
+    undo_earlier_folder_move_first("follow-grow-exchange", vec![op(8, 2, 1)], vec![op(5, 8, 0)]);
+}
+
+#[test]
+fn undo_follows_a_grown_file_after_undo_of_a_folder_rename() {
+    undo_earlier_folder_move_first("follow-grow-rename", vec![op(7, 2, 5)], vec![op(5, 16, 0)]);
+}
+
+#[test]
+fn undo_follows_a_truncated_file_after_undo_of_a_folder_exchange() {
+    undo_earlier_folder_move_first("follow-truncate", vec![op(8, 2, 1)], vec![op(4, 8, 0)]);
+}
+
+#[test]
+fn undo_follows_an_overwritten_file_after_undo_of_a_folder_rename() {
+    undo_earlier_folder_move_first(
+        "follow-overwrite",
+        vec![op(7, 2, 5)],
+        vec![op_with_data(1, 16, 0, b"new contents")],
+    );
+}
+
+/// The file an earlier undo moved was changed by hand since: undo refuses,
+/// and --force leaves it as it is. Every version stays.
+#[test]
+fn undo_does_not_follow_a_moved_file_changed_since() {
+    let (s, root) = capture_fixture("follow-changed");
+    seed(&root);
+    let first = execute(&s, &root, vec![vec![op(8, 2, 1)]]);
+    let second = execute(&s, &root, vec![vec![op(5, 8, 0)]]);
+    assert_success(&undo(&s, first));
+    let mut grown = fs::read(root.join("d2/f0")).unwrap();
+    grown.extend_from_slice(b"by hand");
+    fs::write(root.join("d2/f0"), &grown).unwrap();
+    let other = fs::read(root.join("d1/f0")).unwrap();
+    let changed = tree_hash(&root);
+    let o = undo(&s, second);
+    assert_eq!(o.status.code(), Some(125), "{o:?}");
+    assert_tree(&changed, &root);
+    assert_success(&run(s.saqta(&["undo", &second.to_string(), "--force"])));
+    assert_eq!(fs::read(root.join("d2/f0")).unwrap(), grown);
+    assert_eq!(fs::read(root.join("d1/f0")).unwrap(), other);
+}
+
+/// An undo that follows an earlier undo's moves, stopped after each step and
+/// resumed, ends where an uninterrupted one does.
+#[test]
+fn resumed_undo_keeps_following_an_earlier_undos_moves() {
+    for stop in 1..=4 {
+        let (s, root) = capture_fixture("follow-resume");
+        seed(&root);
+        let start = tree_hash(&root);
+        let first = execute(&s, &root, vec![vec![op(8, 0, 1)]]);
+        // Truncated then grown: once the growth is undone, the file no longer
+        // matches the command's post-state, so the next step must not look
+        // again for where it is.
+        let second = execute(&s, &root, vec![vec![op(4, 8, 0), op(5, 8, 0)]]);
+        assert_success(&undo(&s, first));
+        let mut command = s.saqta(&["undo", &second.to_string()]);
+        command.env("SAQTA_TEST_ABORT_AFTER", stop.to_string());
+        let o = run(command);
+        assert!(o.status.success() || o.status.code() == Some(86), "{o:?}");
+        if !o.status.success() {
+            assert_success(&run(s.saqta(&["undo", &second.to_string(), "--resume"])));
+        }
+        assert_tree(&start, &root);
+    }
+}
+
+/// Found by a local 2,000-case run: a precious file is deleted (held), then
+/// hard-linked, edited by hand, and its link truncated with another delete.
+#[test]
+fn holds_around_a_hard_link_of_a_precious_file_keep_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 10, 0)]),
+        Step::Agent(vec![op(12, 10, 17)]),
+        Step::Hand(10, vec![]),
+        Step::Agent(vec![op(4, 17, 0), op(9, 6, 0)]),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a folder and a file are exchanged, then
+/// the folder's new name and the file's folder; undo --force of one of them.
+#[test]
+fn force_undo_of_exchanges_between_a_folder_and_a_file_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(8, 4, 6)]),
+        Step::Agent(vec![op(8, 0, 4)]),
+        Step::UndoForce(70),
+    ]);
+}
+
+/// Found by a local 2,000-case run: like the case above, then command 3
+/// truncates the file that the exchange left in the folder's place. Undo
+/// --force of command 2 leaves a folder where the file was; undo of command
+/// 3 must not take that folder for another name of the file.
+#[test]
+fn force_undo_does_not_take_a_folder_for_another_name_of_a_file() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(8, 4, 6)]),
+        Step::Agent(vec![op(8, 0, 4), op(4, 0, 0)]),
+        Step::UndoForce(70),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a file grows, another grows and is
+/// renamed over it; undo --force of one command, then the rest.
+#[test]
+fn force_undo_of_a_grown_file_renamed_over_a_grown_file_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 9, 0)]),
+        Step::Agent(vec![op(5, 16, 0), op(7, 16, 9)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::UndoForce(17),
+    ]);
+}
+
+/// Found by a local 2,000-case run: files exchanged, a hand edit, then a
+/// growth, a folder exchanged with a file and a delete in one command.
+#[test]
+fn force_undo_of_a_folder_exchanged_with_an_exchanged_file_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(8, 12, 13)]),
+        Step::Hand(15, vec![0]),
+        Step::Agent(vec![op(5, 14, 0), op(8, 4, 12), op(9, 13, 0)]),
+        Step::UndoForce(103),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a delete, a hard link to the deleted
+/// name and a truncate through it, then the link's source is deleted.
+#[test]
+fn force_undo_of_a_truncated_hard_link_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 13, 0), op(12, 11, 13), op(4, 13, 0)]),
+        Step::Agent(vec![op(9, 11, 0)]),
+        Step::UndoForce(55),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a file grows in two commands and is
+/// deleted; undo --force of one of them first.
+#[test]
+fn force_undo_of_a_file_grown_twice_then_deleted_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 16, 0)]),
+        Step::Agent(vec![op(5, 16, 0)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(9, 16, 0)]),
+        Step::UndoForce(13),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a hard link onto a deleted name, then a
+/// growth and deletes of both names.
+#[test]
+fn undo_of_deletes_of_both_names_of_a_grown_hard_link_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 14, 0), op(12, 8, 14)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(5, 8, 0), op(9, 14, 0), op(9, 8, 0)]),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a file is cut, then another folder's
+/// file grows and the two folders are exchanged; undo --force of one of
+/// them, then the rest.
+#[test]
+fn force_undo_of_a_cut_file_whose_folder_was_exchanged_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(4, 7, 0)]),
+        Step::Agent(vec![op(9, 0, 0), op(5, 13, 0), op(8, 3, 0)]),
+        Step::UndoForce(55),
+    ]);
+}
+
+/// Found while fixing the case above: command 2's undo rewrites the file
+/// command 1 grew back to command 1's result, in place. That file still
+/// holds command 1's prefix, so undo of command 1 uses it.
+#[test]
+fn undo_uses_a_grown_file_a_later_commands_undo_rewrote() {
+    check_sequence(
+        vec![
+            op(5, 11, 0),
+            op(8, 2, 3),
+            op(0, 0, 0),
+            op(0, 0, 0),
+            op(8, 1, 2),
+            op(1, 10, 0),
+        ],
+        2,
+    );
+}
+
+/// Found by a local 2,000-case run: a file grows and its folder is
+/// exchanged with a file in another folder, then that folder is exchanged
+/// too; undo --force of one of them, then the rest.
+#[test]
+fn force_undo_of_a_grown_file_exchanged_into_another_folder_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 6, 0), op(8, 0, 12)]),
+        Step::Agent(vec![op(8, 3, 0)]),
+        Step::UndoForce(73),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a folder is exchanged with a file, the
+/// file at the folder's old place grows and a name below it is deleted;
+/// undo --force of one command, then the rest.
+#[test]
+fn undo_after_a_folder_was_exchanged_with_a_grown_file_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(9, 0, 0)]),
+        Step::Agent(vec![op(9, 7, 0), op(8, 0, 10)]),
+        Step::Agent(vec![op(5, 10, 0), op(9, 6, 0)]),
+        Step::UndoForce(57),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a file grows and its folder is
+/// exchanged with a file, that file is exchanged with another folder, and
+/// a file there is replaced by hand.
+#[test]
+fn undo_of_a_grown_file_moved_twice_then_a_hand_edit_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 16, 0), op(8, 5, 9)]),
+        Step::Agent(vec![op(8, 2, 9)]),
+        Step::Hand(10, Vec::new()),
+    ]);
+}
+
+/// Found by a local 2,000-case run: a file grows in two commands, is
+/// overwritten and deleted; undo --force of one of them, then the rest.
+#[test]
+fn force_undo_of_a_file_grown_twice_overwritten_and_deleted_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 12, 0)]),
+        Step::Agent(vec![op(5, 12, 0), op(1, 12, 0), op(9, 13, 0)]),
+        Step::Agent(vec![op(9, 12, 0)]),
+        Step::UndoForce(52),
+    ]);
+}
+
 static HOLDS_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static AGENT_COMMANDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RULES_CASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
