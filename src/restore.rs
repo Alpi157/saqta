@@ -394,12 +394,6 @@ impl Undo {
         }
         Ok(())
     }
-    /// Where the original prefix of a file that grew in command `id` is,
-    /// when the file at its name no longer has it. The first later command
-    /// not undone that recorded the same file decides (an undone one only
-    /// lends its kept copy): if it kept a copy of the file
-    /// exactly as `id` left it, that copy's first bytes are the original.
-    /// If it changed the file some other way, undo that command first.
     /// --force, and a folder above `p` is gone or is now a file: a later
     /// change moved it. Move a blocking file aside like any newer version,
     /// then make the missing folders with the mode of the nearest folder
@@ -443,6 +437,12 @@ impl Undo {
         }
         Ok(())
     }
+    /// Where the original prefix of a file that grew in command `id` is,
+    /// when the file at its name no longer has it. The first later command
+    /// not undone that recorded the same file decides (an undone one only
+    /// lends its kept copy): if it kept a copy of the file
+    /// exactly as `id` left it, that copy's first bytes are the original.
+    /// If it changed the file some other way, undo that command first.
     fn later_prefix(&self, id: u64, start_ns: u64, before: &State) -> Prefix {
         let unchanged = |a: &State, b: &State| {
             a.mode == b.mode && a.size == b.size && a.mtime == b.mtime && a.mtime_ns == b.mtime_ns
