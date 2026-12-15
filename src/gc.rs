@@ -2,7 +2,9 @@
 use crate::{
     journal::{self, Meta},
     output::Progress,
-    paths, sys,
+    paths,
+    rules::Policy,
+    sys,
 };
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -14,44 +16,11 @@ use std::{
     process::{Command, Stdio},
 };
 const DAY: u64 = 86_400_000_000_000;
-const COMPONENTS: &[&str] = &[
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".cache",
-    ".pytest_cache",
-];
-pub fn regenerable(p: &Path) -> bool {
-    p.components()
-        .any(|c| COMPONENTS.iter().any(|name| c.as_os_str() == *name))
-}
-fn cached(p: &Path, temp_root: &Path) -> bool {
-    if p.starts_with(temp_root) || regenerable(p) {
-        return true;
-    }
-    p.ancestors().skip(1).any(cache_marker)
-}
-pub fn cache_marker(dir: &Path) -> bool {
-    use std::io::Read;
-    let signature = b"Signature: 8a477f597d28d172789f06886806bc55";
-    let Ok(name) = std::ffi::CString::new(dir.join("CACHEDIR.TAG").as_os_str().as_encoded_bytes())
-    else {
-        return false;
-    };
-    let Ok(fd) = sys::open_at(
-        libc::AT_FDCWD,
-        &name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        0,
-    ) else {
-        return false;
-    };
-    let mut bytes = [0; 43];
-    std::fs::File::from(fd).read_exact(&mut bytes).is_ok() && bytes == *signature
+/// Whether a kept copy is regenerable: capture's own verdict, or the shared
+/// definition for the project the command ran in (journals from before the
+/// verdict was recorded, and commands run with rules off).
+fn cached(e: &journal::Effect, p: &Path, policy: &Policy) -> bool {
+    e.note.regenerable || policy.regenerable(p)
 }
 pub fn quantity(s: &str, age: bool) -> Result<u64> {
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -119,6 +88,8 @@ struct Report {
     after_bytes: u64,
     collections: Vec<Collection>,
     deferred: Option<String>,
+    /// Commands kept because a retained pre-image changed.
+    kept: Option<String>,
 }
 struct Candidate {
     meta: Meta,
@@ -166,14 +137,12 @@ fn qpath(home: &Path, id: u64) -> PathBuf {
 pub fn expired(folder: &Path) -> Result<BTreeSet<String>> {
     Ok(journal::read_json_optional(&folder.join("expired.json"))?.unwrap_or_default())
 }
-fn collect_content(home: &Path, c: &Candidate, dry: bool, temp_root: &Path) -> Result<Collection> {
+fn collect_content(home: &Path, c: &Candidate, dry: bool) -> Result<Collection> {
     let effects = journal::read_effects(&c.folder)?;
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let (policy, _) = Policy::load(&journal::path(&c.meta.cwd)?);
+    let mut groups: BTreeMap<String, Vec<&journal::Effect>> = BTreeMap::new();
     for e in effects.iter().filter(|e| !e.quarantine.is_empty()) {
-        groups
-            .entry(e.quarantine.clone())
-            .or_default()
-            .push(e.path.clone());
+        groups.entry(e.quarantine.clone()).or_default().push(e);
     }
     let tagged: Vec<_> = effects
         .iter()
@@ -182,7 +151,7 @@ fn collect_content(home: &Path, c: &Candidate, dry: bool, temp_root: &Path) -> R
             let p = journal::path(&e.path).ok()?;
             (p.file_name() == Some(std::ffi::OsStr::new("CACHEDIR.TAG"))
                 && fs::read(qpath(home, c.meta.id).join(&e.quarantine))
-                    .is_ok_and(|b| b.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")))
+                    .is_ok_and(|b| crate::regenerable::cache_signature(&b)))
             .then(|| p.parent().map(Path::to_owned))
             .flatten()
         })
@@ -191,11 +160,11 @@ fn collect_content(home: &Path, c: &Candidate, dry: bool, temp_root: &Path) -> R
     let mut paths = Vec::new();
     let mut bytes = 0;
     let mut remove = Vec::new();
-    for (q, names) in groups {
+    for (q, refs) in groups {
         if expired.contains(&q)
-            || !names.iter().all(|s| {
-                journal::path(s).is_ok_and(|p| {
-                    cached(&p, temp_root) || tagged.iter().any(|dir| p.starts_with(dir))
+            || !refs.iter().all(|e| {
+                journal::path(&e.path).is_ok_and(|p| {
+                    cached(e, &p, &policy) || tagged.iter().any(|dir| p.starts_with(dir))
                 })
             })
         {
@@ -211,7 +180,7 @@ fn collect_content(home: &Path, c: &Candidate, dry: bool, temp_root: &Path) -> R
                 continue;
             }
             bytes += m.len();
-            paths.extend(names);
+            paths.extend(refs.iter().map(|e| e.path.clone()));
             expired.insert(q);
             remove.push(path);
         }
@@ -332,7 +301,33 @@ fn collect_whole(home: &Path, c: &Candidate, dry: bool, kind: &'static str) -> R
         bytes,
     })
 }
-fn validate_preimages(home: &Path, rows: &[Candidate]) -> Result<()> {
+/// Commands whose kept copies no longer match their records, and every
+/// command that keeps a copy of the same inode. gc keeps the whole group until
+/// all of it reaches the whole-command age (docs/decisions/0041).
+#[derive(Default)]
+struct Changed {
+    commands: BTreeSet<u64>,
+    reasons: Vec<String>,
+}
+
+impl Changed {
+    fn message(&self) -> Option<String> {
+        if self.commands.is_empty() {
+            return None;
+        }
+        let ids: Vec<_> = self.commands.iter().map(u64::to_string).collect();
+        Some(format!(
+            "kept commands {} because a retained pre-image changed ({}); they go together at the normal age, or undo newer commands first",
+            ids.join(", "),
+            self.reasons.join("; ")
+        ))
+    }
+}
+
+fn validate_preimages(home: &Path, rows: &[Candidate]) -> Result<Changed> {
+    let mut changed = Changed::default();
+    let mut owners: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
+    let mut stale_inodes = BTreeSet::new();
     for c in rows {
         if !c.folder.join("end").exists()
             || c.folder.join("undone").exists()
@@ -349,27 +344,43 @@ fn validate_preimages(home: &Path, rows: &[Candidate]) -> Result<()> {
             {
                 continue;
             }
-            let saved = journal::state(&qpath(home, c.meta.id).join(&e.quarantine))?;
-            let saved = saved.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "missing pre-image in command {}; kept the store unchanged for recovery",
-                    c.meta.id
-                )
-            })?;
+            let Some(saved) = journal::state(&qpath(home, c.meta.id).join(&e.quarantine))? else {
+                if changed.commands.insert(c.meta.id) {
+                    changed
+                        .reasons
+                        .push(format!("missing pre-image in command {}", c.meta.id));
+                }
+                continue;
+            };
+            // A copy is linked to the file it came from by the recorded
+            // identity, a hard link by its own inode as well.
+            let identities: Vec<_> = std::iter::once((saved.dev, saved.ino))
+                .chain(e.note.before.as_ref().map(|b| (b.dev, b.ino)))
+                .collect();
+            for identity in &identities {
+                owners.entry(*identity).or_default().insert(c.meta.id);
+            }
             if let Some(expected) = e.note.before
                 && (saved.mode != expected.mode
                     || saved.size != expected.size
                     || saved.mtime != expected.mtime
                     || saved.mtime_ns != expected.mtime_ns)
             {
-                bail!(
-                    "pre-image changed in command {}; kept the store unchanged so another command's retained copy is not collected; undo newer commands first",
-                    c.meta.id
-                );
+                stale_inodes.extend(identities);
+                if changed.commands.insert(c.meta.id) {
+                    changed
+                        .reasons
+                        .push(format!("pre-image changed in command {}", c.meta.id));
+                }
             }
         }
     }
-    Ok(())
+    for inode in stale_inodes {
+        changed
+            .commands
+            .extend(owners.get(&inode).into_iter().flatten());
+    }
+    Ok(changed)
 }
 fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
     let rows = candidates(home)?;
@@ -385,12 +396,13 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
             deferred: Some(
                 "undo in progress; collection deferred to keep shared inode handles".into(),
             ),
+            kept: None,
         });
     }
     if !dry {
         remove_tombstones(home)?;
     }
-    validate_preimages(home, &rows)?;
+    let changed = validate_preimages(home, &rows)?;
     let newest = rows.iter().rev().take(3).map(|c| c.meta.id).collect();
     let before = store_size(home)?;
     let now = journal::now();
@@ -414,10 +426,20 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         }
         eligible.push(c);
     }
-    let temp_root = paths::temp_root();
+    let old = |c: &Candidate| now.saturating_sub(c.meta.start_ns) > age;
+    // The changed group goes only as a whole, once all of it is old enough.
+    let group_ages_out = changed.commands.iter().all(|id| {
+        eligible
+            .iter()
+            .any(|c: &&Candidate| c.meta.id == *id && old(c))
+    });
+    let held_back = |c: &Candidate| changed.commands.contains(&c.meta.id);
     for c in &eligible {
+        if held_back(c) {
+            continue;
+        }
         if now.saturating_sub(c.meta.start_ns) > DAY {
-            let item = collect_content(home, c, dry, &temp_root)?;
+            let item = collect_content(home, c, dry)?;
             if !item.paths.is_empty() {
                 collections.push(item);
             }
@@ -429,7 +451,7 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         .collect();
     let mut removed = BTreeSet::new();
     for c in &eligible {
-        if now.saturating_sub(c.meta.start_ns) > age {
+        if old(c) && (!held_back(c) || group_ages_out) {
             let mut item = collect_whole(home, c, dry, "age")?;
             if dry {
                 item.bytes = item
@@ -449,7 +471,7 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         if after <= max {
             break;
         }
-        if removed.contains(&c.meta.id) {
+        if removed.contains(&c.meta.id) || held_back(c) {
             continue;
         }
         let mut item = collect_whole(home, c, dry, "size")?;
@@ -472,6 +494,11 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         after_bytes: after,
         collections,
         deferred: None,
+        kept: if group_ages_out && !changed.commands.is_empty() {
+            None
+        } else {
+            changed.message()
+        },
     })
 }
 pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
@@ -493,28 +520,27 @@ pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
         // Record it, so its journal ends and its unused copy goes.
         crate::claude::calls::close_gone(&home, None);
     }
-    let report = match collect(&home, dry, age, max) {
-        Ok(report) => report,
-        Err(e) => {
-            if !dry {
-                let _ = journal::json_write(&home.join("last-gc-error"), &format!("{e:#}"));
-            }
-            return Err(e);
+    let report = if dry {
+        collect(&home, dry, age, max)?
+    } else {
+        let result = collect(&home, dry, age, max);
+        let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        let report = finish(&home, result);
+        rotate(&home);
+        match report {
+            Some(report) => report,
+            None => bail!("{}", error.unwrap_or_default()),
         }
     };
-    if !dry {
-        let _ = fs::remove_file(home.join("last-gc-error"));
-    }
-    if !dry {
-        journal::json_write(&home.join("last-gc"), &journal::now())?;
-        journal::json_write(&home.join("gc-attempt"), &journal::now())?;
-    }
     let mut out = Progress::new(io::stdout());
     if json {
         out.line(format_args!("{}", serde_json::to_string_pretty(&report)?));
     } else {
         if let Some(reason) = &report.deferred {
             out.line(format_args!("{reason}"));
+        }
+        if let Some(kept) = &report.kept {
+            out.line(format_args!("{kept}"));
         }
         for c in &report.collections {
             out.line(format_args!(
@@ -534,6 +560,8 @@ pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
     }
     Ok(0)
 }
+/// After `log`, `show`, `status` or `undo`: start the daily collection when
+/// it is due.
 pub fn maybe_gc() {
     if crate::exec::is_supervised() {
         return;
@@ -541,38 +569,146 @@ pub fn maybe_gc() {
     let Ok(home) = paths::home() else {
         return;
     };
-    let last = fs::read(home.join("gc-attempt"))
-        .ok()
-        .and_then(|b| journal::parse_json::<u64>(&home.join("gc-attempt"), &b).ok())
-        .unwrap_or(0);
-    if journal::now().saturating_sub(last) < DAY {
+    if reserve_day(&home) {
+        spawn_collector(true);
+    }
+}
+
+/// After a supervised command ends, in the wrapper (docs/decisions/0039):
+/// start a detached collector for the daily collection or a temp rotation.
+/// When neither is due this costs one stat and one small read.
+pub fn after_command() {
+    if crate::exec::is_supervised() {
         return;
     }
-    let Ok(lock) = journal::private_file(&home.join("gc.lock")) else {
+    let Ok(home) = paths::home_location() else {
         return;
     };
-    if sys::flock_exclusive(lock.as_raw_fd(), true).is_err() {
-        return;
+    let rotate = crate::rotation::pending(&home);
+    let daily = reserve_day(&home);
+    if rotate || daily {
+        spawn_collector(daily);
     }
-    let last = fs::read(home.join("gc-attempt"))
+}
+
+fn attempted(home: &Path) -> u64 {
+    fs::read(home.join("gc-attempt"))
         .ok()
         .and_then(|b| journal::parse_json::<u64>(&home.join("gc-attempt"), &b).ok())
-        .unwrap_or(0);
-    if journal::now().saturating_sub(last) < DAY {
-        return;
+        .unwrap_or(0)
+}
+
+/// Reserve today's collection under the collector lock. True when this
+/// caller should start it.
+fn reserve_day(home: &Path) -> bool {
+    if journal::now().saturating_sub(attempted(home)) < DAY {
+        return false;
+    }
+    let Ok(lock) = journal::private_file(&home.join("gc.lock")) else {
+        return false;
+    };
+    if sys::flock_exclusive(lock.as_raw_fd(), true).is_err() {
+        return false;
+    }
+    if journal::now().saturating_sub(attempted(home)) < DAY {
+        return false;
     }
     // Reserve the day before spawning. This is bounded work on the interactive path.
-    if journal::json_write(&home.join("gc-attempt"), &journal::now()).is_err() {
+    journal::json_write(&home.join("gc-attempt"), &journal::now()).is_ok()
+}
+
+/// A collector in its own process group, with no standard streams of the
+/// caller, so a signal to the agent command's group doesn't reach it and it
+/// holds no pipe the agent waits on. Killing it is safe: expiry is durable
+/// before any unlink.
+fn spawn_collector(daily: bool) {
+    use std::os::unix::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else {
         return;
+    };
+    let mut command = Command::new(exe);
+    command.args(["gc", "--auto"]);
+    if daily {
+        command.arg("--daily");
     }
-    drop(lock);
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe)
-            .arg("gc")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    let _ = command
+        .env_remove("SAQTA_SUPERVISED")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+}
+
+/// `saqta gc --auto`: the detached collector. It runs the daily collection
+/// when `daily` (already reserved), then a temp rotation when one is pending.
+pub fn auto(daily: bool) -> Result<i32> {
+    if crate::exec::is_supervised() {
+        return Ok(0);
+    }
+    // The wrapper blocks SIGTERM and SIGHUP, and the mask survives exec. The
+    // collector takes signals normally: its own process group keeps it out of
+    // the agent command's.
+    sys::clear_mask();
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("SAQTA_TEST_GC_DELAY_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    let home = paths::home()?;
+    let lock = journal::private_file(&home.join("gc.lock"))?;
+    // Wait for a running collector: the work it leaves is still due.
+    sys::flock_exclusive(lock.as_raw_fd(), false)?;
+    if daily {
+        crate::claude::calls::close_gone(&home, None);
+        finish(&home, collect(&home, false, 7 * DAY, 5_000_000_000));
+        rotate(&home);
+    }
+    // Commands that marked the store while this one waited or swept.
+    for _ in 0..3 {
+        if !crate::rotation::pending(&home) {
+            break;
+        }
+        rotate(&home);
+    }
+    Ok(0)
+}
+
+/// Record a collection's outcome where `status` reads it.
+fn finish(home: &Path, result: Result<Report>) -> Option<Report> {
+    match result {
+        Ok(report) => {
+            // A kept group is reported until it ages out, like an error.
+            match &report.kept {
+                Some(kept) => {
+                    let _ = journal::json_write(&home.join("last-gc-error"), kept);
+                }
+                None => {
+                    let _ = fs::remove_file(home.join("last-gc-error"));
+                }
+            }
+            let _ = journal::json_write(&home.join("last-gc"), &journal::now());
+            let _ = journal::json_write(&home.join("gc-attempt"), &journal::now());
+            Some(report)
+        }
+        Err(e) => {
+            let _ = journal::json_write(&home.join("last-gc-error"), &format!("{e:#}"));
+            None
+        }
+    }
+}
+
+/// Temp rotation, with its last error kept for `status`.
+fn rotate(home: &Path) {
+    match crate::rotation::sweep(home) {
+        Ok(_) => {
+            let _ = fs::remove_file(home.join("last-rotation-error"));
+        }
+        Err(e) => {
+            let _ = journal::json_write(&home.join("last-rotation-error"), &format!("{e:#}"));
+        }
     }
 }
 pub fn status(home: &Path) -> Result<()> {
@@ -586,6 +722,9 @@ pub fn status(home: &Path) -> Result<()> {
     println!("store size: {} bytes; last gc: {last}", store_size(home)?);
     if let Some(error) = journal::read_json_optional::<String>(&home.join("last-gc-error"))? {
         println!("last gc kept retained versions: {error}");
+    }
+    if let Some(error) = journal::read_json_optional::<String>(&home.join("last-rotation-error"))? {
+        println!("last temp rotation stopped: {error}");
     }
     Ok(())
 }

@@ -350,6 +350,9 @@ pub struct Capture {
     pending: HashMap<u32, Pending>,
     unresolved: HashMap<u32, (Attempt, MissingParent)>,
     linked: BTreeMap<String, State>,
+    temp_root: PathBuf,
+    /// This command created or kept something under the temp root.
+    temp_marked: bool,
 }
 impl Capture {
     pub fn new(journal: Journal) -> io::Result<Self> {
@@ -391,7 +394,25 @@ impl Capture {
             pending: HashMap::new(),
             unresolved: HashMap::new(),
             linked: BTreeMap::new(),
+            temp_root: crate::paths::temp_root(),
+            temp_marked: false,
         })
+    }
+    /// Mark the command and the store for temp rotation
+    /// (docs/decisions/0040). Best effort: without the marks, the copies keep
+    /// the one-day retention.
+    fn note_temp(&mut self, effects: &[Effect]) {
+        if self.temp_marked {
+            return;
+        }
+        let touches = effects.iter().any(|e| {
+            (e.op == "create" || !e.quarantine.is_empty())
+                && journal::path(&e.path).is_ok_and(|p| p.starts_with(&self.temp_root))
+        });
+        if touches {
+            self.temp_marked = true;
+            crate::rotation::mark(&self.journal.home, &self.journal.folder);
+        }
     }
     pub fn needs_rule_evaluation(&self, after: u64) -> bool {
         self.last_rule_candidate > after || self.tripped()
@@ -1032,6 +1053,7 @@ impl Capture {
                 }
             }
         }
+        self.note_temp(&effects);
         let mut destruction = Vec::new();
         let mut last_candidate = None;
         let mut git_lock = None;
@@ -1049,7 +1071,9 @@ impl Capture {
                 }
                 let path = journal::path(&e.path)?;
                 if path.file_name().is_some_and(|n| n == "CACHEDIR.TAG")
-                    && let Some(parent) = path.parent().filter(|p| crate::gc::cache_marker(p))
+                    && let Some(parent) = path
+                        .parent()
+                        .filter(|p| crate::regenerable::cache_marker(p))
                 {
                     self.cache_roots.insert(parent.to_owned());
                 }

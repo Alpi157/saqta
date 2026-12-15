@@ -14,7 +14,9 @@ mod install;
 mod journal;
 mod output;
 mod paths;
+mod regenerable;
 mod restore;
+mod rotation;
 mod rules;
 mod supervisor;
 mod sys;
@@ -229,6 +231,19 @@ fn main() {
                     clap::Arg::new("json")
                         .long("json")
                         .action(clap::ArgAction::SetTrue),
+                )
+                .arg(
+                    clap::Arg::new("auto")
+                        .long("auto")
+                        .hide(true)
+                        .action(clap::ArgAction::SetTrue),
+                )
+                .arg(
+                    clap::Arg::new("daily")
+                        .long("daily")
+                        .hide(true)
+                        .requires("auto")
+                        .action(clap::ArgAction::SetTrue),
                 ),
         );
     let cli = ["init", "uninstall"].into_iter().fold(cli, |cli, name| {
@@ -265,6 +280,7 @@ fn main() {
     let m = cli.get_matches();
     let result = match m.subcommand() {
         Some(("status", _)) => codex::status(),
+        Some(("gc", m)) if m.get_flag("auto") => gc::auto(m.get_flag("daily")),
         Some(("gc", m)) => gc::run(
             m.get_flag("dry-run"),
             m.get_one::<String>("older-than")

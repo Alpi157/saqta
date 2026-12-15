@@ -896,10 +896,15 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
     };
     complete_pins(&folder, &mut effects)?;
     let expired = crate::gc::expired(&folder)?;
+    let early = crate::rotation::early(&folder)?;
     for e in &mut effects {
         if expired.contains(&e.quarantine) {
             e.op = "expired".into();
-            e.note.message = "expired (collected by gc)".into();
+            e.note.message = if early.contains(&e.quarantine) {
+                "expired early (temp rotation)".into()
+            } else {
+                "expired (collected by gc)".into()
+            };
         }
     }
     let end: Option<End> = read_json_optional(&folder.join("end"))?;
@@ -1052,6 +1057,7 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
         "undone",
         "error",
         "expired.json",
+        "expired-early.json",
         "tail-recovery.json",
         "inode-pins.json",
         "claude-call.json",

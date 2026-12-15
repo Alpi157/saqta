@@ -1,5 +1,5 @@
 //! Policy, circuit-breaker accounting and bounded agent messages.
-use crate::{gc, journal, paths};
+use crate::{journal, paths, regenerable::Regenerable};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -94,7 +94,7 @@ pub fn release_without_terminal() -> io::Result<bool> {
 pub struct Policy {
     pub project: PathBuf,
     pub user_home: Option<PathBuf>,
-    temp_root: PathBuf,
+    regenerable: Regenerable,
     max_files: usize,
     max_bytes: u64,
     max_irreplaceable: usize,
@@ -111,8 +111,8 @@ impl Policy {
             .to_owned();
         let mut policy = Self {
             project,
-            user_home,
-            temp_root: paths::temp_root(),
+            user_home: user_home.clone(),
+            regenerable: Regenerable::load(user_home.clone()),
             max_files: 200,
             max_bytes: 1_000_000_000,
             max_irreplaceable: 20,
@@ -167,16 +167,9 @@ impl Policy {
             .unwrap_or(path)
     }
 
+    /// The shared definition in src/regenerable.rs, for this project.
     pub fn regenerable(&self, path: &Path) -> bool {
-        let local = self.relative(path);
-        path.starts_with(&self.temp_root)
-            || gc::regenerable(local)
-            || path.file_name().is_some_and(|p| p == "CACHEDIR.TAG")
-            || path
-                .ancestors()
-                .skip(1)
-                .take(local.components().count())
-                .any(gc::cache_marker)
+        self.regenerable.contains(path, &self.project)
     }
 
     pub fn precious(&self, path: &Path) -> bool {
