@@ -38,11 +38,43 @@ Plain `git stash` preserves tracked changes. `git stash -u` also preserves
 untracked changes.
 
 Regenerable paths include `node_modules`, `target`, `dist`, `build`, `.venv`,
-`venv`, `__pycache__`, `.cache`, `.pytest_cache`, directories marked by a
-valid `CACHEDIR.TAG`, and paths under the resolved system `/tmp` directory.
-Saqta keeps their pre-images for manual undo and collects eligible pre-images
-in the first GC pass. These paths are exempt from R1 through R6. When `/tmp`
-is on tmpfs, capture skips it like any other tmpfs, so it holds no pre-images.
+`venv`, `__pycache__`, `.cache`, `.pytest_cache` below the project root (or
+below the home folder outside the project), directories marked by a valid
+`CACHEDIR.TAG`, `$XDG_CACHE_HOME`, and paths under the resolved system `/tmp`
+directory. Tool state under the home folder is regenerable too, matched by
+whole path components from the home folder down:
+
+| Path under `~` | Why |
+| --- | --- |
+| `.npm` | npm's cache, debug logs (`_logs`), `_npx` and update-notifier stamp |
+| `.pnpm-store`, `.local/share/pnpm/store` | pnpm's content-addressable store |
+| `.yarn/berry/cache` | Yarn Berry's global cache |
+| `.cargo/registry`, `.cargo/git` | crates and git checkouts Cargo downloads |
+| `.rustup/toolchains`, `downloads`, `tmp`, `update-hashes` | toolchains rustup reinstalls |
+| `.local/share/uv/python` | Pythons uv installs on demand |
+| `.bun/install/cache` | Bun's package cache |
+| `go/pkg/mod` | Go's module cache |
+| `.gradle/caches`, `.gradle/wrapper/dists`, `.gradle/daemon`, `.m2/repository` | Gradle and Maven downloads and daemon logs |
+| `.node-gyp` | Node headers node-gyp downloads |
+
+Dogfooding found `~/.npm/_logs` and the npm notifier stamp printing "kept N
+edited files" after most npm commands. Folders of installed tools stay the
+person's, even with a `node_modules` inside: `.cargo/bin`, `.local/bin`,
+PNPM_HOME (`.local/share/pnpm` outside `store`), uv tools, `.npm-global`,
+`.bun/bin` and `go/bin`. So do `~/.npmrc`, `.cargo/config.toml`, dotfiles
+such as `.bashrc` and `.gitconfig`, `.ssh` and `.config/<app>`. `~/.claude`,
+`~/.codex` and Saqta's own store and config are never regenerable. See
+[0038](decisions/0038-tool-state-is-regenerable.md).
+
+Saqta keeps regenerable pre-images for manual undo and collects them in the
+first GC pass. These paths are exempt from R1 through R7 and the kept notice.
+When `/tmp` is on tmpfs, capture skips it like any other tmpfs, so it holds no
+pre-images. Under a disk-backed `/tmp`, copies of files that an earlier agent
+command created there expire early, after a later command touches the temp
+root, so a pytest-style rotation keeps about two runs. `saqta show` and undo
+list them as `expired early (temp rotation)`. Files moved into `/tmp`, files a
+person's own command made, and files whose creation Saqta never saw keep the
+one-day pass. See [0040](decisions/0040-temp-rotation.md).
 `/var/tmp` and `$TMPDIR` follow the ordinary path rules. Irreplaceable home folders include
 Documents, Desktop, Downloads, Pictures,
 Music, Videos, Dropbox, OneDrive, and Google Drive. On WSL they also include

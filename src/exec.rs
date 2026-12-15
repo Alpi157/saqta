@@ -311,6 +311,9 @@ pub fn supervise(launch: Launch) -> Result<i32> {
     if detached == 0 {
         sys::wait(s, true);
     }
+    if st >= 0 {
+        crate::gc::after_command();
+    }
     if st < 0 {
         let _ = sys::action(libc::SIGINT, Some(&original_int));
         let _ = sys::action(libc::SIGQUIT, Some(&original_quit));

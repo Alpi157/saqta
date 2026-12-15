@@ -40,8 +40,15 @@ and byte totals. Durations accept s, m, h, d and w; sizes accept decimal KB, MB
 and GB or binary KiB, MiB and GiB. Store size counts logical bytes in retained
 commands and versions, once per inode. Protected entries can exceed the limit.
 Undo labels collected paths as `expired (collected by gc)` and restores the rest.
-Log, show, status and undo can schedule GC after output, at most once per day.
-`saqta status` shows retained size and the last successful GC.
+Log, show, status and undo, and every supervised command when it ends, can
+start GC in the background, at most once per day, so collection runs while an
+agent works even if nobody uses the CLI. After a command that created or kept
+files under a disk-backed `/tmp`, the same background collector expires copies
+of temp files that earlier agent commands created (see
+[temp rotation](docs/decisions/0040-temp-rotation.md)). A retained pre-image
+whose metadata changed keeps only its own commands until they reach the age
+limit. `saqta status` shows retained size, the last successful GC and any
+commands it kept.
 
 The default store is `$XDG_DATA_HOME/saqta` or `$HOME/.local/share/saqta`. `SAQTA_HOME` overrides it. `SAQTA_MAX_COPY` limits individual copies in bytes, defaulting to 256 MiB. Hard-linked captures have no size limit. The journal reports uncaptured changes that could need undo as `not protected`. Saqta skips kernel and volatile filesystems, including tmpfs. When system `/tmp` is on a disk filesystem, its files are captured and classified as regenerable. A tmpfs `/tmp` is skipped like any other tmpfs. Append opens are captured too.
 

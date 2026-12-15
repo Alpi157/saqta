@@ -1916,3 +1916,59 @@ fn a_gap_in_the_agents_history_leaves_the_change_the_persons() {
     assert_eq!(o.status.code(), Some(77), "{}", err(&o));
     assert_eq!(read(&p, "src/app.ts"), "committed\nagent\n");
 }
+
+/// Shaped like dogfood command 241: npm deletes its old debug logs and
+/// rewrites its update-notifier stamp in the home folder, and the build
+/// rewrites ignored outputs in the project. None of it is the person's work.
+#[test]
+fn npm_log_rotation_in_home_prints_no_kept_notice() {
+    let (s, p) = fixture("rules-npm-noise");
+    repo(&s, &p);
+    let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+    fs::create_dir_all(home.join(".npm/_logs")).unwrap();
+    for n in 1..=3 {
+        fs::write(
+            home.join(format!(".npm/_logs/2026-12-0{n}T06_02_42_961Z-debug-0.log")),
+            format!("{n} verbose cli\n"),
+        )
+        .unwrap();
+    }
+    fs::write(home.join(".npm/_update-notifier-last-checked"), "1\n").unwrap();
+    fs::write(p.join(".gitignore"), ".env\n*.db\nout/\n").unwrap();
+    git(&s, &p, &["add", ".gitignore"]);
+    git(&s, &p, &["commit", "-qm", "ignore out"]);
+    fs::create_dir(p.join("out")).unwrap();
+    fs::write(p.join("out/report.json"), "{\"old\":true}\n").unwrap();
+    let o = script(
+        &s,
+        &p,
+        "rm \"$HOME\"/.npm/_logs/*-debug-0.log && printf 'new\\n' > \"$HOME\"/.npm/_logs/2026-12-15T05_22_24_700Z-debug-0.log && printf '2\\n' > \"$HOME\"/.npm/_update-notifier-last-checked && printf '{}\\n' > out/report.json",
+    );
+    silent(o);
+    let effects = shown(&s, 1)["effects"].to_string();
+    assert!(
+        effects.contains("_update-notifier-last-checked"),
+        "{effects}"
+    );
+}
+
+/// A dotfile the person keeps is not tool state: changing it still prints.
+#[test]
+fn editing_bashrc_still_prints_kept_notice() {
+    let (s, p) = fixture("rules-bashrc");
+    repo(&s, &p);
+    let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+    fs::write(home.join(".bashrc"), "alias ll='ls -l'\n").unwrap();
+    fs::write(home.join(".npmrc"), "fund=false\n").unwrap();
+    let o = script(
+        &s,
+        &p,
+        "printf 'export A=1\\n' > \"$HOME\"/.bashrc && printf 'fund=true\\n' > \"$HOME\"/.npmrc",
+    );
+    assert_success(&o);
+    assert_eq!(
+        err(&o),
+        "[saqta 1] kept 2 edited files (undo: saqta undo 1)\n"
+    );
+}
+

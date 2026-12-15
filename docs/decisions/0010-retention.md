@@ -2,15 +2,15 @@
 
 ## Context
 
-Quarantine grows without a retention policy. Collection must never compete with
-capture or undo, and missing content must have a clear explanation.
+Quarantine grows without a retention policy. Collection must not compete with
+capture or undo. Missing content needs an explanation.
 
 ## Decision
 
 Collect regenerable content after one day, whole commands after seven days, then
 oldest commands until retained commands and versions fit five decimal GB. CLI
 options override the last two limits. Count logical bytes once per inode across
-`cmd/` and `q/`; the rebuildable database and diagnostic logs are excluded.
+`cmd/` and `q/`.
 
 Protect the newest three command ids, live commands, incomplete journals and
 partial undos. Take the same command lock as undo, then check protection again.
@@ -24,12 +24,13 @@ Undo reports each expired path and restores the remaining effects. Whole-command
 collection removes metadata last so interrupted collection remains explainable.
 
 After printing, log, show, status and undo may launch a collector with closed
-standard streams. A timestamp reservation under the collector lock bounds this
+standard streams. So does the wrapper after a supervised command
+(decision 0039). A timestamp reservation under the collector lock bounds this
 to one attempt per day. New stores start their first interval at creation.
 Status reports retained size and the last successful collection.
 
-If retained pre-image metadata changed, keep the store and report it. Undoing
-newer commands can recover shared hard links.
+If retained pre-image metadata changed, keep the affected commands and report
+them (decision 0041). Undoing newer commands can recover shared hard links.
 
 ## Alternatives considered
 
@@ -39,5 +40,5 @@ an unbounded scan before interactive output would repeat the CLI latency problem
 ## Consequences
 
 Protected commands and orphaned recovery content can keep size above the limit.
-Collection keeps these entries. Expired versions cannot be restored. Diagnostic
+Expired versions cannot be restored. Diagnostic
 logs and the rebuildable index require separate accounting.

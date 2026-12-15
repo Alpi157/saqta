@@ -37,9 +37,12 @@ fn gc(s: &Sandbox, args: &[&str]) -> Value {
 #[test]
 fn age_size_dry_run_and_newest_three() {
     let (s, p) = capture_fixture("gc-limits");
+    // A project build folder is regenerable by name. The fixture's own
+    // absolute path (under target/) must not decide that.
+    fs::create_dir(p.join("build")).unwrap();
     for i in 1u8..=6 {
-        fs::write(p.join("source"), vec![i; 4096]).unwrap();
-        assert_success(&script(&s, &p, "rm source"));
+        fs::write(p.join("build/source"), vec![i; 4096]).unwrap();
+        assert_success(&script(&s, &p, "rm build/source"));
         age(&s, u64::from(i), 10);
     }
     let before = tree_hash(&home(&s));
@@ -300,9 +303,13 @@ fn gc_keeps_a_newer_copy_when_an_older_retained_hard_link_was_changed() {
     age(&s, 1, 2);
     age(&s, 2, 2);
     pad(&s, &p);
+    // The changed pre-image keeps its group (both commands share the original
+    // inode); gc still succeeds and says what it kept (docs/decisions/0041).
     let o = run(s.saqta(&["gc"]));
-    assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("pre-image changed"));
+    assert_success(&o);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("pre-image changed in command 1"));
+    let status = String::from_utf8(run(s.saqta(&["status"])).stdout).unwrap();
+    assert!(status.contains("kept commands 1, 2"), "{status}");
     let copies = fs::read_dir(home(&s).join("q/main/2"))
         .unwrap()
         .map(|e| fs::read(e.unwrap().path()).unwrap())
@@ -311,4 +318,296 @@ fn gc_keeps_a_newer_copy_when_an_older_retained_hard_link_was_changed() {
     assert_success(&undo(&s, 2));
     assert_success(&undo(&s, 1));
     assert_tree(&before, &p);
+}
+/// A project inside a folder named like a build folder: its own files are not
+/// regenerable, so their copies stay for the whole-command age, not one day.
+#[test]
+fn project_inside_a_build_folder_keeps_copies_past_one_day() {
+    let (s, home_project) = capture_fixture("gc-build-parent");
+    let p = home_project.join("build/app");
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join("notes.txt"), b"person's notes\n").unwrap();
+    assert_success(&script(&s, &p, "rm notes.txt"));
+    pad(&s, &p);
+    age(&s, 1, 2);
+    let result = gc(&s, &["--older-than", "7d"]);
+    assert_eq!(result["collections"], json!([]), "{result}");
+    assert_success(&undo(&s, 1));
+    assert_eq!(fs::read(p.join("notes.txt")).unwrap(), b"person's notes\n");
+}
+/// Shaped like dogfood command 202: a kept hard link whose other name is later
+/// touched. Only the command that kept it is held back; an old neighbour goes.
+fn changed_preimage_fixture(name: &str) -> (Sandbox, PathBuf) {
+    let (s, p) = capture_fixture(name);
+    fs::write(p.join("neighbour"), b"old neighbour").unwrap();
+    assert_success(&script(&s, &p, "rm neighbour"));
+    fs::write(p.join("object"), b"immutable object").unwrap();
+    fs::hard_link(p.join("object"), p.join("tmp_obj")).unwrap();
+    assert_success(&script(&s, &p, "rm tmp_obj"));
+    // Git freshens an existing object by touching it through its own name.
+    let mut touch = s.command("touch");
+    touch.current_dir(&p).args(["-d", "2026-01-02", "object"]);
+    assert_success(&run(touch));
+    pad(&s, &p);
+    (s, p)
+}
+#[test]
+fn changed_preimage_keeps_only_its_group_while_an_old_neighbour_is_collected() {
+    let (s, _p) = changed_preimage_fixture("gc-changed-group");
+    age(&s, 1, 10);
+    age(&s, 2, 3);
+    let result = gc(&s, &["--older-than", "7d"]);
+    let ids: Vec<_> = result["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![1], "{result}");
+    assert!(home(&s).join("cmd/2").exists());
+    let kept = result["kept"].as_str().unwrap();
+    assert!(kept.contains("kept commands 2"), "{kept}");
+    assert!(kept.contains("pre-image changed in command 2"), "{kept}");
+    let error: String =
+        serde_json::from_slice(&fs::read(home(&s).join("last-gc-error")).unwrap()).unwrap();
+    assert_eq!(error, kept);
+}
+#[test]
+fn changed_preimage_group_goes_at_the_normal_age() {
+    let (s, _p) = changed_preimage_fixture("gc-changed-age");
+    age(&s, 2, 3);
+    let result = gc(&s, &["--older-than", "7d"]);
+    assert!(home(&s).join("cmd/2").exists(), "{result}");
+    age(&s, 2, 8);
+    let result = gc(&s, &["--older-than", "7d"]);
+    assert!(!home(&s).join("cmd/2").exists(), "{result}");
+    assert!(result["kept"].is_null(), "{result}");
+    assert!(!home(&s).join("last-gc-error").exists());
+}
+fn stamp_days_ago(s: &Sandbox, days: u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    fs::write(
+        home(s).join("gc-attempt"),
+        serde_json::to_vec(&(now - days * 86_400_000_000_000)).unwrap(),
+    )
+    .unwrap();
+}
+/// One old command behind three newer ones, so only age protects it.
+fn old_command(name: &str) -> (Sandbox, PathBuf) {
+    let (s, p) = capture_fixture(name);
+    fs::write(p.join("draft"), b"old draft").unwrap();
+    assert_success(&script(&s, &p, "rm draft"));
+    pad(&s, &p);
+    age(&s, 1, 10);
+    stamp_days_ago(&s, 2);
+    (s, p)
+}
+/// A person who never runs saqta's CLI still gets the daily collection while
+/// their agent works (docs/decisions/0039).
+#[test]
+fn agent_command_collects_an_old_command_without_cli_use() {
+    let (s, p) = old_command("gc-after-command");
+    let start = Instant::now();
+    assert_success(&script(&s, &p, "true"));
+    note(format!(
+        "agent command with a due collection: {:?}",
+        start.elapsed()
+    ));
+    wait_until(Duration::from_secs(20), || !home(&s).join("cmd/1").exists());
+    assert!(home(&s).join("last-gc").exists());
+    // The day is reserved: the next command starts no second collection.
+    let stamp = fs::read(home(&s).join("gc-attempt")).unwrap();
+    assert_success(&script(&s, &p, "true"));
+    assert_eq!(fs::read(home(&s).join("gc-attempt")).unwrap(), stamp);
+}
+/// Claude Code's Esc sends SIGTERM to the command's process group. The
+/// collector runs in its own group, so it still finishes.
+#[test]
+#[cfg(debug_assertions)]
+fn collector_survives_sigterm_to_the_command_group() {
+    use std::os::unix::process::CommandExt;
+    let (mut s, p) = old_command("gc-after-esc");
+    s.env.insert("SAQTA_TEST_GC_DELAY_MS".into(), "1500".into());
+    let mut c = s.exec(&["-c", "true"]);
+    c.current_dir(&p).process_group(0);
+    let child = c.spawn().unwrap();
+    let group = child.id() as i32;
+    let out = child.wait_with_output().unwrap();
+    assert_success(&out);
+    // The wrapper has exited; anything left in its group gets the signal.
+    // kill fails when nothing is left in the group, as intended.
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", "--", &format!("-{group}")])
+        .stderr(std::process::Stdio::null())
+        .status();
+    assert!(home(&s).join("cmd/1").exists(), "collector waits first");
+    wait_until(Duration::from_secs(20), || !home(&s).join("cmd/1").exists());
+}
+/// A collector never runs inside a supervised process.
+#[test]
+fn collector_never_runs_inside_a_supervised_command() {
+    let (s, p) = old_command("gc-inside");
+    stamp_days_ago(&s, 0);
+    assert_success(&script(
+        &s,
+        &p,
+        "saqta gc --auto --daily; saqta exec -c true",
+    ));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(home(&s).join("cmd/1").exists());
+    assert!(!home(&s).join("last-gc").exists());
+}
+/// A sandbox whose temp root is a folder of its own.
+#[cfg(debug_assertions)]
+fn temp_fixture(name: &str) -> (Sandbox, PathBuf, PathBuf) {
+    let (mut s, p) = capture_fixture(name);
+    let temp = s.dir.join("tmp");
+    fs::create_dir(&temp).unwrap();
+    s.env
+        .insert("SAQTA_TEST_TEMP_ROOT".into(), temp.clone().into_os_string());
+    (s, p, temp)
+}
+/// pytest's basetemp in miniature: run N makes run-N, deletes run-(N-2).
+#[cfg(debug_assertions)]
+fn temp_run(s: &Sandbox, p: &Path, temp: &Path, n: u32, also: &str) {
+    let t = temp.display();
+    let old = n.saturating_sub(2);
+    let text = format!(
+        "mkdir {t}/run-{n} && for i in 1 2 3; do printf 'run {n} file %s\\n' $i > {t}/run-{n}/f$i; done; rm -rf {t}/run-{old}; {also}"
+    );
+    assert_success(&script(s, p, &text));
+}
+#[cfg(debug_assertions)]
+fn wait_swept(s: &Sandbox, id: u64) {
+    wait_until(Duration::from_secs(20), || {
+        home(s).join(format!("cmd/{id}/temp-swept")).exists()
+            && !home(s).join("temp-rotation-pending").exists()
+    });
+}
+#[cfg(debug_assertions)]
+fn kept_names(s: &Sandbox, id: u64) -> usize {
+    fs::read_dir(home(s).join(format!("q/main/{id}"))).map_or(0, |d| d.count())
+}
+#[cfg(debug_assertions)]
+fn set_origin(s: &Sandbox, id: u64, origin: &str) {
+    let p = home(s).join(format!("cmd/{id}/meta"));
+    let mut m: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    m["origin"] = json!(origin);
+    fs::write(p, serde_json::to_vec(&m).unwrap()).unwrap();
+}
+/// Copies of files an earlier agent command created under the temp root go
+/// early, in every command but the newest; other copies stay.
+#[test]
+#[cfg(debug_assertions)]
+fn temp_rotation_expires_only_copies_of_journaled_creations() {
+    let (s, p, temp) = temp_fixture("rotation-basic");
+    fs::write(temp.join("by-hand.txt"), b"made outside Saqta").unwrap();
+    temp_run(&s, &p, &temp, 1, "true");
+    temp_run(&s, &p, &temp, 2, "true");
+    temp_run(
+        &s,
+        &p,
+        &temp,
+        3,
+        &format!("rm {}/by-hand.txt", temp.display()),
+    );
+    assert_eq!(kept_names(&s, 3), 4, "run-1's three files and by-hand.txt");
+    temp_run(&s, &p, &temp, 4, "true");
+    wait_swept(&s, 3);
+    assert_eq!(kept_names(&s, 3), 1, "only by-hand.txt stays");
+    assert_eq!(kept_names(&s, 4), 3, "the newest run keeps its copies");
+    let shown = shown(&s, 3);
+    let effects = shown["effects"].as_array().unwrap();
+    let early: Vec<_> = effects
+        .iter()
+        .filter(|e| e["note"]["message"] == "expired early (temp rotation)")
+        .collect();
+    assert_eq!(early.len(), 3, "{shown}");
+    assert!(
+        effects.iter().any(|e| {
+            e["path"].as_str().unwrap().ends_with("by-hand.txt") && e["op"] == "delete"
+        })
+    );
+}
+/// Rotation's expiry is labelled in show and undo and isn't a gap.
+#[test]
+#[cfg(debug_assertions)]
+fn rotated_copies_show_as_expired_early_not_as_gaps() {
+    let (s, p, temp) = temp_fixture("rotation-labels");
+    for n in 1..=4 {
+        temp_run(&s, &p, &temp, n, "true");
+    }
+    wait_swept(&s, 3);
+    let log: Value = serde_json::from_slice(&run(s.saqta(&["log", "--json"])).stdout).unwrap();
+    let three = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == 3)
+        .unwrap();
+    assert_eq!(three["counts"]["not_protected"], 0, "{three}");
+    let text = String::from_utf8(run(s.saqta(&["show", "3"])).stdout).unwrap();
+    assert!(text.contains("expired early (temp rotation)"), "{text}");
+    fs::remove_dir_all(temp.join("run-4")).unwrap();
+    let o = run(s.saqta(&["undo", "4", "--force"]));
+    assert_success(&o);
+    let o = run(s.saqta(&["undo", "3", "--force"]));
+    assert_success(&o);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("expired early (temp rotation)"), "{out}");
+    assert!(!out.contains("not protected"), "{out}");
+}
+/// ADR 0027: a file moved into the temp root from outside keeps its copy.
+#[test]
+#[cfg(debug_assertions)]
+fn file_moved_into_temp_root_stays_undoable() {
+    let (s, p, temp) = temp_fixture("rotation-moved-in");
+    fs::write(p.join("notes.txt"), b"person's notes").unwrap();
+    let t = temp.display();
+    assert_success(&script(&s, &p, &format!("mv notes.txt {t}/notes.txt")));
+    temp_run(&s, &p, &temp, 1, &format!("rm {t}/notes.txt"));
+    temp_run(&s, &p, &temp, 2, "true");
+    temp_run(&s, &p, &temp, 3, "true");
+    wait_swept(&s, 2);
+    assert_eq!(kept_names(&s, 2), 1);
+    for id in [4, 3, 2, 1] {
+        assert_success(&run(s.saqta(&["undo", &id.to_string(), "--force"])));
+    }
+    assert_eq!(fs::read(p.join("notes.txt")).unwrap(), b"person's notes");
+}
+/// A temp file Saqta never saw created, or one a person's own command
+/// created, keeps the normal one-day retention.
+#[test]
+#[cfg(debug_assertions)]
+fn person_made_temp_file_keeps_one_day_retention() {
+    let (s, p, temp) = temp_fixture("rotation-person");
+    let t = temp.display();
+    fs::write(temp.join("by-hand.txt"), b"made outside Saqta").unwrap();
+    assert_success(&script(&s, &p, &format!("printf typed > {t}/typed.txt")));
+    set_origin(&s, 1, "person");
+    temp_run(
+        &s,
+        &p,
+        &temp,
+        1,
+        &format!("rm {t}/by-hand.txt {t}/typed.txt"),
+    );
+    temp_run(&s, &p, &temp, 2, "true");
+    wait_swept(&s, 2);
+    assert_eq!(kept_names(&s, 2), 2, "both copies stay");
+    pad(&s, &p);
+    age(&s, 2, 2);
+    let result = gc(&s, &["--older-than", "7d"]);
+    let item = result["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == 2)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(item["kind"], "regenerable", "{result}");
+    assert_eq!(kept_names(&s, 2), 0);
 }

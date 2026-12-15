@@ -905,8 +905,9 @@ impl Summary {
         for path in [&e.path, &e.path2] {
             if !path.is_empty() && !self.examples.contains(path) {
                 self.examples.push(path.clone());
-                self.examples
-                    .sort_by_key(|s| journal::path(s).is_ok_and(|p| crate::gc::regenerable(&p)));
+                self.examples.sort_by_key(|s| {
+                    journal::path(s).is_ok_and(|p| crate::regenerable::named_component(&p))
+                });
                 self.examples.truncate(10);
             }
         }
@@ -964,7 +965,7 @@ fn report_unrestored(output: &mut Progress<io::Stdout>, record: &journal::Record
                     e.path, e.note.message
                 ))
             }
-            "expired" => output.line(format_args!("{}: expired (collected by gc)", e.path)),
+            "expired" => output.line(format_args!("{}: {}", e.path, e.note.message)),
             "blocked" => output.line(format_args!("blocked {}: {}", e.path, e.note.message)),
             _ => {}
         }
