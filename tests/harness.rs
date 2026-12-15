@@ -2010,6 +2010,18 @@ fn force_undo_makes_a_folder_an_earlier_undo_moved_aside() {
     ]);
 }
 
+/// Found by the nightly workflow: a file grows, is cut to nothing (a kept
+/// copy), then deleted; undo --force of the cut comes first.
+#[test]
+fn force_undo_of_a_cut_between_growth_and_delete_keeps_every_version() {
+    check_holds(vec![
+        Step::Agent(vec![op(5, 11, 0)]),
+        Step::Agent(vec![op(4, 11, 0)]),
+        Step::Agent(vec![op(9, 11, 0)]),
+        Step::UndoForce(67),
+    ]);
+}
+
 static HOLDS_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static AGENT_COMMANDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RULES_CASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
