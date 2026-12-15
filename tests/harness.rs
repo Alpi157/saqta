@@ -2192,6 +2192,16 @@ fn force_undo_of_a_truncated_hard_link_keeps_every_version() {
     ]);
 }
 
+/// Found by a local 2,000-case run: a hard link, then a truncate through it
+/// and a delete of the first name in one held command.
+#[test]
+fn hold_of_a_truncate_through_a_new_hard_link_names_its_paths() {
+    check_holds(vec![
+        Step::Agent(vec![op(12, 9, 15)]),
+        Step::Agent(vec![op(4, 15, 0), op(9, 9, 0)]),
+    ]);
+}
+
 /// Found by a local 2,000-case run: a file grows in two commands and is
 /// deleted; undo --force of one of them first.
 #[test]
@@ -2274,6 +2284,29 @@ fn undo_after_a_folder_was_exchanged_with_a_grown_file_keeps_every_version() {
     ]);
 }
 
+/// Found by a local 2,000-case run: a file is overwritten, its folder is
+/// renamed, and a symlink takes the folder's old name, all in one held
+/// command.
+#[test]
+fn hold_of_an_overwrite_in_a_renamed_folder_finishes() {
+    check_holds(vec![Step::Agent(vec![
+        op(1, 10, 0),
+        op(7, 2, 15),
+        op(13, 2, 0),
+    ])]);
+}
+
+/// Found by a local 2,000-case run: a held command truncates a file through
+/// a hard link, then moves the held name's folder and deletes the file
+/// there. The hold puts back the file the held name had (decision 0048).
+#[test]
+fn hold_of_a_truncate_through_a_link_follows_the_held_name_through_a_move() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 8, 0), op(12, 14, 8)]),
+        Step::Agent(vec![op(4, 14, 0), op(8, 1, 5), op(9, 16, 0)]),
+    ]);
+}
+
 /// Found by a local 2,000-case run: a file grows and its folder is
 /// exchanged with a file, that file is exchanged with another folder, and
 /// a file there is replaced by hand.
@@ -2296,6 +2329,155 @@ fn force_undo_of_a_file_grown_twice_overwritten_and_deleted_keeps_every_version(
         Step::Agent(vec![op(9, 12, 0)]),
         Step::UndoForce(52),
     ]);
+}
+
+/// What happens to the held file after its hold.
+#[derive(Clone, Copy)]
+enum AfterHold {
+    Release,
+    Dismiss,
+}
+
+/// File contents in the project tree and in every undo recovery folder.
+fn kept_versions(s: &Sandbox, root: &Path) -> Vec<Vec<u8>> {
+    let files = |tree: Tree| {
+        tree.into_values().filter_map(|e| match e {
+            Entry::File(c) => Some(c),
+            _ => None,
+        })
+    };
+    let mut found: Vec<Vec<u8>> = files(snapshot(root)).collect();
+    let q = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]).join("q/main");
+    for folder in fs::read_dir(&q).unwrap().flatten() {
+        if folder.file_name().to_string_lossy().starts_with("undo-") {
+            found.extend(files(snapshot(&folder.path())));
+        }
+    }
+    found
+}
+
+/// Decision 0048: command 1 links d1/f1 (a person's edited file) to d4/f1;
+/// command 2 changes the file through d4/f1 and deletes d1/f1, and is held.
+/// The hold puts back the whole file at both names, in place. Release gives
+/// the agent's result, dismiss keeps the hold's. Undo of commands 2 and 1,
+/// in `order`, keeps every version the person saw.
+fn hold_of_a_file_with_two_names(
+    second: Vec<Op>,
+    agent_result: Option<&[u8]>,
+    after: AfterHold,
+    order: [u64; 2],
+) {
+    let (mut s, root) = capture_fixture("hold-two-names");
+    s.env.remove(std::ffi::OsStr::new("SAQTA_RULES"));
+    let config =
+        std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("HOME")]).join(".config/saqta");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "release_without_terminal = true\n",
+    )
+    .unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+    seed_rules(&s, &root);
+    let original = fs::read(root.join("d1/f1")).unwrap();
+    let mut seen = vec![snapshot(&root)];
+    let agent = |ops: Vec<Op>| {
+        let batch = serde_json::to_vec(&Batch {
+            processes: vec![ops],
+        })
+        .unwrap();
+        let mut c = s.exec(&["--session", "harness", "--", BIN, "__harness"]);
+        c.arg(&root).current_dir(&root);
+        Running::spawn(c, Some(&batch)).output()
+    };
+    assert_success(&agent(vec![op(12, 9, 15)]));
+    seen.push(snapshot(&root));
+    let held = agent(second);
+    assert_eq!(held.status.code(), Some(77), "{held:?}");
+    let message =
+        String::from_utf8_lossy(&held.stderr).to_string() + &String::from_utf8_lossy(&held.stdout);
+    assert!(
+        message.contains("Also put back") && message.contains("d4/f1"),
+        "{message}"
+    );
+    let shown = run(s.saqta(&["show", "2"]));
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("d4/f1"));
+    // Both names are one file again, with the content it had before.
+    for name in ["d1/f1", "d4/f1"] {
+        assert_eq!(fs::read(root.join(name)).unwrap(), original, "{name}");
+    }
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&fs::metadata(root.join("d1/f1")).unwrap()),
+        std::os::unix::fs::MetadataExt::ino(&fs::metadata(root.join("d4/f1")).unwrap())
+    );
+    seen.push(snapshot(&root));
+    let mut ids = order.to_vec();
+    match after {
+        AfterHold::Release => {
+            assert_success(&run(s.saqta(&["release", "2"])));
+            assert!(!root.join("d1/f1").exists());
+            assert_eq!(fs::read(root.join("d4/f1")).ok().as_deref(), agent_result);
+            ids.push(last_id(&s));
+        }
+        AfterHold::Dismiss => {
+            let hold = tree_hash(&root);
+            assert_success(&run(s.saqta(&["dismiss", "2"])));
+            assert_tree(&hold, &root);
+        }
+    }
+    seen.push(snapshot(&root));
+    for id in ids {
+        let o = run(s.saqta(&["undo", &id.to_string()]));
+        if !o.status.success() {
+            assert!(documented(&o), "{o:?}");
+            assert_success(&run(s.saqta(&["undo", &id.to_string(), "--force"])));
+        }
+    }
+    let kept = kept_versions(&s, &root);
+    for (i, tree) in seen.iter().enumerate() {
+        for (name, entry) in tree {
+            if let Entry::File(c) = entry {
+                assert!(kept.contains(c), "{} from step {i} is lost", name.display());
+            }
+        }
+    }
+}
+
+#[test]
+fn hold_puts_back_a_truncated_file_at_both_names() {
+    for after in [AfterHold::Release, AfterHold::Dismiss] {
+        for order in [[2, 1], [1, 2]] {
+            hold_of_a_file_with_two_names(vec![op(4, 15, 0), op(9, 9, 0)], Some(b""), after, order);
+        }
+    }
+}
+
+#[test]
+fn hold_puts_back_an_overwritten_file_at_both_names() {
+    for after in [AfterHold::Release, AfterHold::Dismiss] {
+        for order in [[2, 1], [1, 2]] {
+            hold_of_a_file_with_two_names(
+                vec![op_with_data(1, 15, 0, b"agent text"), op(9, 9, 0)],
+                Some(b"agent text"),
+                after,
+                order,
+            );
+        }
+    }
+}
+
+#[test]
+fn hold_puts_back_both_deleted_names_of_a_file() {
+    for after in [AfterHold::Release, AfterHold::Dismiss] {
+        for order in [[2, 1], [1, 2]] {
+            hold_of_a_file_with_two_names(
+                vec![op(4, 15, 0), op(9, 9, 0), op(9, 15, 0)],
+                None,
+                after,
+                order,
+            );
+        }
+    }
 }
 
 static HOLDS_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

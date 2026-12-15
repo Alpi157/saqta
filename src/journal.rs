@@ -712,6 +712,9 @@ pub struct Record {
     pub undone: bool,
     pub held: bool,
     pub hold_rule: Option<crate::rules::Rule>,
+    /// Other names of a held file the hold put back (decision 0048).
+    #[serde(skip_serializing_if = "BTreeSet::is_empty", default)]
+    pub hold_also: BTreeSet<String>,
     pub released: bool,
     pub dismissed: bool,
     pub rules_error: Option<String>,
@@ -959,6 +962,7 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         undone: folder.join("undone").exists(),
         held: hold_rule.is_some(),
         hold_rule,
+        hold_also: crate::hold::also_restored(home, id)?,
         released: crate::hold::directory(home, id).join("released").exists(),
         dismissed: crate::hold::directory(home, id).join("dismissed").exists(),
         rules_error: fs::read_to_string(folder.join("rules-error")).ok(),
@@ -1306,6 +1310,13 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
         );
         if let Some(rule) = r.hold_rule {
             println!("automatic restore rule {rule:?}");
+            if !r.hold_also.is_empty() {
+                let also: Vec<&str> = r.hold_also.iter().map(String::as_str).collect();
+                println!(
+                    "also put back, as other names of the same files: {}",
+                    also.join(", ")
+                );
+            }
             if r.dismissed {
                 println!("hold dismissed: the files were left as they were");
             } else if !r.released {

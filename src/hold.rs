@@ -36,6 +36,9 @@ struct Hold {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     interrupted_locks: BTreeSet<String>,
     detached: bool,
+    /// Other names of a held file the hold put back (decision 0048).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    also: BTreeSet<String>,
 }
 
 pub(crate) fn directory(home: &Path, id: u64) -> PathBuf {
@@ -82,6 +85,15 @@ pub fn rule_for(home: &Path, id: u64) -> Result<Option<Rule>> {
         return Ok(Some(read::<Hold>(&folder.join("plan"))?.rule));
     }
     Ok(None)
+}
+
+/// Paths a ready hold put back beyond the rule's names.
+pub fn also_restored(home: &Path, id: u64) -> Result<BTreeSet<String>> {
+    let folder = directory(home, id);
+    if folder.join("ready").exists() {
+        return Ok(read::<Hold>(&folder.join("plan"))?.also);
+    }
+    Ok(BTreeSet::new())
 }
 
 pub fn restored_sequences(home: &Path, id: u64) -> Result<BTreeSet<u64>> {
@@ -191,7 +203,7 @@ fn guarded_posts(root: i32, names: impl IntoIterator<Item = String>) -> Result<P
             continue;
         }
         let path = journal::path(&name)?;
-        let st = restore::current_secure(root, &path)?;
+        let st = restore::current_unfollowed(root, &path)?;
         if st.as_ref().is_some_and(State::directory) {
             // Pin the directory while enumerating immediate entries. Every child
             // also gets its own no-symlink post-state check before restoration.
@@ -285,10 +297,17 @@ fn snapshot_plan(
     Ok(result)
 }
 
-fn select(record: &Record, decision: &Decision, after: u64) -> Result<BTreeSet<u64>> {
+/// The effects a hold reverses, and those among them it holds only because
+/// they changed a held file through another name.
+fn select(
+    record: &Record,
+    decision: &Decision,
+    after: u64,
+) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
     let all = decision.rule() == Some(Rule::R1);
     let mut paths = decision.names();
     let mut selected = BTreeSet::new();
+    let mut by_file = BTreeSet::new();
     let mut subtrees = BTreeSet::new();
     let effects = record
         .effects
@@ -304,6 +323,13 @@ fn select(record: &Record, decision: &Decision, after: u64) -> Result<BTreeSet<u
             ))
         })
         .collect::<Result<Vec<_>>>()?;
+    let files = held_files(&effects, &paths);
+    let same_file = |e: &Effect| {
+        [e.note.before.as_ref(), e.note.before2.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|state| files.iter().any(|file| file.same_inode(state)))
+    };
     loop {
         let previous = selected.len();
         for (e, first, second) in &effects {
@@ -323,12 +349,15 @@ fn select(record: &Record, decision: &Decision, after: u64) -> Result<BTreeSet<u
                             .next()
                             .is_some_and(|child| child.starts_with(p)))
             };
-            if (all && e.op == "rmdir")
+            let named = (all && e.op == "rmdir")
                 || overlaps(first, first_directory)
                 || second
                     .as_ref()
-                    .is_some_and(|p| overlaps(p, second_directory))
-            {
+                    .is_some_and(|p| overlaps(p, second_directory));
+            if named || same_file(e) {
+                if !named {
+                    by_file.insert(e.seq);
+                }
                 selected.insert(e.seq);
                 paths.insert(first.clone());
                 paths.extend(second.iter().cloned());
@@ -344,7 +373,47 @@ fn select(record: &Record, decision: &Decision, after: u64) -> Result<BTreeSet<u
             break;
         }
     }
-    Ok(selected)
+    Ok((selected, by_file))
+}
+
+/// The files the held paths named before the command: the first state the
+/// command recorded for each, at the held name or where the command's
+/// renames and exchanges had moved it, when it was not a directory. A hold
+/// puts back the whole file, so the command's changes to it through any of
+/// its names are held too (decision 0048).
+fn held_files(
+    effects: &[(&Effect, PathBuf, Option<PathBuf>)],
+    paths: &BTreeSet<PathBuf>,
+) -> Vec<State> {
+    // Each held name not resolved yet, under its name at this point.
+    let mut open: Vec<PathBuf> = paths.iter().cloned().collect();
+    let mut files = Vec::new();
+    for (e, first, second) in effects {
+        for (name, state) in [
+            (Some(first), e.note.before.as_ref()),
+            (second.as_ref(), e.note.before2.as_ref()),
+        ] {
+            let Some(name) = name else { continue };
+            if let Some(at) = open.iter().position(|held| held == name) {
+                open.swap_remove(at);
+                files.extend(state.filter(|s| !s.directory()).cloned());
+            }
+        }
+        if let Some(second) = second
+            && matches!(e.op.as_str(), "rename" | "exchange")
+        {
+            for held in &mut open {
+                if let Ok(tail) = held.strip_prefix(first) {
+                    *held = second.join(tail);
+                } else if e.op == "exchange"
+                    && let Ok(tail) = held.strip_prefix(second)
+                {
+                    *held = first.join(tail);
+                }
+            }
+        }
+    }
+    files
 }
 
 fn names(record: &Record, effects: &BTreeSet<u64>) -> BTreeSet<String> {
@@ -364,15 +433,23 @@ pub fn start(
     decision: &Decision,
     detached: bool,
     after: u64,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     let Some(rule) = decision.rule() else {
-        return Ok(());
+        return Ok(BTreeSet::new());
     };
     let lock = journal::private_file(&j.folder.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true)?;
-    let mut effects = select(&record, decision, after)?;
+    let (mut effects, by_file) = select(&record, decision, after)?;
     let agent_names = names(&record, &effects);
-    // Reverse surviving Git lock creations without following old renames into
+    let ruled: BTreeSet<String> = decision
+        .names()
+        .iter()
+        .map(|p| journal::display(p))
+        .collect();
+    let also: BTreeSet<String> = names(&record, &by_file)
+        .difference(&ruled)
+        .cloned()
+        .collect();
     // the index. The undo engine keeps the locks in the recovery directory.
     let interrupted_locks = names(&record, &decision.interrupted_locks);
     effects.extend(&decision.interrupted_locks);
@@ -432,9 +509,11 @@ pub fn start(
             agent,
             interrupted_locks,
             detached,
+            also: also.clone(),
         },
     )?;
-    resume(&j.home, record)
+    resume(&j.home, record)?;
+    Ok(also)
 }
 
 pub fn resume(home: &Path, mut record: Record) -> Result<()> {

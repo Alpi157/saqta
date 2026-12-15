@@ -1176,6 +1176,17 @@ pub fn snapshot_entry(root: i32, path: &Path, target: i32, name: &str) -> io::Re
     )
 }
 
+/// `current_secure` for a hold's post-states: a symlink where a folder
+/// above was means nothing is at this name when walking without following
+/// symlinks, as when the folder is gone. The hold reverses the change that
+/// put the symlink there before it restores below it.
+pub(crate) fn current_unfollowed(root: i32, p: &Path) -> io::Result<Option<State>> {
+    match current_secure(root, p) {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        st => st,
+    }
+}
+
 pub(crate) fn current_secure(root: i32, p: &Path) -> io::Result<Option<State>> {
     let parent = p
         .parent()
@@ -1894,7 +1905,7 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
     conflicts.extend(orphans.iter().cloned());
     if automatic && !resuming {
         for (name, expected) in &posts {
-            if current_secure(root.as_raw_fd(), &journal::path(name)?)
+            if current_unfollowed(root.as_raw_fd(), &journal::path(name)?)
                 .as_ref()
                 .ok()
                 != Some(expected)

@@ -544,23 +544,24 @@ fn evaluate(
     let id = j.meta.id;
     if let Some(rule) = decision.rule() {
         if finish {
+            let not_protected = record
+                .effects
+                .iter()
+                .any(|e| e.op == "not protected" && record.outcomes.get(&e.seq) != Some(&false));
+            let also = hold::start(j, record, &decision, detached, after)?;
             let mut message = rule.message(
                 id,
                 &decision.names(),
                 &policy.project,
                 decision.groups.len() > 1,
                 capture.breaker.mostly_dirty(),
+                &also,
             );
-            if record
-                .effects
-                .iter()
-                .any(|e| e.op == "not protected" && record.outcomes.get(&e.seq) != Some(&false))
-            {
+            if not_protected {
                 message.push_str(&format!(
                     "  Some effects could not be protected. See: saqta show {id}\n"
                 ));
             }
-            hold::start(j, record, &decision, detached, after)?;
             return Ok(Some((true, message)));
         }
         // A live background process can still modify these paths. Defer the
