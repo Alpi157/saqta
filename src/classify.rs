@@ -111,6 +111,9 @@ pub struct Decision {
     pub interrupted_locks: BTreeSet<u64>,
     /// Changes exempted as the agent's, with the test that decided each.
     pub agent_changes: Vec<AgentChange>,
+    /// Changes the rules could not check, with the reason: never held,
+    /// counted in the kept notice (decision 0050).
+    pub unclassified: Vec<(String, String)>,
 }
 
 impl Decision {
@@ -227,6 +230,7 @@ pub fn evaluate(
         .filter(|e| matches!(e.op.as_str(), "rename" | "exchange"))
         .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
+    let mut unclassified: Vec<(String, String, &Effect)> = Vec::new();
     let root = crate::sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
     let mut changes = Vec::new();
     for e in &effects {
@@ -239,22 +243,49 @@ pub fn evaluate(
         {
             continue;
         }
-        let path = journal::path(&e.path)?;
-        let mut original = path.clone();
-        for m in moves.iter().rev().filter(|m| m.seq < e.seq) {
-            move_name(&mut original, m, true)?;
-        }
+        let names = (|| -> io::Result<(PathBuf, PathBuf)> {
+            let path = journal::path(&e.path)?;
+            let mut original = path.clone();
+            for m in moves.iter().rev().filter(|m| m.seq < e.seq) {
+                move_name(&mut original, m, true)?;
+            }
+            let mut current = path;
+            for m in moves.iter().filter(|m| m.seq > e.seq) {
+                move_name(&mut current, m, false)?;
+            }
+            Ok((original, current))
+        })();
+        // One change Saqta can't check never costs the others: it is not
+        // held, and the kept notice counts it (decision 0050).
+        let (original, current) = match names {
+            Ok(names) => names,
+            Err(error) => {
+                if e.seq > after || breaker.is_some() {
+                    unclassified.push((e.path.clone(), error.to_string(), *e));
+                }
+                continue;
+            }
+        };
         if e.seq <= after && breaker.is_none() || !seen.insert(original.clone()) {
             continue;
         }
-        let mut current = path;
-        for m in moves.iter().filter(|m| m.seq > e.seq) {
-            move_name(&mut current, m, false)?;
-        }
         let retained = quarantine.join(&e.quarantine);
-        let new = match posts.get(&journal::display(&current)) {
-            Some(state) => state.clone(),
-            None => crate::restore::current_secure(root.as_raw_fd(), &current)?,
+        let left = journal::display(&current);
+        let new = if let Some(reason) = posts.unknown.get(&left) {
+            let reason = format!("post-state unknown: {reason}");
+            unclassified.push((journal::display(&original), reason, *e));
+            continue;
+        } else if let Some(state) = posts.known.get(&left) {
+            state.clone()
+        } else {
+            match crate::restore::current_secure(root.as_raw_fd(), &current) {
+                Ok(state) => state,
+                Err(error) => {
+                    let reason = format!("cannot read {left}: {error}");
+                    unclassified.push((journal::display(&original), reason, *e));
+                    continue;
+                }
+            }
         };
         let prefix = new
             .as_ref()
@@ -288,7 +319,16 @@ pub fn evaluate(
         valuable: 0,
         interrupted_locks: BTreeSet::new(),
         agent_changes: Vec::new(),
+        unclassified: Vec::new(),
     };
+    for (name, reason, e) in unclassified {
+        let regenerable = e.note.regenerable
+            || journal::path(&name).is_ok_and(|p| policy.regenerable(&p) || git_database(&p));
+        if !regenerable && !e.note.agent_created {
+            decision.valuable += 1;
+        }
+        decision.unclassified.push((name, reason));
+    }
     if breaker.is_some() {
         decision.groups.insert(Rule::R1, BTreeSet::new());
     }

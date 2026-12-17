@@ -201,6 +201,15 @@ pub fn capture_state(path: &Path) -> io::Result<Option<State>> {
     capture_state_at(libc::AT_FDCWD, &name)
 }
 fn snapshot_state(root: i32, p: &Path) -> io::Result<Option<State>> {
+    // Fault injection: a post-state Saqta can't read, as when the command
+    // took away the permission to search a folder above the path.
+    #[cfg(debug_assertions)]
+    if let Some(suffix) = std::env::var_os("SAQTA_TEST_SNAPSHOT_FAIL")
+        && !suffix.is_empty()
+        && p.as_os_str().as_bytes().ends_with(suffix.as_bytes())
+    {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
     let parent = p
         .parent()
         .ok_or_else(|| io::Error::other("missing snapshot parent"))?
@@ -353,6 +362,47 @@ pub struct AgentChange {
 pub struct Post {
     pub path: String,
     pub state: Option<State>,
+    /// Why Saqta could not read the path's state after the command. When
+    /// set, `state` says nothing: the path is neither present nor absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
+}
+impl Post {
+    /// The post-state of `p`, read from `root`. A path Saqta can't read is
+    /// recorded as unknown with its reason (decision 0050).
+    fn read(root: i32, p: &Path) -> Self {
+        let (state, unknown) = match snapshot_state(root, p) {
+            Ok(state) => (state, None),
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => (None, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        Self {
+            path: display(p),
+            state,
+            unknown,
+        }
+    }
+}
+/// A command's post-states: the paths Saqta read, and the paths it could
+/// not read, with the reason. A path is in at most one of the two.
+#[derive(Clone, Debug, Default)]
+pub struct PostStates {
+    pub known: BTreeMap<String, Option<State>>,
+    pub unknown: BTreeMap<String, String>,
+}
+impl PostStates {
+    fn insert(&mut self, post: Post) {
+        match post.unknown {
+            Some(reason) => {
+                self.known.remove(&post.path);
+                self.unknown.insert(post.path, reason);
+            }
+            None => {
+                self.unknown.remove(&post.path);
+                self.known.insert(post.path, post.state);
+            }
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub struct End {
@@ -588,6 +638,7 @@ impl Journal {
     }
     pub fn append(&mut self, mut e: Effect) -> io::Result<u64> {
         self.prepare_effect(&mut e)?;
+        injected_write_failure()?;
         write_once(&self.effects, e.line()?.as_bytes())?;
         Ok(e.seq)
     }
@@ -612,6 +663,7 @@ impl Journal {
             seqs.push(e.seq);
         }
         if !self.effect_batch.is_empty() {
+            injected_write_failure()?;
             write_once(&self.effects, self.effect_batch.as_bytes())?;
         }
         Ok(seqs)
@@ -630,11 +682,15 @@ impl Journal {
     }
     pub fn snapshot(&self) -> io::Result<()> {
         sys::debug_timestamp(self.debug_fd, b"snapshot_begin");
-        if !self.positive_outcomes.is_empty() {
-            json_write(
+        // Lost positive outcomes replay as unknown, which no recovery decision
+        // reads as more than applied: a warning, not an incomplete log.
+        if !self.positive_outcomes.is_empty()
+            && let Err(e) = json_write(
                 &self.folder.join("outcomes-positive.json"),
                 &self.positive_outcomes,
-            )?;
+            )
+        {
+            self.warn("positive outcomes", &e);
         }
         let file = OpenOptions::new()
             .append(true)
@@ -644,27 +700,21 @@ impl Journal {
         let mut file = BufWriter::with_capacity(256 * 1024, file);
         let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
         for p in &self.touched {
-            let st = match snapshot_state(root.as_raw_fd(), p) {
-                Ok(s) => s,
-                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => None,
-                Err(e) => return Err(e),
-            };
-            serde_json::to_writer(
-                &mut file,
-                &Post {
-                    path: display(p),
-                    state: st,
-                },
-            )
-            .map_err(io::Error::other)?;
+            // One path Saqta can't read never costs the others.
+            serde_json::to_writer(&mut file, &Post::read(root.as_raw_fd(), p))
+                .map_err(io::Error::other)?;
             file.write_all(b"\n")?;
         }
         file.flush()?;
         sys::debug_timestamp(self.debug_fd, b"snapshot_end");
         Ok(())
     }
+    /// Seal the post-state, then record the end. A snapshot failure is a
+    /// warning: the end is still written (decision 0050).
     pub fn finish(&self, status: i32) -> io::Result<()> {
-        self.snapshot()?;
+        if let Err(e) = self.snapshot() {
+            self.warn("post-state", &e);
+        }
         self.end(status)
     }
     pub fn end(&self, status: i32) -> io::Result<()> {
@@ -679,9 +729,54 @@ impl Journal {
         sys::debug_timestamp(self.debug_fd, b"end_end");
         Ok(())
     }
+    /// The effect log itself may be incomplete: an effect or outcome write
+    /// failed. Undo refuses without --force (decision 0050).
     pub fn error(&self, e: &io::Error) {
         let _ = fs::write(self.folder.join("error"), e.to_string());
     }
+    /// One of Saqta's own steps failed, but every recorded effect is
+    /// complete: show displays it, undo doesn't refuse over it.
+    pub fn warn(&self, what: &str, e: &io::Error) {
+        warn_at(&self.folder, &format!("{what}: {e}"));
+    }
+}
+/// Append a warning line to a command's `warnings` file.
+pub fn warn_at(folder: &Path, text: &str) {
+    let line = format!("{}\n", text.replace('\n', " "));
+    if let Ok(mut file) = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(folder.join("warnings"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+fn read_warnings(folder: &Path) -> Vec<String> {
+    fs::read_to_string(folder.join("warnings"))
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+/// Fault injection: from the n-th effect write on, every effect write fails
+/// with ENOSPC, as on a full disk.
+#[cfg(debug_assertions)]
+fn injected_write_failure() -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let Some(from) = std::env::var("SAQTA_TEST_EFFECT_WRITE_FAIL")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return Ok(());
+    };
+    if WRITES.fetch_add(1, Ordering::Relaxed) + 1 >= from {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    Ok(())
+}
+#[cfg(not(debug_assertions))]
+fn injected_write_failure() -> io::Result<()> {
+    Ok(())
 }
 fn read_positive_outcomes(folder: &Path) -> io::Result<Vec<u64>> {
     Ok(read_json_optional(&folder.join("outcomes-positive.json"))?.unwrap_or_default())
@@ -719,7 +814,20 @@ pub struct Record {
     pub dismissed: bool,
     pub rules_error: Option<String>,
     pub effects: Vec<Effect>,
+    /// `cmd/N/error`: the effect log itself may be incomplete.
     pub warning: Option<String>,
+    /// Saqta's own steps that failed without making the log incomplete.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Paths whose post-state Saqta could not read, with the reason.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_posts: BTreeMap<String, String>,
+    /// Changes the rules could not check, with the reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unclassified: Vec<(String, String)>,
+    /// An automatic restore stopped partway after changing files.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restore_pending: bool,
     pub recovery_note: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub agent_changes: Vec<AgentChange>,
@@ -968,6 +1076,16 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         rules_error: fs::read_to_string(folder.join("rules-error")).ok(),
         effects,
         warning: fs::read_to_string(folder.join("error")).ok(),
+        warnings: read_warnings(&folder),
+        // Evidence only, like agent changes: never stops show or undo.
+        unknown_posts: post_states(&folder)
+            .map(|posts| posts.unknown)
+            .unwrap_or_default(),
+        unclassified: read_json_optional(&folder.join("rules-unknown.json"))
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        restore_pending: crate::hold::pending(home, id),
         recovery_note: read_json_optional::<TailRecovery>(&folder.join("tail-recovery.json"))?
             .map(|r| r.note),
         // Evidence only: a damaged file never stops show or undo.
@@ -978,17 +1096,19 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         outcomes,
     })
 }
-pub fn post_states(folder: &Path) -> Result<BTreeMap<String, Option<State>>> {
-    let mut states = BTreeMap::new();
+/// A command's post-states. A later record of a path replaces an earlier
+/// one. Callers choose what an unknown post-state means for them: it is
+/// never "absent" (decision 0050).
+pub fn post_states(folder: &Path) -> Result<PostStates> {
+    let mut states = PostStates::default();
     if let Some(posts) = read_json_optional::<Vec<Post>>(&folder.join("recovered-post.json"))? {
         for p in posts {
-            states.insert(p.path, p.state);
+            states.insert(p);
         }
     }
     if let Ok(text) = fs::read_to_string(folder.join("post.log")) {
         for line in text.lines() {
-            let p: Post = parse_json(&folder.join("post.log"), line.as_bytes())?;
-            states.insert(p.path, p.state);
+            states.insert(parse_json(&folder.join("post.log"), line.as_bytes())?);
         }
     }
     Ok(states)
@@ -1020,7 +1140,10 @@ fn recover_posts(folder: &Path, r: &Record) -> Result<()> {
     for e in &r.effects {
         if e.op != "blocked" && !e.note.lookup_failed {
             for p in [&e.path, &e.path2] {
-                if !p.is_empty() && !recorded.contains_key(p) {
+                if !p.is_empty()
+                    && !recorded.known.contains_key(p)
+                    && !recorded.unknown.contains_key(p)
+                {
                     missing.insert(p.clone());
                 }
             }
@@ -1028,16 +1151,9 @@ fn recover_posts(folder: &Path, r: &Record) -> Result<()> {
     }
     let mut posts = Vec::new();
     for name in missing {
-        let p = path(&name)?;
-        let st = match snapshot_state(root.as_raw_fd(), &p) {
-            Ok(st) => st,
-            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => None,
-            Err(e) => return Err(e.into()),
-        };
-        posts.push(Post {
-            path: name,
-            state: st,
-        });
+        let mut post = Post::read(root.as_raw_fd(), &path(&name)?);
+        post.path = name;
+        posts.push(post);
     }
     synced_json_write(&folder.join("recovered-post.json"), &posts)?;
     Ok(())
@@ -1325,6 +1441,9 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
                 );
             }
         }
+        if r.restore_pending {
+            println!("{}", crate::hold::pending_message(id));
+        }
         if let Some(error) = r.rules_error {
             println!("automatic restore: {error}");
         }
@@ -1332,7 +1451,18 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
             println!("{note}");
         }
         if let Some(warning) = r.warning {
-            println!("journal warning: {warning}");
+            println!(
+                "journal error: the effect log may be incomplete: {warning} (undo needs --force)"
+            );
+        }
+        for warning in &r.warnings {
+            println!("warning: {warning}");
+        }
+        for (path, reason) in &r.unknown_posts {
+            println!("warning: post-state unknown: {path}: {reason}");
+        }
+        for (path, reason) in &r.unclassified {
+            println!("not checked by the automatic restore rules: {path}: {reason}");
         }
         let path_width = r
             .effects

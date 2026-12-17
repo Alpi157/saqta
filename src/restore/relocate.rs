@@ -25,6 +25,7 @@ pub(super) fn places(
     root: i32,
     r: &journal::Record,
     posts: &BTreeMap<String, Option<State>>,
+    unknown: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
     let Some(end_ns) = r.end_ns else {
         return BTreeMap::new();
@@ -46,7 +47,8 @@ pub(super) fn places(
             continue;
         };
         let moved = follow(&steps, 0, &p);
-        if moved == p || places.contains_key(name) {
+        // What the command left at an unknown name can't be checked there.
+        if moved == p || places.contains_key(name) || unknown.contains(name) {
             continue;
         }
         let expected = posts.get(name).cloned().flatten();
