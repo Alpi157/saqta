@@ -127,6 +127,40 @@ fn versions(root: &Path) -> Vec<Vec<u8>> {
     walk(root, &mut out);
     out
 }
+/// gc between an interruption and its resume (decision 0051): with four
+/// unrelated later commands, so the newest three hide nothing, it collects
+/// the earliest of them and keeps the unfinished undo's command and folders.
+fn gc_around_unfinished_undo(s: &Sandbox, root: &Path, id: u64) {
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let mut unrelated = Vec::new();
+    for _ in 0..4 {
+        assert_success(&script(s, root, "true"));
+        unrelated.push(last_id(s));
+    }
+    let o = run(s.saqta(&["gc", "--older-than", "0s", "--json"]));
+    assert_success(&o);
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(
+        report["deferred"]
+            .as_str()
+            .is_some_and(|d| d.contains(&format!("undo in progress for command {id}"))),
+        "{report}"
+    );
+    assert!(home.join(format!("cmd/{id}/undo-in-progress")).exists());
+    assert!(
+        fs::read_dir(home.join("q/main")).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&format!("undo-{id}-")))
+        }),
+        "the unfinished undo's recovery folder stays"
+    );
+    assert!(
+        !home.join(format!("cmd/{}", unrelated[0])).exists(),
+        "gc collects the earliest unrelated command: {report}"
+    );
+}
 fn check_interrupted(ops: Vec<Op>, stop: usize) -> usize {
     let (s, root) = capture_fixture("harness-interrupted");
     seed(&root);
@@ -170,6 +204,7 @@ fn check_interrupted(ops: Vec<Op>, stop: usize) -> usize {
         assert!(kept.contains(&content), "missing version: {:?}", content);
     }
     if !result.status.success() {
+        gc_around_unfinished_undo(&s, &root, id);
         assert_success(&run(s.saqta(&["undo", &id.to_string(), "--resume"])));
         assert_recovery_data_only(&s);
     }
@@ -1048,11 +1083,35 @@ type Tree = std::collections::BTreeMap<std::path::PathBuf, Entry>;
 #[derive(Clone, Debug, serde::Serialize)]
 enum Step {
     Agent(Vec<Op>),
+    /// An agent command with one of Saqta's own failures (decision 0050).
+    Faulty(Vec<Op>, Fault),
     Hand(u8, Vec<u8>),
     Release(u8),
     UndoRelease(u8),
     Dismiss(u8),
     UndoForce(u8),
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+enum Fault {
+    /// The post-state of this slot's path can't be read.
+    UnknownPost(u8),
+    /// The automatic restore fails before its first step.
+    FailBefore,
+    /// The automatic restore fails after this many steps. When the hand
+    /// edit is set, the person saves a held path before the resume.
+    FailPartway(u8, Option<(u8, Vec<u8>)>),
+}
+fn fault() -> impl Strategy<Value = Fault> {
+    prop_oneof![
+        (6u8..18).prop_map(Fault::UnknownPost),
+        Just(Fault::FailBefore),
+        (
+            1u8..=4,
+            proptest::option::of((any::<u8>(), proptest::collection::vec(any::<u8>(), 0..16)))
+        )
+            .prop_map(|(k, edit)| Fault::FailPartway(k, edit)),
+    ]
 }
 
 /// Ops biased toward deletes and truncates, the ones rules watch.
@@ -1082,6 +1141,8 @@ fn rules_operation() -> impl Strategy<Value = Op> {
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         5 => proptest::collection::vec(rules_operation(), 1..=12).prop_map(Step::Agent),
+        2 => (proptest::collection::vec(rules_operation(), 1..=12), fault())
+            .prop_map(|(ops, fault)| Step::Faulty(ops, fault)),
         2 => (6u8..18, proptest::collection::vec(any::<u8>(), 0..16))
             .prop_map(|(slot, data)| Step::Hand(slot, data)),
         2 => any::<u8>().prop_map(Step::Release),
@@ -1188,7 +1249,141 @@ const DOCUMENTED: &[&str] = &[
     "kept both versions",
     "--force cannot bypass directory traversal checks; nothing restored",
     "changed it since; undo command",
+    // A resumed automatic restore over newer work (decision 0050).
+    "after the automatic restore of command",
 ];
+/// Faulted outcomes the holds property reached: pending restores resumed,
+/// resumes refused over a hand edit then forced, and restores that failed
+/// before changing anything.
+static RESUMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAILED_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The refusal of dismiss or release while an automatic restore is pending.
+const PENDING: &str = "stopped partway after changing files. Run `saqta undo";
+
+/// Check 4's ledger: every file on disk at the start of an agent command or
+/// Saqta action, and the entries that a hand edit exempted.
+#[derive(Default)]
+struct Ledger {
+    snapshots: Vec<Tree>,
+    exempt: std::collections::BTreeSet<(usize, std::path::PathBuf)>,
+    replaced_by_hand: std::collections::HashSet<Vec<u8>>,
+}
+
+/// A person saves `data` at `name` with an editor. False when the name
+/// can't take a file.
+fn hand_edit(root: &Path, name: &Path, data: &[u8], ledger: &mut Ledger) -> bool {
+    let path = root.join(name);
+    let parent_is_dir = path
+        .parent()
+        .and_then(|p| fs::symlink_metadata(p).ok())
+        .is_some_and(|m| m.is_dir());
+    let current = fs::symlink_metadata(&path).ok();
+    if !parent_is_dir || current.as_ref().is_some_and(|m| m.is_dir()) {
+        return false;
+    }
+    // Content this edit replaces is exempt, wherever it was
+    // required: the person destroyed it, not Saqta. So are the
+    // contents the file only grew from since the last snapshot
+    // that saw something else there: Saqta keeps no copy of
+    // growth, the original is the live prefix.
+    if let Some(Entry::File(old)) = snapshot(root).get(name) {
+        ledger.replaced_by_hand.insert(old.clone());
+        for (k, tree) in ledger.snapshots.iter().enumerate().rev() {
+            match tree.get(name) {
+                Some(Entry::File(c)) if old.starts_with(c) => {
+                    ledger.exempt.insert((k, name.to_path_buf()));
+                }
+                _ => break,
+            }
+        }
+        // The file may have grown under another name and been
+        // moved here since (a rename or an exchange): its
+        // earlier, shorter contents are its prefix.
+        for (k, tree) in ledger.snapshots.iter().enumerate() {
+            for (p, entry) in tree {
+                if let Entry::File(c) = entry
+                    && !c.is_empty()
+                    && c.len() < old.len()
+                    && old.starts_with(c)
+                {
+                    ledger.exempt.insert((k, p.clone()));
+                }
+            }
+        }
+    }
+    // An editor's save: a new file renamed over the old name, so
+    // a kept hard link of the old file is never written through.
+    let temp = path.with_file_name(".hand-edit");
+    fs::write(&temp, data).unwrap();
+    fs::rename(&temp, &path).unwrap();
+    true
+}
+
+fn pending(s: &Sandbox, id: u64) -> bool {
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let hold = home.join(format!("holds/{id}"));
+    hold.join("plan").exists() && !hold.join("ready").exists()
+}
+
+/// Finish an automatic restore that failed partway, the way its messages
+/// say: dismiss refuses and names `saqta undo N --resume`; after a hand edit
+/// on a path it still has to restore, the resume refuses and names
+/// `--resume --force`, which finishes it.
+fn finish_pending(
+    s: &Sandbox,
+    root: &Path,
+    id: u64,
+    edit: Option<(u8, Vec<u8>)>,
+    (before, result): (&[Option<Entry>], &[Option<Entry>]),
+    ledger: &mut Ledger,
+) {
+    let o = run(s.saqta(&["dismiss", &id.to_string()]));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    if o.status.success() || !stderr.contains(PENDING) {
+        step_failed(&o, "dismiss of a pending restore");
+    }
+    let names = hold_names(s, root, id);
+    // Held paths the restore hasn't put back yet still have the command's
+    // result there, when that differs from what it puts back.
+    let now = snapshot(root);
+    let unrestored: Vec<&std::path::PathBuf> = names
+        .iter()
+        .zip(before.iter().zip(result))
+        .filter(|(name, (before, result))| before != result && now.get(*name) == result.as_ref())
+        .map(|(name, _)| name)
+        .collect();
+    let edited = match (&edit, unrestored.is_empty()) {
+        (Some((pick, data)), false) => {
+            let name = unrestored[usize::from(*pick) % unrestored.len()];
+            hand_edit(root, name, data, ledger)
+        }
+        _ => false,
+    };
+    ledger.snapshots.push(snapshot(root));
+    let resume = |force: bool| {
+        let mut c = s.saqta(&["undo", &id.to_string(), "--resume"]);
+        if force {
+            c.arg("--force");
+        }
+        run(c)
+    };
+    let o = resume(false);
+    if edited {
+        if o.status.success() || !documented(&o) {
+            step_failed(&o, "resume over a hand edit (must refuse)");
+        }
+        let o = resume(true);
+        if !o.status.success() {
+            step_failed(&o, "resume --force");
+        }
+        FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else if !o.status.success() {
+        step_failed(&o, "resume");
+    }
+    assert!(!pending(s, id), "the resume finished the restore of {id}");
+    RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 fn documented(o: &std::process::Output) -> bool {
     let stderr = String::from_utf8_lossy(&o.stderr);
     o.status.code() != Some(0) && DOCUMENTED.iter().any(|d| stderr.contains(d))
@@ -1291,9 +1486,7 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
     // Check 4's ledger: (snapshot, path, content) for every file on disk at
     // the start of an agent command or Saqta action, and the entries that a
     // hand edit exempted.
-    let mut snapshots: Vec<Tree> = Vec::new();
-    let mut exempt: std::collections::BTreeSet<(usize, std::path::PathBuf)> = Default::default();
-    let mut replaced_by_hand: std::collections::HashSet<Vec<u8>> = Default::default();
+    let mut ledger = Ledger::default();
     let mut holds: Vec<Held> = Vec::new();
     let mut fired = 0;
     let mut commands = 0;
@@ -1301,12 +1494,16 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
         let note = |what: &str| {
             let _ = fs::write(s.dir.join("last-step.txt"), format!("step {i}: {what}"));
         };
+        let (step, fault) = match step {
+            Step::Faulty(ops, fault) => (Step::Agent(ops), Some(fault)),
+            step => (step, None),
+        };
         match step {
             Step::Agent(ops) => {
                 note("agent");
                 commands += 1;
                 let before = snapshot(&root);
-                snapshots.push(before.clone());
+                ledger.snapshots.push(before.clone());
                 let result = shadow_result(&s, &root, &ops);
                 let batch = serde_json::to_vec(&Batch {
                     processes: vec![ops],
@@ -1314,16 +1511,52 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
                 .unwrap();
                 let mut c = s.exec(&["--session", "harness", "--", BIN, "__harness"]);
                 c.arg(&root).current_dir(&root);
+                match &fault {
+                    Some(Fault::UnknownPost(slot)) => {
+                        let suffix = Path::new("/").join(ops_name(*slot));
+                        c.env("SAQTA_TEST_SNAPSHOT_FAIL", suffix);
+                    }
+                    Some(Fault::FailBefore) => {
+                        c.env("SAQTA_TEST_FAIL_RESTORE_AFTER", "0");
+                    }
+                    Some(Fault::FailPartway(k, _)) => {
+                        c.env("SAQTA_TEST_FAIL_RESTORE_AFTER", k.to_string());
+                    }
+                    None => {}
+                }
                 let o = Running::spawn(c, Some(&batch)).output();
                 let after = snapshot(&root);
+                let id = last_id(&s);
+                let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+                let planned = home.join(format!("holds/{id}/plan")).exists();
                 match o.status.code() {
-                    Some(0) => assert_eq!(
-                        after, result,
-                        "a command without a hold left its own result"
-                    ),
+                    Some(0) => {
+                        assert_eq!(
+                            after, result,
+                            "a command without a hold left its own result"
+                        );
+                        if matches!(fault, Some(Fault::FailBefore))
+                            && String::from_utf8_lossy(&o.stderr).contains("could not put back")
+                        {
+                            FAILED_BEFORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    // A restore that failed before changing anything left no
+                    // hold; R1 still stopped the command.
+                    Some(77) if !planned && matches!(fault, Some(Fault::FailBefore)) => {
+                        FAILED_BEFORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     Some(77) => {
                         fired += 1;
-                        let id = last_id(&s);
+                        if pending(&s, id) {
+                            let Some(Fault::FailPartway(_, edit)) = fault.clone() else {
+                                step_failed(&o, "agent command left a pending restore")
+                            };
+                            let names = hold_names(&s, &root, id);
+                            let restore = (&at(&before, &names)[..], &at(&result, &names)[..]);
+                            finish_pending(&s, &root, id, edit, restore, &mut ledger);
+                        }
+                        let after = snapshot(&root);
                         let names = hold_names(&s, &root, id);
                         // Check 1: every held path has its content from before.
                         assert_eq!(
@@ -1345,59 +1578,16 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
             }
             Step::Hand(slot, data) => {
                 note("hand");
-                let name = ops_name(slot);
-                let path = root.join(&name);
-                let parent_is_dir = path
-                    .parent()
-                    .and_then(|p| fs::symlink_metadata(p).ok())
-                    .is_some_and(|m| m.is_dir());
-                let current = fs::symlink_metadata(&path).ok();
-                if !parent_is_dir || current.as_ref().is_some_and(|m| m.is_dir()) {
-                    continue;
-                }
-                // Content this edit replaces is exempt, wherever it was
-                // required: the person destroyed it, not Saqta. So are the
-                // contents the file only grew from since the last snapshot
-                // that saw something else there: Saqta keeps no copy of
-                // growth, the original is the live prefix.
-                if let Some(Entry::File(old)) = snapshot(&root).get(&name) {
-                    replaced_by_hand.insert(old.clone());
-                    for (k, tree) in snapshots.iter().enumerate().rev() {
-                        match tree.get(&name) {
-                            Some(Entry::File(c)) if old.starts_with(c) => {
-                                exempt.insert((k, name.clone()));
-                            }
-                            _ => break,
-                        }
-                    }
-                    // The file may have grown under another name and been
-                    // moved here since (a rename or an exchange): its
-                    // earlier, shorter contents are its prefix.
-                    for (k, tree) in snapshots.iter().enumerate() {
-                        for (p, entry) in tree {
-                            if let Entry::File(c) = entry
-                                && !c.is_empty()
-                                && c.len() < old.len()
-                                && old.starts_with(c)
-                            {
-                                exempt.insert((k, p.clone()));
-                            }
-                        }
-                    }
-                }
-                // An editor's save: a new file renamed over the old name, so
-                // a kept hard link of the old file is never written through.
-                let temp = path.with_file_name(".hand-edit");
-                fs::write(&temp, &data).unwrap();
-                fs::rename(&temp, &path).unwrap();
+                hand_edit(&root, &ops_name(slot), &data, &mut ledger);
             }
+            Step::Faulty(..) => unreachable!("an agent step with its fault"),
             Step::Release(pick) => {
                 let Some(hold) = pick_hold(&mut holds, pick, true) else {
                     continue;
                 };
                 note(&format!("release {}", hold.id));
                 let start = snapshot(&root);
-                snapshots.push(start.clone());
+                ledger.snapshots.push(start.clone());
                 let o = run(s.saqta(&["release", &hold.id.to_string()]));
                 if o.status.success() {
                     let rid = last_id(&s);
@@ -1428,7 +1618,7 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
                 };
                 note(&format!("undo release {rid}"));
                 let start = snapshot(&root);
-                snapshots.push(start.clone());
+                ledger.snapshots.push(start.clone());
                 let o = undo(&s, rid);
                 if o.status.success() {
                     // Check 2: undoing the release brings back the content
@@ -1452,7 +1642,7 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
                 };
                 note(&format!("dismiss {}", hold.id));
                 let start = snapshot(&root);
-                snapshots.push(start.clone());
+                ledger.snapshots.push(start.clone());
                 let o = run(s.saqta(&["dismiss", &hold.id.to_string()]));
                 if !o.status.success() {
                     step_failed(&o, "dismiss");
@@ -1471,7 +1661,7 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
                 }
                 let id = ids[usize::from(pick) % ids.len()];
                 note(&format!("undo --force {id}"));
-                snapshots.push(snapshot(&root));
+                ledger.snapshots.push(snapshot(&root));
                 let o = run(s.saqta(&["undo", &id.to_string(), "--force"]));
                 if !o.status.success() && !documented(&o) {
                     step_failed(&o, "undo --force");
@@ -1487,7 +1677,7 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
     }
     // Check 4: undo everything newest first, with --force after a refusal.
     let _ = fs::write(s.dir.join("last-step.txt"), "final undo");
-    snapshots.push(snapshot(&root));
+    ledger.snapshots.push(snapshot(&root));
     for id in all_ids(&s) {
         if undone(&s, id) {
             continue;
@@ -1514,12 +1704,27 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
             kept.extend(versions(&entry.path()));
         }
     }
+    // Versions an automatic restore moved aside, logged in its recovery.log
+    // (decisions 0023 and 0050). Only `restore`: a dismissed hold's agent
+    // copies can't be put back by any command, so they never count.
+    if let Ok(holds) = fs::read_dir(home.join("holds")) {
+        for entry in holds {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.parse::<u64>().is_ok())
+            {
+                kept.extend(versions(&entry.path().join("restore")));
+            }
+        }
+    }
     let kept: std::collections::HashSet<Vec<u8>> = kept.into_iter().collect();
-    for (k, tree) in snapshots.iter().enumerate() {
+    for (k, tree) in ledger.snapshots.iter().enumerate() {
         for (name, entry) in tree {
             if let Entry::File(content) = entry
-                && !exempt.contains(&(k, name.clone()))
-                && !replaced_by_hand.contains(content)
+                && !ledger.exempt.contains(&(k, name.clone()))
+                && !ledger.replaced_by_hand.contains(content)
             {
                 assert!(
                     kept.contains(content),
@@ -1557,6 +1762,38 @@ fn hold_restore_aliases_are_not_moved_by_a_later_command() {
 /// The command deletes a precious file, then exchanges another file with
 /// the directory that held it. The hold must undo the exchange too, or it
 /// can't put the precious file back.
+/// A restore that fails after its first step, on a held file the command
+/// wrote and then deleted, resumes to the person's version (decision 0050).
+/// The resume moves the command's intermediate version, which the failed
+/// restore had put back, to holds/1/restore.
+#[test]
+fn hold_restore_failing_partway_over_a_written_then_deleted_file_resumes() {
+    check_holds(vec![Step::Faulty(
+        vec![
+            Op {
+                kind: 4,
+                a: 7,
+                b: 0,
+                n: 9,
+                data: vec![],
+            },
+            op(9, 7, 0),
+        ],
+        Fault::FailPartway(1, None),
+    )]);
+}
+
+/// A person saves a held path the failed restore hasn't put back yet: the
+/// resume refuses, and `--resume --force` moves the save to holds/1/restore
+/// and finishes (decision 0050).
+#[test]
+fn hold_resume_over_a_hand_edit_refuses_then_force_keeps_the_edit() {
+    check_holds(vec![Step::Faulty(
+        vec![op(9, 11, 0), op(9, 10, 0), op(9, 12, 0)],
+        Fault::FailPartway(1, Some((0, vec![0]))),
+    )]);
+}
+
 #[test]
 fn hold_follows_an_exchange_of_the_held_files_directory() {
     check_holds(vec![Step::Agent(vec![op(9, 10, 0), op(8, 6, 2)])]);
@@ -2578,7 +2815,12 @@ proptest! {
         let commands = AGENT_COMMANDS.fetch_add(ran, Relaxed) + ran;
         let holds = HOLDS_FIRED.fetch_add(fired, Relaxed) + fired;
         if cases.is_multiple_of(50) {
-            eprintln!("holds property: {cases} cases, {commands} agent commands, {holds} held");
+            eprintln!(
+                "holds property: {cases} cases, {commands} agent commands, {holds} held; faults: {} resumed, {} refused then forced, {} failed before any change",
+                RESUMED.load(Relaxed),
+                FORCED.load(Relaxed),
+                FAILED_BEFORE.load(Relaxed)
+            );
         }
     }
 }
