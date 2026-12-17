@@ -214,10 +214,13 @@ fn owner(home: &Path, text: &str) -> Option<u64> {
 /// the recovery folder yet: its resume would look for one in later
 /// commands and other recovery folders.
 fn unstaged_sizes(home: &Path, id: u64, backup: &Path) -> Result<bool> {
-    let effects = journal::read_effects(&home.join("cmd").join(id.to_string()))?;
-    Ok(effects
-        .iter()
-        .any(|e| e.op == "size" && !backup.join(format!("size-{}", e.seq)).exists()))
+    let r = journal::load(home, id)?;
+    // The same selection as `Undo::prepare_sizes`.
+    Ok(r.effects.iter().any(|e| {
+        e.op == "size"
+            && r.outcomes.get(&e.seq) != Some(&false)
+            && !backup.join(format!("size-{}", e.seq)).exists()
+    }))
 }
 
 /// Every command after `id`, and every command with a recovery folder.
