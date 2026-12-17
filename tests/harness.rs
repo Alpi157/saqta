@@ -6,7 +6,7 @@ mod ops;
 use ops::{Batch, Op};
 use proptest::{
     prelude::*,
-    test_runner::{Config, FileFailurePersistence},
+    test_runner::{Config, FileFailurePersistence, RngSeed},
 };
 use std::{fs, path::Path};
 
@@ -26,7 +26,16 @@ fn operation() -> impl Strategy<Value = Op> {
             data,
         })
 }
+/// The seed every ordinary run replays, so a red run points at the change
+/// and not at a rare old bug a new draw happened to reach (decision 0049).
+/// `PROPTEST_RNG_SEED` overrides it; the nightly workflow sets a fresh one.
+/// Keep it a plain decimal literal: the harness workflow reads it.
+const DEFAULT_SEED: u64 = 461468686363576967;
 fn config() -> Config {
+    // In proptest 1.12, Config::default() reads PROPTEST_RNG_SEED, and the
+    // proptest! macro applies it again over this Config. Unset, the seed is
+    // Random, and the harness replays DEFAULT_SEED instead.
+    let base = Config::default();
     Config {
         cases: std::env::var("SAQTA_HARNESS_CASES")
             .ok()
@@ -35,7 +44,11 @@ fn config() -> Config {
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
             "tests/harness.proptest-regressions",
         ))),
-        ..Config::default()
+        rng_seed: match base.rng_seed {
+            RngSeed::Random => RngSeed::Fixed(DEFAULT_SEED),
+            seed => seed,
+        },
+        ..base
     }
 }
 fn seed(root: &Path) {

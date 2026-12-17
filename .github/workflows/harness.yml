@@ -1,8 +1,23 @@
 name: Model-based filesystem harness
+# Seeds (decision 0049). Ordinary runs replay the fixed default seed in
+# tests/harness.rs, so a red result points at the change, not at an old rare
+# bug. The nightly schedule keeps hunting: it draws a fresh random u64 each
+# night. A manual run takes an optional seed: empty replays the default (the
+# merge check: gh workflow run harness.yml --ref <branch>), a number replays
+# that seed, and "random" draws a fresh one. The seed is printed at the top
+# of the log and in the job summary, and kept in the failure artifact. Replay
+# a failure locally with PROPTEST_RNG_SEED=<seed> and the case counts below.
+# PROPTEST_RNG_SEED is never set to an empty string: proptest would only warn.
 on:
   schedule:
     - cron: '23 2 * * *'
   workflow_dispatch:
+    inputs:
+      seed:
+        description: 'Empty: the default seed (merge check). A number: that seed. "random": a fresh seed.'
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
 jobs:
@@ -20,11 +35,38 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal
+      - name: Choose the seed
+        env:
+          EVENT: ${{ github.event_name }}
+          SEED_INPUT: ${{ inputs.seed }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT == schedule || $SEED_INPUT == random ]]; then
+            seed=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
+            how='fresh random seed'
+          elif [[ -z $SEED_INPUT ]]; then
+            seed=$(sed -n 's/^const DEFAULT_SEED: u64 = \([0-9]*\);$/\1/p' tests/harness.rs)
+            how='default seed from tests/harness.rs'
+          elif [[ $SEED_INPUT =~ ^(0|[1-9][0-9]{0,19})$ ]] &&
+            { ((${#SEED_INPUT} < 20)) || [[ $SEED_INPUT < 18446744073709551616 ]]; }; then
+            seed=$SEED_INPUT
+            how='seed given to the manual run'
+          else
+            echo "::error::seed must be empty, a u64 or \"random\", not \"$SEED_INPUT\""
+            exit 1
+          fi
+          [[ $seed =~ ^[0-9]+$ ]] || { echo '::error::no seed chosen'; exit 1; }
+          if [[ $how != default* ]]; then
+            echo "PROPTEST_RNG_SEED=$seed" >> "$GITHUB_ENV"
+          fi
+          mkdir -p target
+          replay="PROPTEST_RNG_SEED=$seed SAQTA_HARNESS_CASES=$SAQTA_HARNESS_CASES SAQTA_HARNESS_RULES_CASES=$SAQTA_HARNESS_RULES_CASES PROPTEST_MAX_SHRINK_ITERS=$PROPTEST_MAX_SHRINK_ITERS cargo test --locked --test harness"
+          printf 'harness seed: %s (%s)\nreplay: %s\n' "$seed" "$how" "$replay" | tee target/harness-seed.txt
+          printf '### Harness seed\n\n`%s` (%s)\n\nReplay: `%s`\n' "$seed" "$how" "$replay" >> "$GITHUB_STEP_SUMMARY"
       - name: Run the harness
         run: |
-          mkdir -p target
           set -o pipefail
-          cargo test --locked --test harness -- --nocapture 2>&1 | tee target/harness-nightly.log
+          { cat target/harness-seed.txt; cargo test --locked --test harness -- --nocapture; } 2>&1 | tee target/harness-nightly.log
       - name: Keep failing seeds, syscall results and fixtures
         if: failure()
         uses: actions/upload-artifact@v4
@@ -33,6 +75,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           path: |
+            target/harness-seed.txt
             tests/harness.proptest-regressions
             target/harness-nightly.log
             target/saqta-tests/harness-*/
