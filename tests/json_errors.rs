@@ -31,10 +31,7 @@ fn check(s: &Sandbox, args: &[&str], file: &std::path::Path) {
 fn inspection_and_undo_json_errors_identify_the_source_file() {
     let cases: &[(&[&str], &str)] = &[
         (&["undo", "1"], "cmd/1/meta"),
-        (&["log", "--json"], "cmd/1/meta"),
         (&["show", "1", "--json"], "cmd/1/meta"),
-        (&["status"], "cmd/1/meta"),
-        (&["gc", "--dry-run"], "cmd/1/meta"),
         (&["show", "1"], "cmd/1/child"),
         (&["show", "1"], "cmd/1/end"),
         (&["show", "1"], "cmd/1/outcomes-positive.json"),
@@ -56,6 +53,47 @@ fn inspection_and_undo_json_errors_identify_the_source_file() {
         fs::write(&file, b"not json\n").unwrap();
         check(&s, args, &file);
     }
+}
+
+/// A damaged record never stops a store-wide pass (decision 0051): log,
+/// status and gc succeed and name the damaged file in a stable field.
+#[test]
+fn store_wide_passes_name_a_damaged_record_and_go_on() {
+    let s = fixture();
+    let file = home(&s).join("cmd/1/meta");
+    fs::write(&file, b"not json\n").unwrap();
+    let path = encoded_path(&file);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let o = run(s.saqta(args));
+        assert_success(&o);
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let log = json(&["log", "--json"]);
+    let entry = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == 1)
+        .unwrap();
+    assert_eq!(entry["status"], "damaged");
+    assert!(entry["damaged"].as_str().unwrap().contains(&path), "{log}");
+    let gc = json(&["gc", "--dry-run", "--json"]);
+    let damaged = gc["damaged"].as_array().unwrap();
+    assert!(
+        damaged
+            .iter()
+            .any(|d| d["id"] == 1 && d["reason"].as_str().unwrap().contains(&path)),
+        "{gc}"
+    );
+    let status = run(s.saqta(&["status"]));
+    assert_success(&status);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("damaged record, kept: command 1: ") && l.contains(&path)),
+        "{text}"
+    );
+    assert!(file.exists());
 }
 
 #[test]

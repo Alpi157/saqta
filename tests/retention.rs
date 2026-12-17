@@ -2,6 +2,7 @@ mod common;
 use common::*;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -186,10 +187,38 @@ fn cachedir_tag_and_shared_preimages_keep_nonregenerable_references() {
     pad(&s, &p);
     assert!(gc(&s, &[])["collections"].as_array().unwrap().is_empty());
 }
+/// Each file's name and bytes under `root`, without times.
+fn contents_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if path.is_dir() {
+                out.insert(relative, b"/".to_vec());
+                stack.push(path);
+            } else {
+                out.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+/// The project tree after an uninterrupted undo of `rm file && touch ready`.
+fn uninterrupted_undo() -> BTreeMap<PathBuf, Vec<u8>> {
+    let (s, p) = capture_fixture("gc-protection-reference");
+    fs::write(p.join("file"), "original").unwrap();
+    assert_success(&script(&s, &p, "rm file && touch ready"));
+    pad(&s, &p);
+    assert_success(&run(s.saqta(&["undo", "1"])));
+    contents_tree(&p)
+}
 #[test]
 fn running_and_interrupted_undo_are_protected() {
     let (s, p) = capture_fixture("gc-protection");
     fs::write(p.join("file"), "original").unwrap();
+    let before = tree_hash(&p);
     let mut c = s.exec(&[
         "-c",
         "rm file && touch ready && timeout --foreground 30 sh -c 'until [ -e ../release ]; do sleep 0.01; done'",
@@ -208,19 +237,22 @@ fn running_and_interrupted_undo_are_protected() {
     c.env("SAQTA_TEST_ABORT_AFTER", "1");
     assert_eq!(run(c).status.code(), Some(86));
     let deferred = gc(&s, &["--max-size", "0"]);
+    let reason = deferred["deferred"].as_str().unwrap();
+    assert!(reason.contains("undo in progress"), "{reason}");
+    // Only what command 1's undo may read is kept (decision 0051).
     assert!(
-        deferred["deferred"]
-            .as_str()
-            .unwrap()
-            .contains("undo in progress")
+        reason.contains("undo in progress for command 1: collection deferred for commands 1 "),
+        "{reason}"
     );
     assert!(
-        home(&s).join("cmd/2").exists(),
-        "keep other undo folders that may hold inode handles"
+        !home(&s).join("cmd/2").exists(),
+        "an unrelated command is collected while the undo is unfinished"
     );
     assert!(home(&s).join("cmd/1/undo-in-progress").exists());
     assert_success(&run(s.saqta(&["undo", "1", "--resume"])));
     assert_eq!(fs::read(p.join("file")).unwrap(), b"original");
+    assert_tree(&before, &p);
+    assert_eq!(contents_tree(&p), uninterrupted_undo());
 }
 #[test]
 fn incremental_history_does_not_reparse_seventy_thousand_effects() {

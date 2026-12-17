@@ -7,9 +7,11 @@
 //! touched the temp root. Everything else keeps the normal retention.
 use crate::{
     journal::{self, Effect, Meta, State},
-    paths, sys,
+    paths,
+    restore::dependencies::Keep,
+    sys,
 };
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -64,8 +66,17 @@ struct Creation {
 /// number of kept copies removed.
 pub fn sweep(home: &Path) -> Result<usize> {
     let _ = fs::remove_file(home.join(PENDING));
-    if unfinished_restore(home)? {
-        return Ok(0);
+    // What unfinished restores may read stays, as for gc (decision 0051).
+    let mut keep: BTreeSet<u64> = BTreeSet::new();
+    for u in crate::restore::dependencies::unfinished(home) {
+        match &u.keep {
+            Keep::Set(ids) => keep.extend(ids),
+            Keep::Store(reason) => bail!(
+                "{}: can't tell what it reads ({reason}); rotation waits until {} finishes it",
+                u.describe(),
+                u.exit()
+            ),
+        }
     }
     let marked = marked(home)?;
     let Some(newest) = marked.last().map(|c| c.id) else {
@@ -73,8 +84,10 @@ pub fn sweep(home: &Path) -> Result<usize> {
     };
     let temp_root = paths::temp_root();
     let mut removed = 0;
+    let mut errors = Vec::new();
     for c in &marked {
         if c.id >= newest
+            || keep.contains(&c.id)
             || c.end_ns.is_none()
             || c.folder.join(SWEPT).exists()
             || c.folder.join("undone").exists()
@@ -89,25 +102,19 @@ pub fn sweep(home: &Path) -> Result<usize> {
         if sys::flock_exclusive(lock.as_raw_fd(), true).is_err() {
             continue;
         }
-        removed += expire(home, c, &marked, &temp_root)?;
-        journal::private_file(&c.folder.join(SWEPT))?;
-    }
-    Ok(removed)
-}
-
-/// An undo or an automatic restore that hasn't finished may hold shared inode
-/// handles: gc defers for the same reason.
-fn unfinished_restore(home: &Path) -> Result<bool> {
-    for entry in fs::read_dir(home.join("cmd"))? {
-        let entry = entry?;
-        let Some(id) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
-            continue;
-        };
-        if entry.path().join("undo-in-progress").exists() || crate::hold::pending(home, id) {
-            return Ok(true);
+        // One command's failure never stops the others.
+        match expire(home, c, &marked, &temp_root) {
+            Ok(n) => {
+                removed += n;
+                journal::private_file(&c.folder.join(SWEPT))?;
+            }
+            Err(e) => errors.push(format!("command {}: {e:#}", c.id)),
         }
     }
-    Ok(false)
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(removed)
 }
 
 fn marked(home: &Path) -> Result<Vec<Marked>> {
@@ -170,7 +177,11 @@ fn creations(
         {
             continue;
         }
-        let created: BTreeSet<String> = journal::read_effects(&c.folder)?
+        // An unreadable record names no creation, so rotation keeps more.
+        let Ok(effects) = journal::read_effects(&c.folder) else {
+            continue;
+        };
+        let created: BTreeSet<String> = effects
             .into_iter()
             .filter(|e| e.op == "create" && wanted.contains(e.path.as_str()))
             .filter(|e| journal::path(&e.path).is_ok_and(|p| p.starts_with(temp_root)))
@@ -179,7 +190,10 @@ fn creations(
         if created.is_empty() {
             continue;
         }
-        for (path, state) in journal::post_states(&c.folder)?.known {
+        let Ok(posts) = journal::post_states(&c.folder) else {
+            continue;
+        };
+        for (path, state) in posts.known {
             if let Some(state) = state
                 && created.contains(&path)
             {
