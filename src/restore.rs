@@ -2106,6 +2106,13 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
                 {
                     continue;
                 }
+                // A hold: this command never changed the name, and it holds
+                // another file now, so it is no name of the held file. The
+                // hold leaves it as it is and never stops over it
+                // (decision 0048).
+                if automatic && !current.same_inode(actual) {
+                    continue;
+                }
                 // --force: the name no longer holds the file an earlier
                 // restore put there, so it is not repaired. What is there
                 // stays, and this command's own paths get their versions.

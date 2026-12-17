@@ -2331,6 +2331,78 @@ fn force_undo_of_a_file_grown_twice_overwritten_and_deleted_keeps_every_version(
     ]);
 }
 
+/// Found by the GitHub harness: a hold put a file back through a second
+/// name, then the person saved that name like an editor, so it holds a new
+/// file. A later hold of the file through its first name must not treat
+/// the saved name as another name of the file, or stop over it.
+#[test]
+fn hold_ignores_a_recorded_alias_now_holding_another_file() {
+    check_holds(vec![
+        Step::Agent(vec![op(9, 13, 0), op(12, 10, 13)]),
+        Step::Agent(vec![op(7, 13, 14)]),
+        Step::Agent(vec![op(4, 10, 0), op(9, 14, 0)]),
+        Step::Hand(14, vec![]),
+        Step::Agent(vec![op(4, 10, 0)]),
+    ]);
+}
+
+/// The story of `hold_ignores_a_recorded_alias_now_holding_another_file`,
+/// step by step. A hold put file X back as d2/f0 and d4/f0. The person then
+/// saved d4/f0 like an editor, so it holds a new file. The next hold of X
+/// through d2/f0 puts back d2/f0 and leaves the person's d4/f0 alone,
+/// without naming it.
+#[test]
+fn hold_leaves_a_name_saved_by_the_person_since_an_earlier_hold() {
+    use std::os::unix::fs::MetadataExt;
+    let (mut s, root) = capture_fixture("hold-stale-alias");
+    s.env.remove(std::ffi::OsStr::new("SAQTA_RULES"));
+    let root = fs::canonicalize(&root).unwrap();
+    seed_rules(&s, &root);
+    let agent = |ops: Vec<Op>| {
+        let batch = serde_json::to_vec(&Batch {
+            processes: vec![ops],
+        })
+        .unwrap();
+        let mut c = s.exec(&["--session", "harness", "--", BIN, "__harness"]);
+        c.arg(&root).current_dir(&root);
+        Running::spawn(c, Some(&batch)).output()
+    };
+    // d3/f1 becomes a second name of d2/f0, then moves over d4/f0.
+    assert_success(&agent(vec![op(9, 13, 0), op(12, 10, 13)]));
+    assert_success(&agent(vec![op(7, 13, 14)]));
+    // Command 3 truncates the file and deletes d4/f0; its hold puts both back.
+    let held = agent(vec![op(4, 10, 0), op(9, 14, 0)]);
+    assert_eq!(held.status.code(), Some(77), "{held:?}");
+    // The person saves d4/f0 like an editor: a new file renamed over it.
+    let saved = b"the person's own save\n";
+    fs::write(root.join("d4/f0.tmp"), saved).unwrap();
+    fs::rename(root.join("d4/f0.tmp"), root.join("d4/f0")).unwrap();
+    let person = fs::metadata(root.join("d4/f0")).unwrap();
+    let before = fs::read(root.join("d2/f0")).unwrap();
+    assert!(!before.is_empty());
+    assert_ne!(
+        fs::metadata(root.join("d2/f0")).unwrap().ino(),
+        person.ino()
+    );
+    // Command 4 truncates the file through d2/f0 and is held.
+    let held = agent(vec![op(4, 10, 0)]);
+    assert_eq!(held.status.code(), Some(77), "{held:?}");
+    let id = last_id(&s);
+    assert_eq!(id, 4);
+    assert_eq!(fs::read(root.join("d2/f0")).unwrap(), before);
+    assert_eq!(fs::read(root.join("d4/f0")).unwrap(), saved);
+    let now = fs::metadata(root.join("d4/f0")).unwrap();
+    assert_eq!((now.dev(), now.ino()), (person.dev(), person.ino()));
+    let message =
+        String::from_utf8_lossy(&held.stderr).to_string() + &String::from_utf8_lossy(&held.stdout);
+    assert!(!message.contains("d4/f0"), "{message}");
+    let shown = run(s.saqta(&["show", "4"]));
+    assert_success(&shown);
+    let shown = String::from_utf8_lossy(&shown.stdout);
+    assert!(!shown.contains("d4/f0"), "{shown}");
+    assert!(!shown.contains("could not"), "{shown}");
+}
+
 /// What happens to the held file after its hold.
 #[derive(Clone, Copy)]
 enum AfterHold {
