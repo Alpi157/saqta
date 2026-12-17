@@ -4,7 +4,7 @@ Saqta checks captured changes after an agent command. Nothing prints when there
 is no valuable change. A change kept for manual undo prints one line with its
 command ID. An automatic restore prints a reason, up to three example paths, and
 a suggested action on stderr. The foreground command exits with code 77 after
-restoration. On a mixed hold, the advice follows the highest-priority rule.
+restoration, and otherwise keeps its own exit status. On a mixed hold, the advice follows the highest-priority rule.
 Except for R1, which stops the command, the message says the command ran to the
 end and that Saqta put back only the listed files.
 
@@ -194,9 +194,26 @@ still applies.
 ## Holds and release
 
 Use `saqta status` to list open holds and `saqta log` or `saqta show ID` to
-inspect them. The held versions are in `$SAQTA_HOME/holds/ID/`. If automatic
-restore stops partway, resume it with `saqta undo ID --resume`. A later
+inspect them. The held versions are in `$SAQTA_HOME/holds/ID/`. A later
 `saqta undo ID` reverses the original command's remaining effects.
+
+When Saqta's own step fails, the command keeps its exit status: 77 only when
+Saqta stopped the command (R1) or changed files after it, never 125 once the
+command started (decision 0050).
+
+- If the automatic restore fails before changing any file, there is no hold.
+  The message names the files Saqta couldn't put back and says the person can
+  restore them with `saqta undo ID` in their own terminal. `saqta show ID`
+  gives the reason.
+- If it fails after changing files, the command exits 77 and the restore is
+  pending. `saqta undo ID --resume` finishes it. If that refuses over newer
+  work, `saqta undo ID --resume --force` moves the newer version to
+  `$SAQTA_HOME/holds/ID/restore/` and finishes. Dismiss and release name both
+  exits until then.
+- After a background job, the session's next command prints a one-time notice
+  naming the exit, and `saqta status` lists it.
+- A change whose state Saqta can't read after the command is not held. The
+  kept notice counts it and `saqta show ID` gives the reason.
 
 A person can run `saqta release ID` from their own terminal to apply the held
 versions. That means a separate terminal, not one inside an agent session: in

@@ -397,6 +397,20 @@ impl Rule {
     }
 }
 
+/// Up to three names relative to the project, then how many more.
+pub fn listed(names: &BTreeSet<PathBuf>, project: &Path) -> String {
+    let mut listed = names
+        .iter()
+        .take(3)
+        .map(|p| message_path(p.strip_prefix(project).unwrap_or(p)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > 3 {
+        listed.push_str(&format!(" (+{} more)", names.len() - 3));
+    }
+    listed
+}
+
 /// The hold message's line for other names of a held file that the hold
 /// put back (decision 0048).
 fn also_put_back(also: &BTreeSet<String>, project: &Path) -> String {

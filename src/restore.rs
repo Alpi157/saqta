@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashSet},
     ffi::{CString, OsStr},
     fs::{self, File, OpenOptions},
@@ -124,6 +125,13 @@ struct Undo {
     lost_prefixes: BTreeSet<u64>,
     /// --force: make a missing parent folder instead of stopping partway.
     force: bool,
+    /// The command being undone, for messages.
+    id: u64,
+    /// This run continues an undo that stopped partway.
+    resuming: bool,
+    /// Set just before the first action runs: from then on, files may have
+    /// changed (decision 0050).
+    began: Rc<Cell<bool>>,
 }
 impl Undo {
     fn parent(&self, p: &Path) -> io::Result<Parent> {
@@ -1151,6 +1159,66 @@ impl Undo {
             libc::RENAME_NOREPLACE,
         )
     }
+    /// Publish `from` at `to`, a path outside the store that must be free.
+    /// Something there now is newer work, written since this undo planned
+    /// the step. A resumed --force run moves it to the recovery folder,
+    /// logged like any displaced version, and publishes; any other run
+    /// refuses and names that command (decision 0050).
+    fn publish(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        match self.rename(from, to) {
+            Err(e) => {
+                self.occupied(to, e)?;
+                self.rename(from, to)
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+    /// A publication to `to` failed with `e`. Ok when the newer version
+    /// there was moved aside and the caller may try again.
+    fn occupied(&mut self, to: &Path, e: io::Error) -> io::Result<()> {
+        match e {
+            e if e.raw_os_error() == Some(libc::EEXIST) && !to.starts_with(&self.home) => {
+                if !(self.force && self.resuming) {
+                    return Err(io::Error::other(format!(
+                        "paths changed after the automatic restore of command {} started, or after this undo planned its step: {}; kept both versions. Run `{}` to finish it; the newer version is moved to {} first, so nothing is lost",
+                        self.id,
+                        journal::display(to),
+                        undo_command(self.id, true, true),
+                        journal::display(&self.backup_path)
+                    )));
+                }
+                self.displace(to)
+            }
+            e => Err(e),
+        }
+    }
+    fn displace(&mut self, p: &Path) -> io::Result<()> {
+        let at = self.parent(p)?;
+        let Some(raw) = sys::stat_at(at.fd.as_raw_fd(), &at.name)? else {
+            return Ok(());
+        };
+        let st = State::at(at.fd.as_raw_fd(), &at.name, &raw);
+        self.recovery.serial += 1;
+        let saved = self.backup_path.join(self.recovery.serial.to_string());
+        writeln!(
+            self.log,
+            "{}\t{}\t{}",
+            self.recovery.serial,
+            journal::display(p),
+            serde_json::to_string(&st).map_err(io::Error::other)?
+        )?;
+        self.log.sync_data()?;
+        // The serial is durable before the move, so a replay never reuses it.
+        self.save_state()?;
+        match self.rename(p, &saved) {
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) && !st.directory() => {
+                let to = self.parent(&saved)?;
+                Self::copy_tree(at.fd.as_raw_fd(), &at.name, to.fd.as_raw_fd(), &to.name)?;
+                sys::unlink_at(at.fd.as_raw_fd(), &at.name, false)
+            }
+            result => result,
+        }
+    }
 }
 
 pub fn snapshot_entry(root: i32, path: &Path, target: i32, name: &str) -> io::Result<()> {
@@ -1584,6 +1652,57 @@ fn report_unrestored(output: &mut Progress<io::Stdout>, record: &journal::Record
     }
 }
 
+/// For a resumed automatic restore: the names of effects not started yet
+/// whose state no longer is what the command left. Only names that no later
+/// effect touches, at, above or below them, are checked: reversing a later
+/// effect may change the others legitimately, and the actions themselves
+/// refuse to replace what they don't expect (`Undo::occupied`).
+fn changed_since_restore_started(
+    root: i32,
+    r: &journal::Record,
+    posts: &BTreeMap<String, Option<State>>,
+    recovery: &Recovery,
+) -> Vec<String> {
+    let in_progress = (recovery.effect != 0 && recovery.completed_through != Some(recovery.effect))
+        .then_some(recovery.effect);
+    let applied: Vec<&Effect> = applied_effects(r).collect();
+    let related = |a: &str, b: &str| {
+        let (Ok(a), Ok(b)) = (journal::path(a), journal::path(b)) else {
+            return true;
+        };
+        a.starts_with(&b) || b.starts_with(&a)
+    };
+    let mut changed = BTreeSet::new();
+    for e in &applied {
+        if recovery.completed_through.is_some_and(|done| e.seq >= done)
+            || Some(e.seq) == in_progress
+        {
+            continue;
+        }
+        for name in [&e.path, &e.path2].into_iter().filter(|n| !n.is_empty()) {
+            let touched_later = applied.iter().any(|later| {
+                later.seq > e.seq
+                    && [&later.path, &later.path2]
+                        .into_iter()
+                        .any(|other| !other.is_empty() && related(name, other))
+            });
+            let Some(expected) = posts.get(name) else {
+                continue;
+            };
+            if touched_later {
+                continue;
+            }
+            let now = journal::path(name)
+                .ok()
+                .and_then(|p| current_unfollowed(root, &p).ok());
+            if now.as_ref() != Some(expected) {
+                changed.insert(name.clone());
+            }
+        }
+    }
+    changed.into_iter().collect()
+}
+
 /// --force on a possibly incomplete log: list the kept copies no recorded
 /// effect names. They stay in the store, so nothing is lost.
 fn report_unreferenced(output: &mut Progress<io::Stdout>, r: &journal::Record, qpath: &Path) {
@@ -1746,15 +1865,22 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
         bail!("command {id} already undone");
     }
     if resume && crate::hold::pending(&home, id) {
-        crate::hold::resume(&home, r)?;
+        crate::hold::resume(&home, r, force)?;
         if !folder.join("end").exists() {
-            journal::Journal::reopen(home, id)?.end(77 << 8)?;
+            journal::Journal::reopen(home.clone(), id)?.end(77 << 8)?;
         }
         output.line(format_args!("finished automatic restore for command {id}"));
+        let restore = crate::hold::directory(&home, id).join("restore");
+        if fs::metadata(restore.join("recovery.log")).is_ok_and(|m| m.len() > 0) {
+            output.line(format_args!(
+                "displaced versions kept in {} (see recovery.log)",
+                journal::display(&restore)
+            ));
+        }
         return Ok(0);
     }
     if crate::hold::pending(&home, id) {
-        bail!("an automatic restore stopped partway. Run `saqta undo {id} --resume`");
+        bail!("{}", crate::hold::pending_message(id));
     }
     let journal::PostStates {
         known: mut posts,
@@ -1806,7 +1932,18 @@ pub struct Apply<'a> {
     pub seal: Option<&'a Path>,
 }
 
-pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
+pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
+    apply_tracked(r, options).0
+}
+
+/// `apply`, and whether any action began: false means no file changed.
+pub fn apply_tracked(r: journal::Record, options: Apply<'_>) -> (Result<i32>, bool) {
+    let began = Rc::new(Cell::new(false));
+    let result = apply_inner(r, options, Rc::clone(&began));
+    (result, began.get())
+}
+
+fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>) -> Result<i32> {
     let Apply {
         home,
         folder,
@@ -1865,6 +2002,21 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
         None => relocate::places(home, root.as_raw_fd(), &r, &posts, &unknown),
     };
     relocate::relocate(&mut r, &mut posts, &places);
+    if automatic
+        && resuming
+        && !force
+        && let Some(recovery) = &resumed
+    {
+        let changed = changed_since_restore_started(root.as_raw_fd(), &r, &posts, recovery);
+        if !changed.is_empty() {
+            bail!(
+                "paths changed after the automatic restore of command {id} started; kept both versions:\n{}\nRun `{}` to finish it. Every newer version is moved to {} first, so nothing is lost.",
+                changed.join("\n"),
+                undo_command(id, true, true),
+                journal::display(&backup_path)
+            );
+        }
+    }
     if !places.is_empty() && !resuming {
         output.line(format_args!(
             "following {} path(s) the undo of an earlier command moved since",
@@ -2270,6 +2422,9 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
         output,
         lost_prefixes: BTreeSet::new(),
         force,
+        id,
+        resuming,
+        began,
     };
     if !resuming {
         undo.save_state()?;
@@ -2304,6 +2459,12 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
     };
     if let Some(note) = &r.recovery_note {
         undo.output.line(format_args!("{note}"));
+    }
+    // Fault injection: an undo killed after it started and before it staged
+    // the original prefixes of grown files.
+    #[cfg(debug_assertions)]
+    if !automatic && std::env::var_os("SAQTA_TEST_ABORT_BEFORE_SIZES").is_some_and(|s| s == "1") {
+        sys::exit(86);
     }
     if let Err(e) = undo.prepare_sizes(&r, force) {
         // Nothing in the project changed yet and nothing was moved aside

@@ -1512,31 +1512,36 @@ fn dismiss_refuses_an_interrupted_release() {
     assert_eq!(shown(&s, 1)["dismissed"], false);
 }
 
+const PENDING_DISMISS: &str = "saqta: the automatic restore of command 1 stopped partway after changing files. Run `saqta undo 1 --resume` in your own terminal to finish it; if it refuses over newer work, `saqta undo 1 --resume --force` finishes it and keeps every displaced version\n";
+
 #[test]
-// Protects F16: dismiss waits for an interrupted automatic restore to finish first.
+// Protects F16: dismiss waits for an interrupted automatic restore to finish
+// first, and each command its refusal names finishes the restore.
 fn dismiss_refuses_an_incomplete_automatic_restore() {
-    let (s, p) = fixture("rules-dismiss-pending");
-    enable_release_override(&s);
-    fs::write(p.join(".env"), "keep").unwrap();
-    fs::write(p.join("server.key"), "also keep").unwrap();
-    let mut c = s.exec(&["-c", "rm .env server.key"]);
-    c.current_dir(&p).env("SAQTA_TEST_ABORT_AFTER", "1");
-    assert_eq!(run(c).status.code(), Some(125));
-    let o = dismiss(&s, "1");
-    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
-    assert_eq!(
-        err(&o),
-        "saqta: an automatic restore stopped partway. Run `saqta undo 1 --resume`\n"
-    );
-    assert_success(&run(s.saqta(&["undo", "1", "--resume"])));
-    let o = dismiss(&s, "1");
-    assert_success(&o);
-    assert_eq!(String::from_utf8_lossy(&o.stdout), DISMISSED);
-    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
-    assert_eq!(
-        fs::read_to_string(p.join("server.key")).unwrap(),
-        "also keep"
-    );
+    for named in [
+        &["undo", "1", "--resume"][..],
+        &["undo", "1", "--resume", "--force"][..],
+    ] {
+        let (s, p) = fixture("rules-dismiss-pending");
+        enable_release_override(&s);
+        fs::write(p.join(".env"), "keep").unwrap();
+        fs::write(p.join("server.key"), "also keep").unwrap();
+        let mut c = s.exec(&["-c", "rm .env server.key"]);
+        c.current_dir(&p).env("SAQTA_TEST_ABORT_AFTER", "1");
+        assert_eq!(run(c).status.code(), Some(125));
+        let o = dismiss(&s, "1");
+        assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+        assert_eq!(err(&o), PENDING_DISMISS);
+        assert_success(&run(s.saqta(named)));
+        let o = dismiss(&s, "1");
+        assert_success(&o);
+        assert_eq!(String::from_utf8_lossy(&o.stdout), DISMISSED);
+        assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
+        assert_eq!(
+            fs::read_to_string(p.join("server.key")).unwrap(),
+            "also keep"
+        );
+    }
 }
 
 #[test]

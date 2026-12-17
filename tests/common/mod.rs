@@ -84,6 +84,11 @@ impl Sandbox {
             "SAQTA_TEST_STOP_UNDO",
             "SAQTA_TEST_ABORT_UNDO_FINALIZE",
             "SAQTA_TEST_TEMP_ROOT",
+            "SAQTA_TEST_SNAPSHOT_FAIL",
+            "SAQTA_TEST_EFFECT_WRITE_FAIL",
+            "SAQTA_TEST_FAIL_RESTORE_AFTER",
+            "SAQTA_TEST_HOLD_RACE",
+            "SAQTA_TEST_ABORT_BEFORE_SIZES",
         ] {
             env.remove(OsStr::new(key));
         }
