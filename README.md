@@ -68,6 +68,15 @@ The design is described in [capture](docs/decisions/0004-capture.md), [journalin
 The model harness runs 64 cases per property in `cargo test --locked`.
 `SAQTA_HARNESS_CASES=5000 cargo test --locked --test harness` runs the nightly
 workload. Saved seeds in `tests/harness.proptest-regressions` replay automatically.
+Ordinary runs replay the same cases every time: the properties use one fixed
+seed, `DEFAULT_SEED` in `tests/harness.rs` ([decision 0049](docs/decisions/0049-ordinary-runs-replay-a-fixed-seed.md)).
+`PROPTEST_RNG_SEED` overrides it; never set it to an empty string. The nightly
+workflow draws a fresh seed each night and prints it at the top of its log, in
+the job summary and in `harness-seed.txt` in the failure artifact. Replay a
+seed with the nightly case counts:
+`PROPTEST_RNG_SEED=<seed> SAQTA_HARNESS_CASES=5000 SAQTA_HARNESS_RULES_CASES=2000 PROPTEST_MAX_SHRINK_ITERS=20000 cargo test --locked --test harness`.
+A manual run of the harness workflow with no input replays the default seed
+(the merge check); its `seed` input takes a number or `random`.
 Failures keep fixtures, JSON operations, syscall results and journals under
 `target/saqta-tests/harness-*`. The harness uses `SAQTA_RULES=off` for explicit undo.
 One property, `holds_release_and_undo_keep_every_version`, runs with rules on in
