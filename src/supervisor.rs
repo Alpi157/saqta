@@ -240,7 +240,7 @@ fn start(
         sys::marker(prefix, true);
     }
     if let Err(e) = capture.journal.child(child) {
-        capture.journal.error(&e);
+        capture.journal.warn("child", &e);
     }
     let listener = sys::pass_fd(cs[0], None);
     sys::close(cs[0]);
@@ -484,7 +484,7 @@ fn settle(
         }
     }
     if finish && let Err(e) = capture.journal.end(status) {
-        capture.journal.error(&e);
+        capture.journal.warn("end", &e);
     }
     (status, message)
 }
@@ -513,6 +513,12 @@ fn assess(
     )?;
     if capture.tripped() {
         decision.interrupted_locks = capture.interrupted_git_locks()?;
+    }
+    let unknown = j.folder.join("rules-unknown.json");
+    if !decision.unclassified.is_empty() {
+        crate::journal::json_write(&unknown, &decision.unclassified)?;
+    } else if unknown.exists() {
+        std::fs::remove_file(&unknown)?;
     }
     let evidence = j.folder.join("agent-changes.json");
     if !decision.agent_changes.is_empty() {

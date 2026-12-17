@@ -152,7 +152,7 @@ fn read_command(
     end: Option<journal::End>,
 ) -> Option<Command> {
     let effects = journal::read_effects(folder).ok()?;
-    let mut posts = journal::post_states(folder).ok()?;
+    let mut posts = journal::post_states(folder).ok()?.known;
     let failed = failed_outcomes(folder)?;
     // A held command's restored paths are back to their earlier versions.
     let restored = hold::restored(home, id).ok()?;

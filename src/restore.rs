@@ -501,7 +501,7 @@ impl Undo {
         let found = journal::post_states(&self.home.join("cmd").join(id.to_string()))
             .ok()
             .and_then(|posts| {
-                posts.into_iter().find_map(|(name, s)| {
+                posts.known.into_iter().find_map(|(name, s)| {
                     s.filter(|s| s.same_inode(before))
                         .map(|s| (journal::path(&name).ok(), s))
                 })
@@ -585,7 +585,7 @@ impl Undo {
                     journal::post_states(&folder)
                         .ok()
                         .into_iter()
-                        .flat_map(BTreeMap::into_values)
+                        .flat_map(|posts| posts.known.into_values())
                         .flatten()
                         .filter(|s| s.same_inode(before) && s.size >= before.size),
                 );
@@ -1584,6 +1584,43 @@ fn report_unrestored(output: &mut Progress<io::Stdout>, record: &journal::Record
     }
 }
 
+/// --force on a possibly incomplete log: list the kept copies no recorded
+/// effect names. They stay in the store, so nothing is lost.
+fn report_unreferenced(output: &mut Progress<io::Stdout>, r: &journal::Record, qpath: &Path) {
+    let named: HashSet<&str> = r.effects.iter().map(|e| e.quarantine.as_str()).collect();
+    let Ok(entries) = fs::read_dir(qpath) else {
+        return;
+    };
+    let mut unnamed: Vec<_> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !named.contains(name))
+        })
+        .map(|entry| journal::display(&entry.path()))
+        .collect();
+    unnamed.sort();
+    for path in unnamed {
+        output.line(format_args!(
+            "kept copy not named by any effect, left in place: {path}"
+        ));
+    }
+}
+
+/// The undo command that goes on from here, as a person types it.
+fn undo_command(id: u64, resume: bool, force: bool) -> String {
+    let mut command = format!("saqta undo {id}");
+    if resume {
+        command.push_str(" --resume");
+    }
+    if force {
+        command.push_str(" --force");
+    }
+    command
+}
+
 fn restore_effects(
     undo: &mut Undo,
     record: &journal::Record,
@@ -1719,8 +1756,16 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
     if crate::hold::pending(&home, id) {
         bail!("an automatic restore stopped partway. Run `saqta undo {id} --resume`");
     }
-    let mut posts = journal::post_states(&folder)?;
+    let journal::PostStates {
+        known: mut posts,
+        unknown,
+    } = journal::post_states(&folder)?;
     crate::hold::exclude_restored(&home, &mut r, &mut posts)?;
+    // A path a hold put back has the state it sealed then.
+    let unknown = unknown
+        .into_keys()
+        .filter(|name| !posts.contains_key(name))
+        .collect();
     let backup_path = home
         .join("q/main")
         .join(format!("undo-{id}-{}", r.meta.start_ns));
@@ -1733,6 +1778,7 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
             backup_path,
             qpath,
             posts,
+            unknown,
             dry_run,
             force,
             verbose,
@@ -1749,6 +1795,9 @@ pub struct Apply<'a> {
     pub backup_path: PathBuf,
     pub qpath: PathBuf,
     pub posts: BTreeMap<String, Option<State>>,
+    /// Paths whose post-state Saqta could not read: a conflict, like newer
+    /// work (decision 0050).
+    pub unknown: BTreeSet<String>,
     pub dry_run: bool,
     pub force: bool,
     pub verbose: bool,
@@ -1764,6 +1813,7 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
         backup_path,
         qpath,
         mut posts,
+        unknown,
         dry_run,
         force,
         verbose,
@@ -1785,8 +1835,15 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
         }
         bail!("command {id} already undone");
     }
-    if let Some(warning) = &r.warning {
-        bail!("journal writes failed: {warning}; inspect quarantine before restoring by hand");
+    // Only a failed effect or outcome write makes the log incomplete.
+    // Saqta's other failures are warnings and never refuse (decision 0050).
+    if let Some(warning) = &r.warning
+        && !force
+    {
+        bail!(
+            "the effect log of command {id} may be incomplete: {warning}. Run `{}` to restore what was recorded; every displaced version is kept, and kept copies no effect names are listed",
+            undo_command(id, resume, true)
+        );
     }
     let resuming = folder.join("undo-in-progress").exists()
         || (resume && backup_path.join("state.json").exists());
@@ -1805,7 +1862,7 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
     let places = match &resumed {
         Some(recovery) => recovery.places.clone(),
         None if automatic => BTreeMap::new(),
-        None => relocate::places(home, root.as_raw_fd(), &r, &posts),
+        None => relocate::places(home, root.as_raw_fd(), &r, &posts, &unknown),
     };
     relocate::relocate(&mut r, &mut posts, &places);
     if !places.is_empty() && !resuming {
@@ -1822,6 +1879,9 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
     let observations: std::collections::BTreeMap<String, Option<State>> =
         journal::read_json_optional(&home.join("undo-posts.json"))?.unwrap_or_default();
     let mut conflicts = Vec::new();
+    // Names whose post-state is unknown or missing. They are conflicts
+    // that only --force passes, never git-index exceptions.
+    let mut unverified = HashSet::new();
     let mut inaccessible = HashSet::new();
     let applied = |e: &&Effect| {
         !matches!(e.op.as_str(), "blocked" | "expired") && r.outcomes.get(&e.seq) != Some(&false)
@@ -1856,7 +1916,10 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
             }
             match current {
                 Ok(current) => {
-                    if let Some(expected) = posts.get(name) {
+                    if unknown.contains(name) {
+                        unverified.insert(name.clone());
+                        conflicts.push(name.clone());
+                    } else if let Some(expected) = posts.get(name) {
                         let matches = if automatic {
                             expected == &current
                         } else {
@@ -1870,7 +1933,10 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
                     } else if r.status == "incomplete" {
                         posts.insert(name.clone(), current);
                     } else {
-                        bail!("missing post-state for {name}; refusing undo");
+                        // The post-state snapshot failed: what the command
+                        // left here is unknown.
+                        unverified.insert(name.clone());
+                        conflicts.push(name.clone());
                     }
                 }
                 Err(_)
@@ -1919,6 +1985,7 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
     let (git_indexes, conflicts): (Vec<_>, Vec<_>) = conflicts.into_iter().partition(|name| {
         !automatic
             && !inaccessible.contains(name)
+            && !unverified.contains(name)
             && journal::path(name).is_ok_and(|p| is_git_index(&p))
     });
     if !conflicts.is_empty() && !force && !dry_run {
@@ -2036,6 +2103,9 @@ pub fn apply(mut r: journal::Record, options: Apply<'_>) -> Result<i32> {
         return Ok(0);
     }
     output.line(format_args!("undoing command {id}"));
+    if r.warning.is_some() {
+        report_unreferenced(&mut output, &r, &qpath);
+    }
     // Keep identity before reverse moves consume quarantine hard links.
     journal::persist_pins(&home.join("cmd").join(id.to_string()), &r.effects)?;
     let alias_keys: BTreeSet<_> = r

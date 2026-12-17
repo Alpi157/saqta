@@ -179,7 +179,7 @@ fn creations(
         if created.is_empty() {
             continue;
         }
-        for (path, state) in journal::post_states(&c.folder)? {
+        for (path, state) in journal::post_states(&c.folder)?.known {
             if let Some(state) = state
                 && created.contains(&path)
             {

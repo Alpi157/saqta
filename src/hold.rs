@@ -49,6 +49,11 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(journal::read_json(path)?)
 }
 
+/// What a person can do about an automatic restore that stopped partway.
+pub fn pending_message(id: u64) -> String {
+    format!("an automatic restore stopped partway. Run `saqta undo {id} --resume`")
+}
+
 pub fn pending(home: &Path, id: u64) -> bool {
     let folder = directory(home, id);
     folder.join("plan").exists() && !folder.join("ready").exists()
@@ -460,7 +465,12 @@ pub fn start(
     )?;
     let observed = journal::post_states(&j.folder)?;
     for (name, state) in &posts {
-        if observed.get(name).is_some_and(|p| p != state) {
+        // What the command left here is unknown, so the hold can't tell the
+        // command's result from a later change (decision 0050).
+        if let Some(reason) = observed.unknown.get(name) {
+            bail!("post-state unknown for {name}: {reason}");
+        }
+        if observed.known.get(name).is_some_and(|p| p != state) {
             bail!("changed after command: {name}");
         }
     }
@@ -529,6 +539,7 @@ pub fn resume(home: &Path, mut record: Record) -> Result<()> {
             backup_path: dir.join("restore"),
             qpath: home.join("q/main").join(id.to_string()),
             posts: plan.posts,
+            unknown: BTreeSet::new(),
             dry_run: false,
             force: false,
             verbose: false,
@@ -658,6 +669,7 @@ pub fn release(id: u64) -> Result<i32> {
             backup_path: release.join("recovery"),
             qpath: folder.join("agent"),
             posts: restored,
+            unknown: BTreeSet::new(),
             dry_run: false,
             force: false,
             verbose: false,
@@ -669,7 +681,11 @@ pub fn release(id: u64) -> Result<i32> {
     let posts: Posts = read(&release.join("released-posts"))?;
     let posts: Vec<_> = posts
         .into_iter()
-        .map(|(path, state)| journal::Post { path, state })
+        .map(|(path, state)| journal::Post {
+            path,
+            state,
+            unknown: None,
+        })
         .collect();
     journal::synced_json_write(&j.folder.join("recovered-post.json"), &posts)?;
     j.end(0)?;

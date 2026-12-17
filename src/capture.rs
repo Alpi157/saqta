@@ -1563,7 +1563,7 @@ impl Capture {
         if self.git_locks.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let posts = journal::post_states(&self.journal.folder)?;
+        let posts = journal::post_states(&self.journal.folder)?.known;
         Ok(self
             .git_locks
             .iter()
@@ -1674,13 +1674,13 @@ impl Capture {
             self.observe_pending();
         }
         if let Err(e) = self.journal.snapshot() {
-            self.journal.error(&e);
+            self.journal.warn("post-state", &e);
         }
     }
     pub fn finish(&mut self, status: i32) {
         self.settle();
         if let Err(e) = self.journal.finish(status) {
-            self.journal.error(&e);
+            self.journal.warn("end", &e);
         }
     }
 }
