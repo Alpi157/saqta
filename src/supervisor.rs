@@ -458,6 +458,9 @@ fn settle(
     }
     capture.snapshot();
     let result = evaluate(capture, finish, detached, after);
+    // The exit status is the command's own unless Saqta stopped the command
+    // (R1) or changed files after it: then 77. Saqta's own failure never
+    // changes it (decision 0050).
     let (status, message) = match result {
         Ok(Some((true, text))) => (77 << 8, text),
         Ok(Some((false, text))) => (status, text),
@@ -467,7 +470,7 @@ fn settle(
             let _ = std::fs::write(j.folder.join("rules-error"), format!("{e:#}"));
             let id = j.meta.id;
             (
-                125 << 8,
+                if capture.tripped() { 77 << 8 } else { status },
                 format!(
                     "[saqta {id}] Automatic protection could not finish. See: saqta show {id}\n"
                 ),
@@ -554,7 +557,15 @@ fn evaluate(
                 .effects
                 .iter()
                 .any(|e| e.op == "not protected" && record.outcomes.get(&e.seq) != Some(&false));
-            let also = hold::start(j, record, &decision, detached, after)?;
+            let also = match hold::start(j, record, &decision, detached, after)? {
+                hold::Outcome::Held(also) => also,
+                hold::Outcome::FailedBefore(reason) => {
+                    return Ok(Some(failed_before(capture, &decision, &reason, detached)));
+                }
+                hold::Outcome::FailedPartway(reason) => {
+                    return Ok(Some(failed_partway(capture, &reason, detached)));
+                }
+            };
             let mut message = rule.message(
                 id,
                 &decision.names(),
@@ -584,4 +595,65 @@ fn evaluate(
         )));
     }
     Ok(None)
+}
+
+/// An automatic restore that stopped before changing any file. No hold is
+/// left: the command ends as an ordinary one, and `saqta undo N` puts the
+/// files back. Returns whether Saqta intervened (R1 stopped the command).
+fn failed_before(
+    capture: &Capture,
+    decision: &classify::Decision,
+    reason: &str,
+    detached: bool,
+) -> (bool, String) {
+    let j = &capture.journal;
+    let id = j.meta.id;
+    let names = decision.names();
+    let all: Vec<String> = names.iter().map(|p| crate::journal::display(p)).collect();
+    let _ = std::fs::write(
+        j.folder.join("rules-error"),
+        format!(
+            "automatic restore did not start: {reason}. Not put back: {}. Restore them with saqta undo {id} in your own terminal.",
+            all.join(", ")
+        ),
+    );
+    let project = capture
+        .policy
+        .as_ref()
+        .map(|p| p.project.clone())
+        .unwrap_or_default();
+    let count = names.len();
+    let noun = if count == 1 { "file" } else { "files" };
+    if detached {
+        hold::failed_notice(&j.home, id, false);
+    }
+    (
+        capture.tripped(),
+        format!(
+            "[saqta {id}] Saqta could not put back {count} {noun} this command discarded:\n  {}\n  Nothing was restored. The user can restore them with saqta undo {id} in their own terminal. Details: saqta show {id}\n",
+            crate::rules::listed(&names, &project)
+        ),
+    )
+}
+
+/// An automatic restore that stopped after changing files. Its hold stays
+/// pending until `saqta undo N --resume` finishes it.
+fn failed_partway(capture: &Capture, reason: &str, detached: bool) -> (bool, String) {
+    let j = &capture.journal;
+    let id = j.meta.id;
+    let _ = std::fs::write(
+        j.folder.join("rules-error"),
+        format!(
+            "automatic restore stopped partway: {reason}. Run saqta undo {id} --resume in your own terminal to finish it."
+        ),
+    );
+    if detached {
+        hold::failed_notice(&j.home, id, true);
+    }
+    (
+        true,
+        format!(
+            "[saqta {id}] Saqta's automatic restore stopped partway after putting back some files this command discarded.\n  The user can finish it with saqta undo {id} --resume in their own terminal. Details: saqta show {id}\n"
+        ),
+    )
 }

@@ -239,7 +239,7 @@ fn tombstone(home: &Path, id: u64) -> PathBuf {
 }
 /// Renames the hold folder out of the way before deleting it, so a crash never
 /// leaves a half-deleted holds/<id> (ready without plan would break loading).
-fn remove_hold(home: &Path, id: u64) -> io::Result<()> {
+pub(crate) fn remove_hold(home: &Path, id: u64) -> io::Result<()> {
     let tombstone = tombstone(home, id);
     if fs::symlink_metadata(&tombstone).is_ok() {
         fs::remove_dir_all(&tombstone)?;
@@ -702,6 +702,19 @@ fn finish(home: &Path, result: Result<Report>) -> Option<Report> {
     }
 }
 
+/// Commands whose background restore could not finish.
+fn restore_failures(home: &Path) -> Vec<u64> {
+    let mut ids: Vec<u64> = fs::read_dir(home.join("cmd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().join("restore-failed").exists())
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Temp rotation, with its last error kept for `status`.
 fn rotate(home: &Path) {
     match crate::rotation::sweep(home) {
@@ -720,6 +733,13 @@ pub fn status(home: &Path) -> Result<()> {
         .unwrap_or_else(|| "never".into());
     for id in crate::hold::open_holds(home)? {
         println!("open hold: {id} (saqta show {id})");
+    }
+    for id in restore_failures(home) {
+        if let Some(exit) = crate::hold::failed_exit(home, id) {
+            println!(
+                "automatic restore after a background job could not finish: {id} (run {exit} in your own terminal)"
+            );
+        }
     }
     println!("store size: {} bytes; last gc: {last}", store_size(home)?);
     if let Some(error) = journal::read_json_optional::<String>(&home.join("last-gc-error"))? {

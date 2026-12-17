@@ -51,7 +51,9 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 /// What a person can do about an automatic restore that stopped partway.
 pub fn pending_message(id: u64) -> String {
-    format!("an automatic restore stopped partway. Run `saqta undo {id} --resume`")
+    format!(
+        "the automatic restore of command {id} stopped partway after changing files. Run `saqta undo {id} --resume` in your own terminal to finish it; if it refuses over newer work, `saqta undo {id} --resume --force` finishes it and keeps every displaced version"
+    )
 }
 
 pub fn pending(home: &Path, id: u64) -> bool {
@@ -144,8 +146,45 @@ fn session_commands(home: &Path, session: &str, before: u64) -> Result<Vec<(u64,
         .collect())
 }
 
+/// A background phase's automatic restore that could not finish: the
+/// session's next command tells the agent once, and status lists it.
+pub fn failed_notice(home: &Path, id: u64, partway: bool) {
+    let _ = journal::json_write(
+        &home.join("cmd").join(id.to_string()).join(FAILED),
+        &partway,
+    );
+}
+const FAILED: &str = "restore-failed";
+
+/// The exit for a background restore that could not finish, while it still
+/// needs one: `saqta undo N --resume` while pending, `saqta undo N` until
+/// the command is undone.
+pub fn failed_exit(home: &Path, id: u64) -> Option<String> {
+    let folder = home.join("cmd").join(id.to_string());
+    let partway: bool = journal::read_json_optional(&folder.join(FAILED)).ok()??;
+    if partway && pending(home, id) {
+        Some(format!("saqta undo {id} --resume"))
+    } else if !partway && !folder.join("undone").exists() {
+        Some(format!("saqta undo {id}"))
+    } else {
+        None
+    }
+}
+
 pub fn notices(home: &Path, session: &str) {
     if let Ok(commands) = session_commands(home, session, u64::MAX) {
+        for (id, folder) in &commands {
+            if let Some(exit) = failed_exit(home, *id)
+                && OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(folder.join("restore-failed-read"))
+                    .is_ok()
+            {
+                sys::write(2, format!("[saqta {id}] An automatic restore after a background job could not finish. The user can run {exit} in their own terminal (details: saqta show {id})\n").as_bytes());
+            }
+        }
         for (id, _) in commands {
             let folder = directory(home, id);
             if folder.join("ready").exists()
@@ -432,9 +471,86 @@ fn names(record: &Record, effects: &BTreeSet<u64>) -> BTreeSet<String> {
         .collect()
 }
 
+/// How an automatic restore ended (decision 0050).
+pub enum Outcome {
+    /// The hold is open. Other names of held files it also put back.
+    Held(BTreeSet<String>),
+    /// It stopped before changing any file and left no hold.
+    FailedBefore(String),
+    /// It stopped after changing files. The hold is pending, and
+    /// `saqta undo N --resume` finishes it.
+    FailedPartway(String),
+}
+
 pub fn start(
     j: &Journal,
     record: Record,
+    decision: &Decision,
+    detached: bool,
+    after: u64,
+) -> Result<Outcome> {
+    if decision.rule().is_none() {
+        return Ok(Outcome::Held(BTreeSet::new()));
+    }
+    let lock = journal::private_file(&j.folder.join("undo.lock"))?;
+    sys::flock_exclusive(lock.as_raw_fd(), true)?;
+    let also = match prepare(j, &record, decision, detached, after) {
+        Ok(also) => also,
+        Err(e) => return Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
+    };
+    #[cfg(debug_assertions)]
+    race_for_test(&j.home, j.meta.id);
+    match resume_tracked(&j.home, record, false) {
+        (Ok(()), _) => Ok(Outcome::Held(also)),
+        (Err(e), false) => Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
+        (Err(e), true) => Ok(Outcome::FailedPartway(format!("{e:#}"))),
+    }
+}
+
+/// A restore that changed no file leaves no hold: the command ends as an
+/// ordinary one, and its undo puts the files back.
+fn discard(home: &Path, id: u64, reason: String) -> Outcome {
+    if !directory(home, id).exists() {
+        return Outcome::FailedBefore(reason);
+    }
+    match crate::gc::remove_hold(home, id) {
+        Ok(()) => Outcome::FailedBefore(reason),
+        // The plan stays, unapplied: `saqta undo N --resume` applies it.
+        Err(e) => Outcome::FailedPartway(format!(
+            "{reason}; the unapplied plan could not be removed ({e})"
+        )),
+    }
+}
+
+/// Fault injection: another process changes a held path between the
+/// hold's post-state check and its restore.
+#[cfg(debug_assertions)]
+fn race_for_test(home: &Path, id: u64) {
+    if std::env::var_os("SAQTA_TEST_HOLD_RACE").is_none_or(|s| s != "1") {
+        return;
+    }
+    let Ok(plan) = read::<Hold>(&directory(home, id).join("plan")) else {
+        return;
+    };
+    let absent = plan
+        .names
+        .iter()
+        .find(|n| plan.posts.get(*n) == Some(&None));
+    if let Some(name) = absent.or_else(|| plan.names.iter().next())
+        && let Ok(path) = journal::path(name)
+    {
+        let _ = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"newer\n"));
+    }
+}
+
+/// Everything up to the durable plan. No file outside the store changes.
+fn prepare(
+    j: &Journal,
+    record: &Record,
     decision: &Decision,
     detached: bool,
     after: u64,
@@ -442,21 +558,19 @@ pub fn start(
     let Some(rule) = decision.rule() else {
         return Ok(BTreeSet::new());
     };
-    let lock = journal::private_file(&j.folder.join("undo.lock"))?;
-    sys::flock_exclusive(lock.as_raw_fd(), true)?;
-    let (mut effects, by_file) = select(&record, decision, after)?;
-    let agent_names = names(&record, &effects);
+    let (mut effects, by_file) = select(record, decision, after)?;
+    let agent_names = names(record, &effects);
     let ruled: BTreeSet<String> = decision
         .names()
         .iter()
         .map(|p| journal::display(p))
         .collect();
-    let also: BTreeSet<String> = names(&record, &by_file)
+    let also: BTreeSet<String> = names(record, &by_file)
         .difference(&ruled)
         .cloned()
         .collect();
     // the index. The undo engine keeps the locks in the recovery directory.
-    let interrupted_locks = names(&record, &decision.interrupted_locks);
+    let interrupted_locks = names(record, &decision.interrupted_locks);
     effects.extend(&decision.interrupted_locks);
     let root = root()?;
     let posts = guarded_posts(
@@ -522,16 +636,24 @@ pub fn start(
             also: also.clone(),
         },
     )?;
-    resume(&j.home, record)?;
     Ok(also)
 }
 
-pub fn resume(home: &Path, mut record: Record) -> Result<()> {
+/// Finish a pending automatic restore. With `force`, a newer version on a
+/// path it still has to restore goes to holds/N/restore first.
+pub fn resume(home: &Path, record: Record, force: bool) -> Result<()> {
+    resume_tracked(home, record, force).0
+}
+
+fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, bool) {
     let id = record.meta.id;
     let dir = directory(home, id);
-    let plan: Hold = read(&dir.join("plan"))?;
+    let plan: Hold = match read(&dir.join("plan")) {
+        Ok(plan) => plan,
+        Err(e) => return (Err(e), false),
+    };
     record.effects.retain(|e| plan.effects.contains(&e.seq));
-    restore::apply(
+    let (result, began) = restore::apply_tracked(
         record,
         Apply {
             home,
@@ -541,15 +663,18 @@ pub fn resume(home: &Path, mut record: Record) -> Result<()> {
             posts: plan.posts,
             unknown: BTreeSet::new(),
             dry_run: false,
-            force: false,
+            force,
             verbose: false,
             resume: true,
             automatic: true,
             seal: Some(&dir.join("restored-posts")),
         },
-    )?;
-    journal::synced_json_write(&dir.join("ready"), &journal::now())?;
-    Ok(())
+    );
+    let result = result.and_then(|_| {
+        journal::synced_json_write(&dir.join("ready"), &journal::now())?;
+        Ok(())
+    });
+    (result, began)
 }
 
 /// Holds are the person's decision: refuse inside supervision or without a terminal.
@@ -583,7 +708,7 @@ pub fn dismiss(id: u64) -> Result<i32> {
     let lock = journal::private_file(&original.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true).context("another restore is in progress")?;
     if pending(&home, id) {
-        bail!("an automatic restore stopped partway. Run `saqta undo {id} --resume`");
+        bail!("{}", pending_message(id));
     }
     if !folder.join("ready").exists() || closed(&folder) {
         bail!("command {id} has no open hold");
@@ -616,6 +741,9 @@ pub fn release(id: u64) -> Result<i32> {
     let original = home.join("cmd").join(id.to_string());
     let lock = journal::private_file(&original.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true).context("another restore is in progress")?;
+    if pending(&home, id) {
+        bail!("{}", pending_message(id));
+    }
     if !folder.join("ready").exists() || closed(&folder) {
         bail!("command {id} has no open hold");
     }

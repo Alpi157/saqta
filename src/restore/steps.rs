@@ -99,7 +99,7 @@ impl Undo {
         }
     }
 
-    fn copy_atomic(&self, from: &Path, to: &Path) -> io::Result<()> {
+    fn copy_atomic(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let marker = self.backup_path.join(format!(
             "copy-{}-{}.json",
             self.recovery.effect, self.recovery.cursor
@@ -158,10 +158,25 @@ impl Undo {
         if self.state(&temp)?.is_none() && self.state(to)?.is_some_and(|s| s.same_inode(&st)) {
             return Ok(());
         }
-        self.rename(&temp, to)
+        self.publish(&temp, to)
     }
     pub(super) fn execute(&mut self) -> io::Result<()> {
         while let Some(action) = self.recovery.pending.get(self.recovery.cursor).cloned() {
+            // Fault injection: fail, not crash, once k steps are done, at a
+            // clean action boundary. k = 0 fails before any change.
+            #[cfg(debug_assertions)]
+            if std::env::var("SAQTA_TEST_FAIL_RESTORE_AFTER")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                == Some(self.recovery.steps)
+            {
+                self.save_state()?;
+                return Err(io::Error::other(format!(
+                    "injected restore failure after {} steps",
+                    self.recovery.steps
+                )));
+            }
+            self.began.set(true);
             let knowledge = action.clone();
             match action {
                 Action::Move { from, to } => self.execute_move(from, to)?,
@@ -237,13 +252,25 @@ impl Undo {
                     "recovery move input changed; kept both versions",
                 ));
             }
-            match sys::rename_at(
-                a.fd.as_raw_fd(),
-                &a.name,
-                b.fd.as_raw_fd(),
-                &b.name,
-                libc::RENAME_NOREPLACE,
-            ) {
+            let rename = |a: &Parent, b: &Parent| {
+                sys::rename_at(
+                    a.fd.as_raw_fd(),
+                    &a.name,
+                    b.fd.as_raw_fd(),
+                    &b.name,
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            let mut result = rename(&a, &b);
+            if let Err(e) = result {
+                if e.raw_os_error() == Some(libc::EEXIST) {
+                    self.occupied(&to, e)?;
+                    result = rename(&a, &b);
+                } else {
+                    result = Err(e);
+                }
+            }
+            match result {
                 Ok(()) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                     self.copy_atomic(&from, &to)?;

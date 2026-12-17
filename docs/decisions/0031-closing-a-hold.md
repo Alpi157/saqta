@@ -35,6 +35,7 @@ tombstones.
 
 ## Consequences
 
-Dismissal is final. The held versions stay until gc collects the command,
+Dismissal is final. Dismiss and release on a pending restore name its exits,
+`saqta undo ID --resume` and `--resume --force` (decision 0050). The held versions stay until gc collects the command,
 which for an old command is the next gc. The log and show report `dismissed`.
 The index summary version goes to 3, so cached rows rebuild once.
