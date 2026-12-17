@@ -3,6 +3,7 @@ use crate::{
     journal::{self, Meta},
     output::Progress,
     paths,
+    restore::dependencies::{self, Keep},
     rules::Policy,
     sys,
 };
@@ -87,15 +88,28 @@ struct Report {
     before_bytes: u64,
     after_bytes: u64,
     collections: Vec<Collection>,
+    /// Unfinished restores and what they kept (decision 0051).
     deferred: Option<String>,
     /// Commands kept because a retained pre-image changed.
     kept: Option<String>,
+    /// Records gc could not read. They are kept, never collected.
+    damaged: Vec<Damaged>,
+    /// Commands whose collection failed. The others were collected.
+    errors: Vec<String>,
+    /// An unfinished restore kept the whole store: nothing was collected.
+    #[serde(skip)]
+    store_deferred: bool,
+}
+#[derive(Serialize)]
+struct Damaged {
+    id: u64,
+    reason: String,
 }
 struct Candidate {
     meta: Meta,
     folder: PathBuf,
 }
-fn candidates(home: &Path) -> Result<Vec<Candidate>> {
+fn candidates(home: &Path, damaged: &mut Vec<Damaged>) -> Result<Vec<Candidate>> {
     let mut rows = Vec::new();
     if !home.join("cmd").exists() {
         return Ok(rows);
@@ -113,13 +127,29 @@ fn candidates(home: &Path) -> Result<Vec<Candidate>> {
         if folder.is_symlink() {
             continue;
         }
-        if let Ok(bytes) = fs::read(folder.join("meta")) {
-            let meta: Meta = journal::parse_json(&folder.join("meta"), &bytes)?;
-            if meta.id != id {
-                bail!("command id disagrees with folder");
+        let meta = match journal::read_json::<Meta>(&folder.join("meta")) {
+            Ok(meta) if meta.id == id => meta,
+            Ok(meta) => {
+                damaged.push(Damaged {
+                    id,
+                    reason: format!(
+                        "{}: command id {} disagrees with folder",
+                        journal::display(&folder.join("meta")),
+                        meta.id
+                    ),
+                });
+                continue;
             }
-            rows.push(Candidate { meta, folder });
-        }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                damaged.push(Damaged {
+                    id,
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        rows.push(Candidate { meta, folder });
     }
     rows.sort_by_key(|c| c.meta.id);
     Ok(rows)
@@ -324,7 +354,7 @@ impl Changed {
     }
 }
 
-fn validate_preimages(home: &Path, rows: &[Candidate]) -> Result<Changed> {
+fn validate_preimages(home: &Path, rows: &[Candidate], damaged: &mut Vec<Damaged>) -> Changed {
     let mut changed = Changed::default();
     let mut owners: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
     let mut stale_inodes = BTreeSet::new();
@@ -335,44 +365,11 @@ fn validate_preimages(home: &Path, rows: &[Candidate]) -> Result<Changed> {
         {
             continue;
         }
-        let expired = expired(&c.folder)?;
-        let restored = crate::hold::restored_sequences(home, c.meta.id)?;
-        for e in journal::read_effects(&c.folder)? {
-            if e.quarantine.is_empty()
-                || expired.contains(&e.quarantine)
-                || restored.contains(&e.seq)
-            {
-                continue;
-            }
-            let Some(saved) = journal::state(&qpath(home, c.meta.id).join(&e.quarantine))? else {
-                if changed.commands.insert(c.meta.id) {
-                    changed
-                        .reasons
-                        .push(format!("missing pre-image in command {}", c.meta.id));
-                }
-                continue;
-            };
-            // A copy is linked to the file it came from by the recorded
-            // identity, a hard link by its own inode as well.
-            let identities: Vec<_> = std::iter::once((saved.dev, saved.ino))
-                .chain(e.note.before.as_ref().map(|b| (b.dev, b.ino)))
-                .collect();
-            for identity in &identities {
-                owners.entry(*identity).or_default().insert(c.meta.id);
-            }
-            if let Some(expected) = e.note.before
-                && (saved.mode != expected.mode
-                    || saved.size != expected.size
-                    || saved.mtime != expected.mtime
-                    || saved.mtime_ns != expected.mtime_ns)
-            {
-                stale_inodes.extend(identities);
-                if changed.commands.insert(c.meta.id) {
-                    changed
-                        .reasons
-                        .push(format!("pre-image changed in command {}", c.meta.id));
-                }
-            }
+        if let Err(e) = validate_command(home, c, &mut changed, &mut owners, &mut stale_inodes) {
+            damaged.push(Damaged {
+                id: c.meta.id,
+                reason: format!("{e:#}"),
+            });
         }
     }
     for inode in stale_inodes {
@@ -380,30 +377,118 @@ fn validate_preimages(home: &Path, rows: &[Candidate]) -> Result<Changed> {
             .commands
             .extend(owners.get(&inode).into_iter().flatten());
     }
-    Ok(changed)
+    changed
+}
+fn validate_command(
+    home: &Path,
+    c: &Candidate,
+    changed: &mut Changed,
+    owners: &mut BTreeMap<(u64, u64), BTreeSet<u64>>,
+    stale_inodes: &mut BTreeSet<(u64, u64)>,
+) -> Result<()> {
+    let expired = expired(&c.folder)?;
+    let restored = crate::hold::restored_sequences(home, c.meta.id)?;
+    for e in journal::read_effects(&c.folder)? {
+        if e.quarantine.is_empty() || expired.contains(&e.quarantine) || restored.contains(&e.seq) {
+            continue;
+        }
+        let Some(saved) = journal::state(&qpath(home, c.meta.id).join(&e.quarantine))? else {
+            if changed.commands.insert(c.meta.id) {
+                changed
+                    .reasons
+                    .push(format!("missing pre-image in command {}", c.meta.id));
+            }
+            continue;
+        };
+        // A copy is linked to the file it came from by the recorded
+        // identity, a hard link by its own inode as well.
+        let identities: Vec<_> = std::iter::once((saved.dev, saved.ino))
+            .chain(e.note.before.as_ref().map(|b| (b.dev, b.ino)))
+            .collect();
+        for identity in &identities {
+            owners.entry(*identity).or_default().insert(c.meta.id);
+        }
+        if let Some(expected) = e.note.before
+            && (saved.mode != expected.mode
+                || saved.size != expected.size
+                || saved.mtime != expected.mtime
+                || saved.mtime_ns != expected.mtime_ns)
+        {
+            stale_inodes.extend(identities);
+            if changed.commands.insert(c.meta.id) {
+                changed
+                    .reasons
+                    .push(format!("pre-image changed in command {}", c.meta.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What unfinished restores keep. `Err` names a restore that keeps the
+/// whole store; `Ok` the commands they may read, and a note on each.
+fn unfinished_restores(
+    home: &Path,
+) -> std::result::Result<(BTreeSet<u64>, Option<String>), String> {
+    let mut keep = BTreeSet::new();
+    let mut notes = Vec::new();
+    let mut whole = Vec::new();
+    for u in dependencies::unfinished(home) {
+        match &u.keep {
+            Keep::Set(ids) => {
+                keep.extend(ids);
+                let ids: Vec<_> = ids.iter().map(u64::to_string).collect();
+                notes.push(format!(
+                    "{}: collection deferred for commands {} it may read; finish it with {}",
+                    u.describe(),
+                    ids.join(", "),
+                    u.exit()
+                ));
+            }
+            Keep::Store(reason) => whole.push(format!(
+                "{}: can't tell what it reads ({reason}); finish it with {}",
+                u.describe(),
+                u.exit()
+            )),
+        }
+    }
+    if !whole.is_empty() {
+        return Err(format!(
+            "{}; collection deferred for the whole store",
+            whole.join("; ")
+        ));
+    }
+    Ok((keep, (!notes.is_empty()).then(|| notes.join("; "))))
 }
 fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
-    let rows = candidates(home)?;
-    if rows.iter().any(|c| {
-        c.folder.join("undo-in-progress").exists() || crate::hold::pending(home, c.meta.id)
-    }) {
-        let bytes = store_size(home)?;
-        return Ok(Report {
-            dry_run: dry,
-            before_bytes: bytes,
-            after_bytes: bytes,
-            collections: vec![],
-            deferred: Some(
-                "undo in progress; collection deferred to keep shared inode handles".into(),
-            ),
-            kept: None,
-        });
-    }
+    let mut damaged = Vec::new();
+    let rows = candidates(home, &mut damaged)?;
+    let (keep, deferred) = match unfinished_restores(home) {
+        Ok(found) => found,
+        Err(reason) => {
+            let bytes = store_size(home)?;
+            return Ok(Report {
+                dry_run: dry,
+                before_bytes: bytes,
+                after_bytes: bytes,
+                collections: vec![],
+                deferred: Some(reason),
+                kept: None,
+                damaged,
+                errors: vec![],
+                store_deferred: true,
+            });
+        }
+    };
     if !dry {
         remove_tombstones(home)?;
     }
-    let changed = validate_preimages(home, &rows)?;
-    let newest = rows.iter().rev().take(3).map(|c| c.meta.id).collect();
+    let changed = validate_preimages(home, &rows, &mut damaged);
+    let mut newest: BTreeSet<u64> = rows.iter().rev().take(3).map(|c| c.meta.id).collect();
+    // Kept like the newest: what unfinished restores read, and damaged records.
+    newest.extend(&keep);
+    newest.extend(damaged.iter().map(|d| d.id));
+    let mut errors = Vec::new();
     let before = store_size(home)?;
     let now = journal::now();
     let mut collections = Vec::new();
@@ -439,9 +524,10 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
             continue;
         }
         if now.saturating_sub(c.meta.start_ns) > DAY {
-            let item = collect_content(home, c, dry)?;
-            if !item.paths.is_empty() {
-                collections.push(item);
+            match collect_content(home, c, dry) {
+                Ok(item) if !item.paths.is_empty() => collections.push(item),
+                Ok(_) => {}
+                Err(e) => errors.push(format!("command {}: {e:#}", c.meta.id)),
             }
         }
     }
@@ -452,7 +538,14 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
     let mut removed = BTreeSet::new();
     for c in &eligible {
         if old(c) && (!held_back(c) || group_ages_out) {
-            let mut item = collect_whole(home, c, dry, "age")?;
+            let mut item = match collect_whole(home, c, dry, "age") {
+                Ok(item) => item,
+                Err(e) => {
+                    errors.push(format!("command {}: {e:#}", c.meta.id));
+                    removed.insert(c.meta.id);
+                    continue;
+                }
+            };
             if dry {
                 item.bytes = item
                     .bytes
@@ -474,7 +567,13 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         if removed.contains(&c.meta.id) || held_back(c) {
             continue;
         }
-        let mut item = collect_whole(home, c, dry, "size")?;
+        let mut item = match collect_whole(home, c, dry, "size") {
+            Ok(item) => item,
+            Err(e) => {
+                errors.push(format!("command {}: {e:#}", c.meta.id));
+                continue;
+            }
+        };
         if dry {
             item.bytes = item
                 .bytes
@@ -493,12 +592,15 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         before_bytes: before,
         after_bytes: after,
         collections,
-        deferred: None,
+        deferred,
         kept: if group_ages_out && !changed.commands.is_empty() {
             None
         } else {
             changed.message()
         },
+        damaged,
+        errors,
+        store_deferred: false,
     })
 }
 pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
@@ -542,6 +644,15 @@ pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
         }
         if let Some(kept) = &report.kept {
             out.line(format_args!("{kept}"));
+        }
+        for d in &report.damaged {
+            out.line(format_args!(
+                "damaged record kept, not collected: command {}: {}",
+                d.id, d.reason
+            ));
+        }
+        for e in &report.errors {
+            out.line(format_args!("error: {e}"));
         }
         for c in &report.collections {
             out.line(format_args!(
@@ -680,8 +791,30 @@ pub fn auto(daily: bool) -> Result<i32> {
 
 /// Record a collection's outcome where `status` reads it.
 fn finish(home: &Path, result: Result<Report>) -> Option<Report> {
+    if result.is_ok() {
+        let _ = journal::json_write(&home.join("gc-attempt"), &journal::now());
+    }
     match result {
+        Ok(report) if report.store_deferred => {
+            // Not a collection: last-gc keeps the last real one.
+            let since = journal::read_json_optional::<Deferral>(&home.join(DEFERRED))
+                .ok()
+                .flatten()
+                .map_or_else(journal::now, |d| d.since);
+            let reason = report.deferred.clone().unwrap_or_default();
+            let _ = journal::json_write(&home.join(DEFERRED), &Deferral { since, reason });
+            Some(report)
+        }
         Ok(report) => {
+            let _ = fs::remove_file(home.join(DEFERRED));
+            match report.errors.is_empty() {
+                true => {
+                    let _ = fs::remove_file(home.join(FAILURE));
+                }
+                false => {
+                    let _ = journal::json_write(&home.join(FAILURE), &report.errors.join("; "));
+                }
+            }
             // A kept group is reported until it ages out, like an error.
             match &report.kept {
                 Some(kept) => {
@@ -692,14 +825,23 @@ fn finish(home: &Path, result: Result<Report>) -> Option<Report> {
                 }
             }
             let _ = journal::json_write(&home.join("last-gc"), &journal::now());
-            let _ = journal::json_write(&home.join("gc-attempt"), &journal::now());
             Some(report)
         }
         Err(e) => {
-            let _ = journal::json_write(&home.join("last-gc-error"), &format!("{e:#}"));
+            let _ = journal::json_write(&home.join(FAILURE), &format!("{e:#}"));
             None
         }
     }
+}
+/// A whole-store deferral, kept for `status` until a real collection.
+const DEFERRED: &str = "last-gc-deferred";
+/// The last gc's errors. `last-gc-error` keeps its old meaning: the kept
+/// group's text.
+const FAILURE: &str = "last-gc-failure";
+#[derive(Serialize, serde::Deserialize)]
+struct Deferral {
+    since: u64,
+    reason: String,
 }
 
 /// Commands whose background restore could not finish.
@@ -734,7 +876,20 @@ pub fn status(home: &Path) -> Result<()> {
     for id in crate::hold::open_holds(home)? {
         println!("open hold: {id} (saqta show {id})");
     }
+    for u in dependencies::unfinished(home) {
+        println!(
+            "unfinished: {} (run {} in your own terminal)",
+            u.describe(),
+            u.exit()
+        );
+    }
+    for (id, reason) in journal::damaged(&journal::import(home)?) {
+        println!("damaged record, kept: command {id}: {reason}");
+    }
     for id in restore_failures(home) {
+        if crate::hold::pending(home, id) {
+            continue;
+        }
         if let Some(exit) = crate::hold::failed_exit(home, id) {
             println!(
                 "automatic restore after a background job could not finish: {id} (run {exit} in your own terminal)"
@@ -742,6 +897,16 @@ pub fn status(home: &Path) -> Result<()> {
         }
     }
     println!("store size: {} bytes; last gc: {last}", store_size(home)?);
+    if let Some(d) = journal::read_json_optional::<Deferral>(&home.join(DEFERRED))? {
+        println!(
+            "gc deferred since {}: {}",
+            sys::local_time(d.since)?,
+            d.reason
+        );
+    }
+    if let Some(error) = journal::read_json_optional::<String>(&home.join(FAILURE))? {
+        println!("error: last gc failed: {error}");
+    }
     if let Some(error) = journal::read_json_optional::<String>(&home.join("last-gc-error"))? {
         println!("last gc kept retained versions: {error}");
     }

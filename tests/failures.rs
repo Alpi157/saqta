@@ -100,6 +100,22 @@ fn contents(dir: &Path) -> Vec<Vec<u8>> {
     }
     found
 }
+/// Each file's name and bytes under `root`, without times.
+fn files(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.strip_prefix(root).unwrap().to_path_buf();
+        if path.is_dir() {
+            for (inner, bytes) in files(&path) {
+                found.insert(name.join(inner), bytes);
+            }
+        } else {
+            found.insert(name, fs::read(&path).unwrap());
+        }
+    }
+    found
+}
 /// Content in an undo recovery folder of command `id`.
 fn recovered(s: &Sandbox, id: u64) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
@@ -412,6 +428,322 @@ fn background_restore_that_fails_before_changing_anything_is_noticed() {
 #[test]
 fn background_restore_that_fails_partway_is_noticed() {
     background_failure("1");
+}
+
+// --------------------------------------------- store-wide passes (E, F, G)
+
+/// Make command `id` look `days` old.
+fn age(s: &Sandbox, id: u64, days: u64) {
+    let path = home(s).join(format!("cmd/{id}/meta"));
+    let mut meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    meta["start_ns"] = Value::from(now - days * 86_400_000_000_000);
+    fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+}
+fn gc_json(s: &Sandbox, args: &[&str]) -> Value {
+    let mut all = vec!["gc", "--json"];
+    all.extend_from_slice(args);
+    let o = saqta(s, &all);
+    assert_success(&o);
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+fn status_text(s: &Sandbox) -> String {
+    let o = saqta(s, &["status"]);
+    assert_success(&o);
+    out(&o)
+}
+fn commands(s: &Sandbox) -> Vec<u64> {
+    let mut ids: Vec<u64> = fs::read_dir(home(s).join("cmd"))
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+/// The recovery folder of the unfinished undo of `id`.
+fn backup(s: &Sandbox, id: u64) -> PathBuf {
+    fs::read_dir(home(s).join("q/main"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(format!("undo-{id}-").as_bytes())
+        })
+        .unwrap()
+}
+
+fn damaged_store(cut_last_byte: bool) {
+    let (s, p) = capture_fixture("fail-damaged");
+    for name in ["a1", "a2", "a3", "b", "c", "d"] {
+        fs::write(p.join(name), format!("{name}\n")).unwrap();
+    }
+    for text in ["rm a1 a2 a3", "rm b", "rm c", "rm d", "true", "true"] {
+        assert_success(&script(&s, &p, text));
+    }
+    for id in 1..=4 {
+        age(&s, id, 10);
+    }
+    let effects = home(&s).join("cmd/1/effects.log");
+    let mut bytes = fs::read(&effects).unwrap();
+    if cut_last_byte {
+        bytes.pop();
+    } else {
+        let lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+        assert!(lines.len() >= 4, "three effect lines");
+        let mut damaged = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            damaged.extend_from_slice(if n == 1 { b"not an effect" } else { line });
+            if n + 1 < lines.len() {
+                damaged.push(b'\n');
+            }
+        }
+        bytes = damaged;
+    }
+    fs::write(&effects, bytes).unwrap();
+    fs::write(home(&s).join("cmd/2/meta"), b"not json\n").unwrap();
+
+    let o = saqta(&s, &["log", "--json"]);
+    assert_success(&o);
+    let log: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let entry = |id: u64| {
+        log.as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(entry(2)["status"], "damaged");
+    assert!(entry(2)["damaged"].as_str().unwrap().contains("cmd/2/meta"));
+    if !cut_last_byte {
+        assert_eq!(entry(1)["status"], "damaged");
+        assert!(
+            entry(1)["damaged"]
+                .as_str()
+                .unwrap()
+                .contains("effects.log"),
+            "{}",
+            entry(1)
+        );
+    }
+    note(format!(
+        "command 1 with its effects log cut={cut_last_byte}: {}",
+        entry(1)["status"]
+    ));
+    for id in 3..=6 {
+        assert_ne!(entry(id)["status"], "damaged", "{log}");
+    }
+    let text = out(&saqta(&s, &["log"]));
+    assert!(text.contains("damaged: "), "{text}");
+    let status = status_text(&s);
+    assert!(
+        status.contains("damaged record, kept: command 2: "),
+        "{status}"
+    );
+
+    let report = gc_json(&s, &["--older-than", "7d"]);
+    let damaged: Vec<u64> = report["damaged"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_u64().unwrap())
+        .collect();
+    assert!(damaged.contains(&2), "{report}");
+    assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
+    assert!(home(&s).join("cmd/1").exists() && home(&s).join("cmd/2").exists());
+    assert!(!home(&s).join("cmd/3").exists(), "{report}");
+    if !cut_last_byte {
+        assert!(damaged.contains(&1), "{report}");
+    }
+    assert!(home(&s).join("last-gc").exists());
+    assert!(!home(&s).join("last-rotation-error").exists());
+    assert!(show_text(&s, 4).contains("rm d"));
+    assert_success(&saqta(&s, &["undo", "4"]));
+    assert_eq!(fs::read_to_string(p.join("d")).unwrap(), "d\n");
+}
+
+#[test]
+fn damaged_records_are_skipped_kept_and_reported() {
+    damaged_store(false);
+}
+
+#[test]
+fn a_cut_effects_log_never_stops_a_store_wide_pass() {
+    damaged_store(true);
+}
+
+/// Commands: 1 deletes an unrelated file, 2 the files whose undo is
+/// interrupted, then three no-ops. Returns the project tree before command 2.
+fn interrupted(name: &str) -> (Sandbox, PathBuf, std::collections::BTreeMap<Vec<u8>, u64>) {
+    let (s, p) = capture_fixture(name);
+    fs::write(p.join("unrelated"), "old\n").unwrap();
+    assert_success(&script(&s, &p, "rm unrelated"));
+    fs::write(p.join("x"), "x\n").unwrap();
+    fs::write(p.join("y"), "y\n").unwrap();
+    let before = tree_hash(&p);
+    assert_success(&script(&s, &p, "touch new; rm x y"));
+    for _ in 0..3 {
+        assert_success(&script(&s, &p, "true"));
+    }
+    let mut c = s.saqta(&["undo", "2"]);
+    c.env("SAQTA_TEST_ABORT_AFTER", "1");
+    assert_eq!(run(c).status.code(), Some(86));
+    (s, p, before)
+}
+
+#[test]
+fn gc_collects_around_an_unfinished_undo_and_status_names_it() {
+    let (s, p, before) = interrupted("fail-unfinished");
+    let report = gc_json(&s, &["--older-than", "0s"]);
+    let deferred = report["deferred"].as_str().unwrap();
+    assert!(
+        deferred.contains("undo in progress for command 2: collection deferred for commands 2 "),
+        "{deferred}"
+    );
+    assert!(!home(&s).join("cmd/1").exists(), "{report}");
+    assert!(home(&s).join("cmd/2").exists());
+    let status = status_text(&s);
+    assert!(
+        status.contains(
+            "unfinished: undo in progress for command 2 (run saqta undo 2 --resume in your own terminal)"
+        ),
+        "{status}"
+    );
+    assert!(!status.contains("last gc: never"), "{status}");
+    assert!(!status.contains("gc deferred"), "{status}");
+    assert_success(&saqta(&s, &["undo", "2", "--resume"]));
+    assert_tree(&before, &p);
+}
+
+#[test]
+fn gc_between_interruption_and_resume_matches_an_uninterrupted_undo() {
+    let (s, p, before) = interrupted("fail-gc-then-resume");
+    let report = gc_json(&s, &["--older-than", "0s", "--max-size", "0B"]);
+    assert!(!home(&s).join("cmd/1").exists(), "{report}");
+    assert_success(&saqta(&s, &["undo", "2", "--resume"]));
+    // An uninterrupted undo of command 2 puts back exactly the tree before it.
+    assert_tree(&before, &p);
+    let (r, rp) = capture_fixture("fail-gc-then-resume-reference");
+    fs::write(rp.join("x"), "x\n").unwrap();
+    fs::write(rp.join("y"), "y\n").unwrap();
+    assert_success(&script(&r, &rp, "touch new; rm x y"));
+    assert_success(&saqta(&r, &["undo", "1"]));
+    assert_eq!(files(&p), files(&rp));
+}
+
+#[test]
+fn a_whole_store_deferral_is_reported_and_is_not_a_collection() {
+    let (s, _p, _) = interrupted("fail-store-deferral");
+    gc_json(&s, &["--older-than", "0s"]);
+    let last = fs::read(home(&s).join("last-gc")).unwrap();
+    fs::write(backup(&s, 2).join("state.json"), b"not json\n").unwrap();
+    let report = gc_json(&s, &["--older-than", "0s", "--max-size", "0B"]);
+    let deferred = report["deferred"].as_str().unwrap();
+    assert!(
+        deferred.contains("collection deferred for the whole store"),
+        "{deferred}"
+    );
+    assert!(deferred.contains("state.json"), "{deferred}");
+    assert!(report["collections"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read(home(&s).join("last-gc")).unwrap(), last);
+    let status = status_text(&s);
+    assert!(status.contains("gc deferred since "), "{status}");
+}
+
+#[test]
+fn a_partial_checkpoint_frame_keeps_the_narrow_set() {
+    let (s, p, before) = interrupted("fail-partial-frame");
+    let log = backup(&s, 2).join("state.log");
+    let mut bytes = fs::read(&log).unwrap_or_default();
+    bytes.extend_from_slice(b"{\"completed_through\":");
+    fs::write(&log, bytes).unwrap();
+    let report = gc_json(&s, &["--older-than", "0s"]);
+    let deferred = report["deferred"].as_str().unwrap();
+    assert!(!deferred.contains("whole store"), "{deferred}");
+    assert!(!home(&s).join("cmd/1").exists(), "{report}");
+    assert_success(&saqta(&s, &["undo", "2", "--resume"]));
+    assert_tree(&before, &p);
+}
+
+#[test]
+fn an_unstaged_size_prefix_keeps_later_commands() {
+    let (s, p) = capture_fixture("fail-size-prefix");
+    if !python(&s) {
+        return;
+    }
+    fs::write(p.join("grown"), "original\n").unwrap();
+    let before = tree_hash(&p);
+    // A growing truncate records a size effect: undo stages the prefix.
+    let code =
+        "import ctypes; l=ctypes.CDLL(None,use_errno=True); assert l.truncate(b'grown',100)==0";
+    let mut c = s.exec(&["--", "python3", "-c", code]);
+    c.current_dir(&p);
+    assert_success(&run(c));
+    let first = &commands(&s)[0];
+    let effects = fs::read_to_string(home(&s).join(format!("cmd/{first}/effects.log"))).unwrap();
+    assert!(effects.contains("\tsize\t"), "{effects}");
+    for _ in 0..5 {
+        assert_success(&script(&s, &p, "true"));
+    }
+    let mut c = s.saqta(&["undo", "1"]);
+    c.env("SAQTA_TEST_ABORT_BEFORE_SIZES", "1");
+    assert_eq!(run(c).status.code(), Some(86));
+    assert!(home(&s).join("cmd/1/undo-in-progress").exists());
+    let later: Vec<u64> = commands(&s).into_iter().filter(|&id| id > 1).collect();
+    let report = gc_json(&s, &["--older-than", "0s", "--max-size", "0B"]);
+    assert_eq!(
+        commands(&s)
+            .into_iter()
+            .filter(|&id| id > 1)
+            .collect::<Vec<_>>(),
+        later,
+        "{report}"
+    );
+    assert_success(&saqta(&s, &["undo", "1", "--resume"]));
+    assert_tree(&before, &p);
+}
+
+#[test]
+fn a_half_done_release_keeps_both_commands_and_the_hold() {
+    let (s, p) = fixture("fail-half-release");
+    fs::write(p.join("unrelated"), "old\n").unwrap();
+    assert_success(&exec_with(&s, &p, "rm unrelated", &[]));
+    fs::write(p.join(".env"), "human").unwrap();
+    let o = exec_with(&s, &p, "echo agent > .env", &[]);
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    let mut release = s.saqta(&["release", "2"]);
+    release.env("SAQTA_TEST_ABORT_AFTER", "1");
+    assert_eq!(run(release).status.code(), Some(86));
+    let ids = commands(&s);
+    let r = *ids.last().unwrap();
+    assert!(r > 2);
+    for _ in 0..3 {
+        assert_success(&exec_with(&s, &p, "true", &[]));
+    }
+    let report = gc_json(&s, &["--older-than", "0s", "--max-size", "0B"]);
+    assert!(!home(&s).join("cmd/1").exists(), "{report}");
+    for kept in [
+        home(&s).join("cmd/2"),
+        home(&s).join(format!("cmd/{r}")),
+        home(&s).join("holds/2"),
+    ] {
+        assert!(kept.exists(), "{}: {report}", kept.display());
+    }
+    assert!(
+        report["deferred"]
+            .as_str()
+            .unwrap()
+            .contains("release of command 2 is incomplete"),
+        "{report}"
+    );
+    assert!(status_text(&s).contains("run saqta release 2"));
+    assert_success(&saqta(&s, &["release", "2"]));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "agent\n");
 }
 
 // Keep the helpers used by later sections reachable from the first ones.

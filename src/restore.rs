@@ -1,5 +1,6 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
 mod checkpoints;
+pub mod dependencies;
 mod relocate;
 mod steps;
 use crate::{

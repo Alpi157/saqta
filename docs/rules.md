@@ -246,6 +246,11 @@ needs the hold. A dismissed hold ages out with its command under the normal
 retention rules, so an old one goes at the next gc. gc removes the held
 versions in `$SAQTA_HOME/holds/ID/` together with the command.
 
+An unfinished automatic restore or release keeps the commands it can still
+read; gc collects the others and says what it kept. `saqta status` lists each
+unfinished restore with the command that finishes it, any damaged record that
+gc and log skipped and kept, and the last real collection (decision 0051).
+
 For a false hold, report the command, the rule message, and a redacted
 `saqta show ID --json`. Include the relevant pattern or threshold and whether
 the discarded bytes were available in Git. The store can contain secrets and

@@ -332,20 +332,21 @@ impl Effect {
         ))
     }
     fn parse(line: &str, source: &Path) -> Result<Self> {
+        let invalid = || format!("{}: invalid effect line", display(source));
         let f: Vec<_> = line.split('\t').collect();
         if f.len() != 9 {
-            bail!("invalid effect line");
+            bail!("{}", invalid());
         }
         Ok(Self {
-            seq: f[0].parse()?,
-            time_ns: f[1].parse()?,
-            pid: f[2].parse()?,
+            seq: f[0].parse().with_context(invalid)?,
+            time_ns: f[1].parse().with_context(invalid)?,
+            pid: f[2].parse().with_context(invalid)?,
             op: f[3].into(),
             path: f[4].into(),
             path2: f[5].into(),
             quarantine: f[6].into(),
-            flags: f[7].parse()?,
-            note: parse_json(source, &decode(f[8])?)?,
+            flags: f[7].parse().with_context(invalid)?,
+            note: parse_json(source, &decode(f[8]).with_context(invalid)?)?,
         })
     }
 }
@@ -994,7 +995,14 @@ fn recover_unacknowledged_tail(folder: &Path) -> Result<Vec<Effect>> {
 }
 pub fn load(home: &Path, id: u64) -> Result<Record> {
     let folder = home.join("cmd").join(id.to_string());
-    let mut meta: Meta = read_json(&folder.join("meta")).context("command not found")?;
+    let mut meta: Meta = read_json(&folder.join("meta")).map_err(|e| {
+        let found = e.kind() != io::ErrorKind::NotFound;
+        anyhow::Error::new(e).context(if found {
+            "command record damaged"
+        } else {
+            "command not found"
+        })
+    })?;
     if let Some(child) = read_json_optional(&folder.join("child"))? {
         meta.child = child;
     }
@@ -1213,10 +1221,14 @@ pub fn refresh(home: &Path, id: u64) -> Result<Record> {
     recover_posts(&home.join("cmd").join(id.to_string()), &record)?;
     Ok(record)
 }
+/// Every command's summary, newest first. A record that can't be read is
+/// listed as `{"id", "status": "damaged", "damaged": reason}`, kept on disk
+/// and left out of the index, so one damaged record never stops a
+/// store-wide pass (decision 0051).
 pub fn import(home: &Path) -> Result<Vec<serde_json::Value>> {
     prepare(home)?;
     let mut db = database(home)?;
-    let tx = db.transaction()?;
+    let mut tx = db.transaction()?;
     let mut values = Vec::new();
     let mut ids = BTreeSet::new();
     for entry in fs::read_dir(home.join("cmd"))? {
@@ -1233,63 +1245,28 @@ pub fn import(home: &Path) -> Result<Vec<serde_json::Value>> {
             continue;
         }
         ids.insert(id);
-        let stamp = source_stamp(&folder, &crate::hold::directory(home, id))?;
-        let cached = tx
-            .query_row(
-                "SELECT stamp,summary FROM imports WHERE id=?1",
-                [i64::try_from(id)?],
-                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
-        if let Some((previous, bytes)) = cached {
-            let value: serde_json::Value = parse_json(&home.join("journal.db"), &bytes)?;
-            if stamp == previous && value["status"] != "running" {
+        let savepoint = tx.savepoint()?;
+        match import_one(home, &savepoint, id, &folder) {
+            Ok(value) => {
+                savepoint.commit()?;
                 values.push(value);
-                continue;
+            }
+            Err(e) => {
+                drop(savepoint);
+                for table in [
+                    "effects WHERE command_id",
+                    "commands WHERE id",
+                    "imports WHERE id",
+                ] {
+                    tx.execute(&format!("DELETE FROM {table}=?1"), [i64::try_from(id)?])?;
+                }
+                values.push(serde_json::json!({
+                    "id": id,
+                    "status": "damaged",
+                    "damaged": format!("{e:#}"),
+                }));
             }
         }
-        let r = refresh(home, id)?;
-        let value = summary(&r);
-        tx.execute(
-            "INSERT OR REPLACE INTO commands VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                i64::try_from(r.meta.id)?,
-                i64::try_from(r.meta.start_ns)?,
-                // One malformed record must never break the whole log.
-                decode(&r.meta.command).unwrap_or_else(|_| r.meta.command.clone().into_bytes()),
-                decode(&r.meta.cwd).unwrap_or_else(|_| r.meta.cwd.clone().into_bytes()),
-                r.status,
-                r.exit_status,
-                r.undone
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM effects WHERE command_id=?1",
-            [i64::try_from(r.meta.id)?],
-        )?;
-        for e in &r.effects {
-            tx.execute(
-                "INSERT INTO effects VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![
-                    i64::try_from(r.meta.id)?,
-                    i64::try_from(e.seq)?,
-                    i64::try_from(e.time_ns)?,
-                    e.pid,
-                    e.op,
-                    decode(&e.path)?,
-                    decode(&e.path2)?,
-                    e.quarantine,
-                    e.flags as i64,
-                    serde_json::to_string(&e.note)?
-                ],
-            )?;
-        }
-
-        tx.execute(
-            "INSERT OR REPLACE INTO imports VALUES (?1,?2,?3)",
-            params![i64::try_from(id)?, stamp, serde_json::to_vec(&value)?],
-        )?;
-        values.push(value);
     }
     // A collected folder must never remain visible in the rebuildable index.
     let cached_ids = tx
@@ -1307,6 +1284,88 @@ pub fn import(home: &Path) -> Result<Vec<serde_json::Value>> {
     tx.commit()?;
     values.sort_by_key(|v| std::cmp::Reverse(v["id"].as_u64()));
     Ok(values)
+}
+
+/// The damaged records `import` found, as (id, reason).
+pub fn damaged(values: &[serde_json::Value]) -> Vec<(u64, String)> {
+    values
+        .iter()
+        .filter(|v| v["status"] == "damaged")
+        .filter_map(|v| Some((v["id"].as_u64()?, v["damaged"].as_str()?.to_owned())))
+        .collect()
+}
+
+/// Index one command, inside its own savepoint.
+fn import_one(
+    home: &Path,
+    tx: &rusqlite::Savepoint<'_>,
+    id: u64,
+    folder: &Path,
+) -> Result<serde_json::Value> {
+    let stamp =
+        source_stamp(folder, &crate::hold::directory(home, id)).with_context(|| display(folder))?;
+    let cached = tx
+        .query_row(
+            "SELECT stamp,summary FROM imports WHERE id=?1",
+            [i64::try_from(id)?],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    // The index is a cache: an unreadable row is rebuilt.
+    if let Some((previous, bytes)) = cached
+        && let Ok(value) = parse_json::<serde_json::Value>(&home.join("journal.db"), &bytes)
+        && stamp == previous
+        && value["status"] != "running"
+    {
+        return Ok(value);
+    }
+    let r = refresh(home, id)?;
+    let value = summary(&r);
+    tx.execute(
+        "INSERT OR REPLACE INTO commands VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            i64::try_from(r.meta.id)?,
+            i64::try_from(r.meta.start_ns)?,
+            // One malformed record must never break the whole log.
+            decode(&r.meta.command).unwrap_or_else(|_| r.meta.command.clone().into_bytes()),
+            decode(&r.meta.cwd).unwrap_or_else(|_| r.meta.cwd.clone().into_bytes()),
+            r.status,
+            r.exit_status,
+            r.undone
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM effects WHERE command_id=?1",
+        [i64::try_from(r.meta.id)?],
+    )?;
+    for e in &r.effects {
+        tx.execute(
+            "INSERT INTO effects VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                i64::try_from(r.meta.id)?,
+                i64::try_from(e.seq)?,
+                i64::try_from(e.time_ns)?,
+                e.pid,
+                e.op,
+                decode(&e.path)?,
+                decode(&e.path2)?,
+                e.quarantine,
+                e.flags as i64,
+                serde_json::to_string(&e.note)?
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO imports VALUES (?1,?2,?3)",
+        params![i64::try_from(id)?, stamp, serde_json::to_vec(&value)?],
+    )?;
+    Ok(value)
+}
+fn count(v: &serde_json::Value, name: &str) -> String {
+    v["counts"][name]
+        .as_u64()
+        .map_or_else(|| "-".into(), |n| n.to_string())
 }
 pub fn log(n: usize, json: bool) -> Result<i32> {
     let home = paths::home()?;
@@ -1335,12 +1394,17 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
         };
         println!("{}", one_line(&header, columns));
         for v in values {
-            let start = sys::local_time(v["start_ns"].as_u64().unwrap_or(0))?;
+            let start = match v["start_ns"].as_u64() {
+                Some(ns) => sys::local_time(ns)?,
+                None => format!("{:19}", "-"),
+            };
             let duration = v["duration_ns"]
                 .as_u64()
                 .map(|ns| format!("{:.1} s", ns as f64 / 1e9))
                 .unwrap_or_else(|| "-".into());
-            let status = if v["held"] == true && v["released"] != true && v["dismissed"] != true {
+            let status = if v["status"] == "damaged" {
+                "damaged"
+            } else if v["held"] == true && v["released"] != true && v["dismissed"] != true {
                 "held"
             } else if v["undone"] == true {
                 "undone"
@@ -1358,11 +1422,11 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
                     "{:>6}  {start}  {duration:>8}  {:>4}  {status:10}  {:>5} {:>5} {:>5} {:>5} {:>5}  ",
                     v["id"].to_string(),
                     exit,
-                    v["counts"]["deleted"].to_string(),
-                    v["counts"]["modified"].to_string(),
-                    v["counts"]["created"].to_string(),
-                    v["counts"]["blocked"].to_string(),
-                    v["counts"]["not_protected"].to_string(),
+                    count(&v, "deleted"),
+                    count(&v, "modified"),
+                    count(&v, "created"),
+                    count(&v, "blocked"),
+                    count(&v, "not_protected"),
                 )
             } else if columns >= 70 {
                 format!(
@@ -1372,12 +1436,13 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
             } else {
                 format!("{:>6}  {start}  {duration:>8}  ", v["id"].to_string())
             };
+            let command = match v["damaged"].as_str() {
+                Some(reason) => format!("damaged: {}", display_command(reason)),
+                None => display_command(v["command"].as_str().unwrap_or("")),
+            };
             println!(
                 "{prefix}{}",
-                one_line(
-                    &display_command(v["command"].as_str().unwrap_or("")),
-                    columns.saturating_sub(prefix.chars().count())
-                )
+                one_line(&command, columns.saturating_sub(prefix.chars().count()))
             );
         }
     }
