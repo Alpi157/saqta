@@ -209,6 +209,14 @@ fn hold_under_unknown_post_state(s: &Sandbox, p: &Path, inject: bool) {
             format!("{name} draft\n")
         );
     }
+    // The other path's post-state is recorded as unknown, with its reason.
+    let shown = show_text(s, 1);
+    assert!(
+        shown
+            .lines()
+            .any(|l| l.starts_with("warning: post-state unknown: ") && l.contains("newdir/f")),
+        "{shown}"
+    );
     let o = saqta(s, &["status"]);
     assert_success(&o);
     assert!(out(&o).contains("open hold: 1"), "{}", out(&o));
