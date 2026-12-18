@@ -100,10 +100,11 @@ impl Undo {
     }
 
     fn copy_atomic(&mut self, from: &Path, to: &Path) -> io::Result<()> {
-        let marker = self.backup_path.join(format!(
-            "copy-{}-{}.json",
-            self.recovery.effect, self.recovery.cursor
-        ));
+        let marker = copy_marker(
+            &self.backup_path,
+            self.recovery.effect,
+            self.recovery.cursor,
+        );
         let mut progress: (String, Option<State>) = if marker.exists() {
             journal::read_json(&marker)?
         } else {
@@ -256,9 +257,20 @@ impl Undo {
             .ok_or_else(|| io::Error::other("missing move identity"))?;
         let moved =
             journal::state_at(b.fd.as_raw_fd(), &b.name)?.is_some_and(|s| s.same_inode(&expected));
+        // A gone source is a deletion, unless a cross-device copy of this
+        // step is in progress: its marker exists, and the copy replays.
+        let copying = || {
+            copy_marker(
+                &self.backup_path,
+                self.recovery.effect,
+                self.recovery.cursor,
+            )
+            .exists()
+        };
+        let gone = source.is_none() && !self.recovery.replaced_input;
         let replaced = match &source {
             Some(actual) => !actual.same_inode(&expected),
-            None => self.recovery.replaced_input,
+            None => self.recovery.replaced_input || !copying(),
         };
         if replaced && !moved {
             if from.starts_with(&self.home) {
@@ -271,10 +283,11 @@ impl Undo {
                     self.id,
                     &journal::display(&from),
                     &journal::display(&to),
+                    gone,
                     &self.backup_path,
                 )));
             }
-            return self.leave_replaced(&from, &to, &expected, source.is_some());
+            return self.leave_replaced(&from, &to, &expected, source.is_some(), gone);
         }
         // A newer entry at the source of a move that already happened is
         // not this step's input: leave it to the steps that publish there.
@@ -328,16 +341,17 @@ impl Undo {
         Ok(())
     }
 
-    /// A resumed --force run at a move whose source was replaced after the
-    /// step was planned: the file it planned to move is gone. Move the newer
-    /// entry to the recovery folder, logged like any displaced version,
-    /// leave the destination as it is and go on (decision 0050).
+    /// A resumed --force run at a move whose source was replaced or deleted
+    /// after the step was planned: the file it planned to move is gone. Move
+    /// a newer entry to the recovery folder, logged like any displaced
+    /// version, leave the destination as it is and go on (decision 0050).
     fn leave_replaced(
         &mut self,
         from: &Path,
         to: &Path,
         expected: &State,
         present: bool,
+        gone: bool,
     ) -> io::Result<()> {
         self.recovery.left_in_place.insert(self.recovery.effect);
         if present {
@@ -349,13 +363,30 @@ impl Undo {
             .kept_link(expected)
             .map(|p| format!("; Saqta keeps that file at {}", journal::display(&p)))
             .unwrap_or_default();
-        self.output.line(format_args!(
-            "left {} as it is: {} was replaced after this undo planned to move it there, so the file it planned to move is no longer there{copy}; the newer version is kept in {} (see recovery.log)",
-            journal::display(to),
-            journal::display(from),
-            journal::display(&self.backup_path)
-        ));
-        Ok(())
+        let note = if gone {
+            format!(
+                "left {} as it is: {} was deleted after this undo planned to move it there{copy}",
+                journal::display(to),
+                journal::display(from),
+            )
+        } else {
+            format!(
+                "left {} as it is: {} was replaced after this undo planned to move it there, so the file it planned to move is no longer there{copy}; the newer version is kept in {} (see recovery.log)",
+                journal::display(to),
+                journal::display(from),
+                journal::display(&self.backup_path)
+            )
+        };
+        self.output.line(format_args!("{note}"));
+        // An automatic restore prints nothing; `saqta undo N --resume`
+        // prints these notes after it (see `left_in_place_notes`).
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(self.backup_path.join(LEFT_IN_PLACE))?;
+        writeln!(log, "{note}")?;
+        log.sync_data()
     }
     /// Another name of `expected` in this command's store or recovery folder.
     fn kept_link(&self, expected: &State) -> Option<PathBuf> {

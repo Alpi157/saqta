@@ -11,7 +11,7 @@ One unreadable path made a command exit 125 and blocked undo. A failed hold rest
 - `cmd/N/error` means the effect log may be incomplete (a failed effect or outcome write). Undo then needs `--force`, which restores what was recorded. Other failures go to `cmd/N/warnings`; undo ignores them.
 - A restore that fails before its first step leaves no hold. Its message names the files and `saqta undo N`; status lists it until undone.
 - One that fails later stays pending and may have put back some files. `saqta undo N --resume` finishes it, refusing first if a path no later effect touches differs from what the command left. Other paths cause no refusal: a newer version there moves with its folder when a step moves that, or goes to `holds/N/restore` when a step replaces it. Dismiss, release and undo name it and `--resume --force`, which skips that check.
-- Any resume refuses if the move it stopped at lost its source to a newer entry. `--force` moves that entry aside and says it left the destination as it is.
+- Any resume refuses if the move it stopped at lost its source, replaced or deleted. `--force` moves a newer entry aside and says it left the destination as it is.
 - After a background job, the next session command gets a one-time notice.
 
 ## Alternatives considered
