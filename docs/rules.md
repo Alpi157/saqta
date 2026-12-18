@@ -212,7 +212,9 @@ once the command started (decision 0050).
   name `saqta undo ID --resume` and `saqta undo ID --resume --force`.
 - After a background job, the session's next command prints a one-time notice
   naming the exit. A foreground agent already got the message, so it gets no
-  notice.
+  notice. `saqta status` lists a pending restore as unfinished, with its exit.
+- A change whose state Saqta can't read after the command is not held. The
+  kept notice counts it and `saqta show ID` gives the reason.
 
 Before it starts, `saqta undo ID --resume` of a pending automatic restore
 compares the paths of each effect it has not reversed yet, except the one it
@@ -220,15 +222,14 @@ was reversing when it stopped, with the state the command left there. It
 compares only paths that no later effect of the command touches, at, above or
 below them. If one differs, it refuses, lists the paths and names
 `saqta undo ID --resume --force`. While it runs, a step that finds a new entry
-where it is about to put a version back refuses the same way. A path the
-command changed more than once is not compared: a newer version there is moved
-to `$SAQTA_HOME/holds/ID/restore/` without a refusal, and the end message names
-that folder. `--resume --force` skips the comparison and moves every newer
-version it meets to that folder. The resume of a manual undo compares nothing
-before it starts: it moves newer versions to its recovery folder in
-`$SAQTA_HOME/q/main/`, and refuses only in the step case above.
-- A change whose state Saqta can't read after the command is not held. The
-  kept notice counts it and `saqta show ID` gives the reason.
+where it is about to put a version back refuses the same way. A path a later
+effect touches, such as one the command changed more than once, is not
+compared: a newer version there is moved to `$SAQTA_HOME/holds/ID/restore/`
+without a refusal, and the end message names that folder. `--resume --force`
+skips the comparison and moves every newer version it meets to that folder.
+The resume of a manual undo compares nothing before it starts: it moves newer
+versions to its recovery folder in `$SAQTA_HOME/q/main/`, and refuses over
+newer work only in the step case above.
 
 A person can run `saqta release ID` from their own terminal to apply the held
 versions. That means a separate terminal, not one inside an agent session: in

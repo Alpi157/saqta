@@ -1252,12 +1252,48 @@ const DOCUMENTED: &[&str] = &[
     // A resumed automatic restore over newer work (decision 0050).
     "after the automatic restore of command",
 ];
-/// Faulted outcomes the holds property reached: pending restores resumed,
-/// resumes refused over a hand edit then forced, and restores that failed
-/// before changing anything.
+/// Faulted outcomes the holds property reached, summed over its cases:
+/// pending restores resumed, resumes refused over a hand edit then forced,
+/// and restores that failed before changing anything.
 static RESUMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAILED_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// What one holds case reached.
+#[derive(Default)]
+struct Reached {
+    commands: usize,
+    held: usize,
+    /// Pending restores that a resume finished.
+    resumed: usize,
+    /// Of those, resumes that refused over a hand edit and were forced.
+    forced: usize,
+    /// Of the forced ones, those that kept the edit in holds/N/restore.
+    edit_kept: usize,
+    failed_before: usize,
+}
+/// How `finish_pending` finished a pending restore.
+enum Finished {
+    Resumed,
+    /// Refused over a hand edit, then forced; whether the edit's content is
+    /// in holds/N/restore.
+    Forced {
+        edit_kept: bool,
+    },
+}
+/// Whether a file under `dir` holds exactly `data`.
+fn holds_content(dir: &Path, data: &[u8]) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => holds_content(&path, data),
+            Ok(m) if m.is_file() => fs::read(&path).is_ok_and(|c| c == data),
+            _ => false,
+        }
+    })
+}
 /// The refusal of dismiss or release while an automatic restore is pending.
 const PENDING: &str = "stopped partway and may have put back some files. Run `saqta undo";
 
@@ -1337,7 +1373,7 @@ fn finish_pending(
     edit: Option<(u8, Vec<u8>)>,
     (before, result): (&[Option<Entry>], &[Option<Entry>]),
     ledger: &mut Ledger,
-) {
+) -> Finished {
     let o = run(s.saqta(&["dismiss", &id.to_string()]));
     let stderr = String::from_utf8_lossy(&o.stderr);
     if o.status.success() || !stderr.contains(PENDING) {
@@ -1356,9 +1392,9 @@ fn finish_pending(
     let edited = match (&edit, unrestored.is_empty()) {
         (Some((pick, data)), false) => {
             let name = unrestored[usize::from(*pick) % unrestored.len()];
-            hand_edit(root, name, data, ledger)
+            hand_edit(root, name, data, ledger).then_some(data)
         }
-        _ => false,
+        _ => None,
     };
     ledger.snapshots.push(snapshot(root));
     let resume = |force: bool| {
@@ -1369,7 +1405,7 @@ fn finish_pending(
         run(c)
     };
     let o = resume(false);
-    if edited {
+    let finished = if let Some(data) = edited {
         if o.status.success() || !documented(&o) {
             step_failed(&o, "resume over a hand edit (must refuse)");
         }
@@ -1377,12 +1413,18 @@ fn finish_pending(
         if !o.status.success() {
             step_failed(&o, "resume --force");
         }
-        FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    } else if !o.status.success() {
-        step_failed(&o, "resume");
-    }
+        let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+        Finished::Forced {
+            edit_kept: holds_content(&home.join(format!("holds/{id}/restore")), data),
+        }
+    } else {
+        if !o.status.success() {
+            step_failed(&o, "resume");
+        }
+        Finished::Resumed
+    };
     assert!(!pending(s, id), "the resume finished the restore of {id}");
-    RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    finished
 }
 fn documented(o: &std::process::Output) -> bool {
     let stderr = String::from_utf8_lossy(&o.stderr);
@@ -1464,8 +1506,9 @@ fn hold_names(s: &Sandbox, root: &Path, id: u64) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Returns how many agent commands ran and how many of them were held.
-fn check_holds(steps: Vec<Step>) -> (usize, usize) {
+/// Returns how many agent commands ran, how many of them were held, and
+/// which faulted outcomes the case reached.
+fn check_holds(steps: Vec<Step>) -> Reached {
     let (mut s, root) = capture_fixture("harness-rules");
     s.env.remove(std::ffi::OsStr::new("SAQTA_RULES"));
     let config =
@@ -1488,6 +1531,7 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
     // hand edit exempted.
     let mut ledger = Ledger::default();
     let mut holds: Vec<Held> = Vec::new();
+    let mut reached = Reached::default();
     let mut fired = 0;
     let mut commands = 0;
     for (i, step) in steps.into_iter().enumerate() {
@@ -1538,13 +1582,13 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
                         if matches!(fault, Some(Fault::FailBefore))
                             && String::from_utf8_lossy(&o.stderr).contains("could not put back")
                         {
-                            FAILED_BEFORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            reached.failed_before += 1;
                         }
                     }
                     // A restore that failed before changing anything left no
                     // hold; R1 still stopped the command.
                     Some(77) if !planned && matches!(fault, Some(Fault::FailBefore)) => {
-                        FAILED_BEFORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        reached.failed_before += 1;
                     }
                     Some(77) => {
                         fired += 1;
@@ -1554,7 +1598,13 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
                             };
                             let names = hold_names(&s, &root, id);
                             let restore = (&at(&before, &names)[..], &at(&result, &names)[..]);
-                            finish_pending(&s, &root, id, edit, restore, &mut ledger);
+                            reached.resumed += 1;
+                            if let Finished::Forced { edit_kept } =
+                                finish_pending(&s, &root, id, edit, restore, &mut ledger)
+                            {
+                                reached.forced += 1;
+                                reached.edit_kept += usize::from(edit_kept);
+                            }
                         }
                         let after = snapshot(&root);
                         let names = hold_names(&s, &root, id);
@@ -1734,7 +1784,11 @@ fn check_holds(steps: Vec<Step>) -> (usize, usize) {
             }
         }
     }
-    (commands, fired)
+    Reached {
+        commands,
+        held: fired,
+        ..reached
+    }
 }
 fn ops_name(slot: u8) -> std::path::PathBuf {
     let slot = slot % 18;
@@ -1759,16 +1813,13 @@ fn hold_restore_aliases_are_not_moved_by_a_later_command() {
     ]);
 }
 
-/// The command deletes a precious file, then exchanges another file with
-/// the directory that held it. The hold must undo the exchange too, or it
-/// can't put the precious file back.
 /// A restore that fails after its first step, on a held file the command
 /// wrote and then deleted, resumes to the person's version (decision 0050).
 /// The resume moves the command's intermediate version, which the failed
 /// restore had put back, to holds/1/restore.
 #[test]
 fn hold_restore_failing_partway_over_a_written_then_deleted_file_resumes() {
-    check_holds(vec![Step::Faulty(
+    let reached = check_holds(vec![Step::Faulty(
         vec![
             Op {
                 kind: 4,
@@ -1781,6 +1832,11 @@ fn hold_restore_failing_partway_over_a_written_then_deleted_file_resumes() {
         ],
         Fault::FailPartway(1, None),
     )]);
+    assert_eq!(
+        (reached.held, reached.resumed, reached.forced),
+        (1, 1, 0),
+        "a pending restore that --resume finished"
+    );
 }
 
 /// A person saves a held path the failed restore hasn't put back yet: the
@@ -1788,12 +1844,25 @@ fn hold_restore_failing_partway_over_a_written_then_deleted_file_resumes() {
 /// and finishes (decision 0050).
 #[test]
 fn hold_resume_over_a_hand_edit_refuses_then_force_keeps_the_edit() {
-    check_holds(vec![Step::Faulty(
+    let reached = check_holds(vec![Step::Faulty(
         vec![op(9, 11, 0), op(9, 10, 0), op(9, 12, 0)],
         Fault::FailPartway(1, Some((0, vec![0]))),
     )]);
+    assert_eq!(
+        (
+            reached.held,
+            reached.resumed,
+            reached.forced,
+            reached.edit_kept
+        ),
+        (1, 1, 1, 1),
+        "a hand edit, a refused resume, a forced one, the edit in holds/1/restore"
+    );
 }
 
+/// The command deletes a precious file, then exchanges another file with
+/// the directory that held it. The hold must undo the exchange too, or it
+/// can't put the precious file back.
 #[test]
 fn hold_follows_an_exchange_of_the_held_files_directory() {
     check_holds(vec![Step::Agent(vec![op(9, 10, 0), op(8, 6, 2)])]);
@@ -2810,7 +2879,11 @@ proptest! {
     #[test]
     fn holds_release_and_undo_keep_every_version(steps in proptest::collection::vec(step(), 1..=8)) {
         use std::sync::atomic::Ordering::Relaxed;
-        let (ran, fired) = check_holds(steps);
+        let reached = check_holds(steps);
+        let (ran, fired) = (reached.commands, reached.held);
+        RESUMED.fetch_add(reached.resumed, Relaxed);
+        FORCED.fetch_add(reached.forced, Relaxed);
+        FAILED_BEFORE.fetch_add(reached.failed_before, Relaxed);
         let cases = RULES_CASES.fetch_add(1, Relaxed) + 1;
         let commands = AGENT_COMMANDS.fetch_add(ran, Relaxed) + ran;
         let holds = HOLDS_FIRED.fetch_add(fired, Relaxed) + fired;

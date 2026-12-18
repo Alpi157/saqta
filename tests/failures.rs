@@ -615,21 +615,15 @@ fn damaged_store(cut_last_byte: bool) {
     };
     assert_eq!(entry(2)["status"], "damaged");
     assert!(entry(2)["damaged"].as_str().unwrap().contains("cmd/2/meta"));
-    if !cut_last_byte {
-        assert_eq!(entry(1)["status"], "damaged");
-        assert!(
-            entry(1)["damaged"]
-                .as_str()
-                .unwrap()
-                .contains("effects.log"),
-            "{}",
-            entry(1)
-        );
-    }
-    note(format!(
-        "command 1 with its effects log cut={cut_last_byte}: {}",
-        entry(1)["status"]
-    ));
+    assert_eq!(entry(1)["status"], "damaged", "{}", entry(1));
+    assert!(
+        entry(1)["damaged"]
+            .as_str()
+            .unwrap()
+            .contains("effects.log"),
+        "{}",
+        entry(1)
+    );
     for id in 3..=6 {
         assert_ne!(entry(id)["status"], "damaged", "{log}");
     }
@@ -652,9 +646,7 @@ fn damaged_store(cut_last_byte: bool) {
     assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
     assert!(home(&s).join("cmd/1").exists() && home(&s).join("cmd/2").exists());
     assert!(!home(&s).join("cmd/3").exists(), "{report}");
-    if !cut_last_byte {
-        assert!(damaged.contains(&1), "{report}");
-    }
+    assert!(damaged.contains(&1), "{report}");
     assert!(home(&s).join("last-gc").exists());
     assert!(!home(&s).join("last-rotation-error").exists());
     assert!(show_text(&s, 4).contains("rm d"));
