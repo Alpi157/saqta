@@ -236,9 +236,12 @@ one. The restore then goes on with its remaining steps.
 
 A path a later
 effect touches, such as one the command changed more than once, is not
-compared: a newer version there is moved to `$SAQTA_HOME/holds/ID/restore/`
-without a refusal, and the end message names that folder. `--resume --force`
-skips the comparison and moves every newer version it meets to that folder.
+compared, and a newer version there causes no refusal. It moves along with
+its folder when a step moves that folder, and stays in the project. Or a step
+replaces it: then it is moved to `$SAQTA_HOME/holds/ID/restore/`, and the end
+message names that folder. `--resume --force`
+skips the comparison and moves every newer version a step would replace to that
+folder.
 Apart from the step it stopped at, the resume of a manual undo compares nothing
 before it starts: it moves newer
 versions to its recovery folder in `$SAQTA_HOME/q/main/`, and refuses over
