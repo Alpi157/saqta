@@ -235,9 +235,9 @@ names `saqta undo ID --resume --force`. A restore that is still running
 checks the same before each step that takes an entry from the project, and
 stops there the same way, before that step.
 
-With `--force`, when that step provably never ran, the resume plans the rest
-of the effect again from the disk as it is now, as a fresh
-`saqta undo ID --force` would. A newer version goes to the recovery folder,
+With `--force`, when the step a restore stopped at provably never ran, the
+resume plans the rest of the effect again from the disk as it is now, as a
+fresh `saqta undo ID --force` would. A newer version goes to the recovery folder,
 logged in `recovery.log`, and the original comes back. For a rename, a copy
 of the newer version also goes to the old name. Names the effect already put
 back stay as they are. If what a rename or exchange moved is gone, nothing

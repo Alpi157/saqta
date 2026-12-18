@@ -151,7 +151,7 @@ fn same_entry(a: &State, b: &State) -> bool {
 /// entry with the same mode, size and mtime, so a save in place counts as
 /// a change. A folder's mtime changes as the restore fills it, so a folder
 /// only has to be the same folder.
-fn unchanged(expected: Option<&State>, now: Option<&State>) -> bool {
+pub(super) fn unchanged(expected: Option<&State>, now: Option<&State>) -> bool {
     match (expected, now) {
         (None, None) => true,
         (Some(a), Some(b)) => {
@@ -226,9 +226,14 @@ fn unstarted(root: i32, home: &Path, backup: &Path, recovery: &Recovery) -> bool
     if recovery.completed_through == Some(recovery.effect) || !unit_start(recovery, at) {
         return false;
     }
-    // A cross-device copy of this step began.
-    if copy_marker(backup, recovery.effect, at).exists() {
-        return false;
+    // A finished cross-device copy stands for the entry: the step goes on
+    // from it. An unfinished one of a project entry changed nothing yet.
+    let reads_project =
+        matches!(&recovery.pending[at], Action::Move { from, .. } if in_project(home, from));
+    match copying(backup, recovery) {
+        Ok(Copying::No) => {}
+        Ok(Copying::Begun) if reads_project => {}
+        _ => return false,
     }
     let state = |name: &str| {
         journal::path(name)
@@ -477,6 +482,7 @@ impl Undo {
     /// The changed paths then count as conflicts, as in a fresh
     /// `undo --force` (decision 0052).
     pub(super) fn replan(&mut self, e: &Effect, changed: &[String]) -> io::Result<()> {
+        self.retire_copy()?;
         let cursor = self.recovery.cursor;
         let done: Vec<String> = self
             .recovery
@@ -565,7 +571,7 @@ impl Undo {
 
 /// Fault injection: exit as a crash would, when `var` names `steps`.
 #[cfg(debug_assertions)]
-fn abort_at(var: &str, steps: u64) {
+pub(super) fn abort_at(var: &str, steps: u64) {
     if std::env::var(var).ok().and_then(|s| s.parse::<u64>().ok()) == Some(steps) {
         sys::exit(86);
     }
