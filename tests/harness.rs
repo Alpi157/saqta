@@ -1099,8 +1099,17 @@ enum Fault {
     /// The automatic restore fails before its first step.
     FailBefore,
     /// The automatic restore fails after this many steps. When the hand
-    /// edit is set, the person saves a held path before the resume.
-    FailPartway(u8, Option<(u8, Vec<u8>)>),
+    /// edit is set, the person saves or deletes a held path before the
+    /// resume.
+    FailPartway(u8, Option<(u8, HandEdit)>),
+}
+/// What a person does to a held path before a resume.
+#[derive(Clone, Debug, serde::Serialize)]
+enum HandEdit {
+    /// Save these bytes with an editor.
+    Save(Vec<u8>),
+    /// Delete the file.
+    Delete,
 }
 fn fault() -> impl Strategy<Value = Fault> {
     prop_oneof![
@@ -1108,7 +1117,13 @@ fn fault() -> impl Strategy<Value = Fault> {
         Just(Fault::FailBefore),
         (
             1u8..=4,
-            proptest::option::of((any::<u8>(), proptest::collection::vec(any::<u8>(), 0..16)))
+            proptest::option::of((
+                any::<u8>(),
+                prop_oneof![
+                    3 => proptest::collection::vec(any::<u8>(), 0..16).prop_map(HandEdit::Save),
+                    1 => Just(HandEdit::Delete),
+                ]
+            ))
         )
             .prop_map(|(k, edit)| Fault::FailPartway(k, edit)),
     ]
@@ -1260,6 +1275,7 @@ static RESUMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAILED_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static UNREFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DELETED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// What one holds case reached.
 #[derive(Default)]
 struct Reached {
@@ -1274,6 +1290,8 @@ struct Reached {
     failed_before: usize,
     /// Resumes over a hand edit that finished without a refusal.
     unrefused: Vec<Unrefused>,
+    /// Hand edits that deleted the held path, refused or not.
+    deleted: usize,
 }
 /// A plain resume over a hand edit that finished without a refusal.
 struct Unrefused {
@@ -1290,12 +1308,35 @@ enum Finished {
     /// in holds/N/restore.
     Forced {
         edit_kept: bool,
+        deleted: bool,
     },
     /// Finished over a hand edit without a refusal, with the paths
     /// recovery.log names.
     Unrefused {
         logged: Vec<std::path::PathBuf>,
+        deleted: bool,
     },
+}
+/// The hand edit `finish_pending` made.
+enum Edited<'a> {
+    /// The bytes saved, and the inode the save created.
+    Saved {
+        data: &'a [u8],
+        inode: (u64, u64),
+    },
+    Deleted,
+}
+/// Whether an entry under `dir` is the inode `(dev, ino)`.
+fn has_inode(dir: &Path, inode: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        fs::symlink_metadata(&path)
+            .is_ok_and(|m| (m.dev(), m.ino()) == inode || (m.is_dir() && has_inode(&path, inode)))
+    })
 }
 /// The paths holds/N/restore/recovery.log names, relative to `root` when
 /// they are inside it.
@@ -1349,6 +1390,27 @@ fn hand_edit(root: &Path, name: &Path, data: &[u8], ledger: &mut Ledger) -> bool
     if !parent_is_dir || current.as_ref().is_some_and(|m| m.is_dir()) {
         return false;
     }
+    destroyed_by_hand(root, name, ledger);
+    // An editor's save: a new file renamed over the old name, so
+    // a kept hard link of the old file is never written through.
+    let temp = path.with_file_name(".hand-edit");
+    fs::write(&temp, data).unwrap();
+    fs::rename(&temp, &path).unwrap();
+    true
+}
+/// A person deletes the file at `name`. False when there is no file there.
+fn hand_delete(root: &Path, name: &Path, ledger: &mut Ledger) -> bool {
+    let path = root.join(name);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
+        return false;
+    }
+    destroyed_by_hand(root, name, ledger);
+    fs::remove_file(&path).unwrap();
+    true
+}
+/// The ledger forgets the file at `name`, which a person replaces or
+/// deletes now.
+fn destroyed_by_hand(root: &Path, name: &Path, ledger: &mut Ledger) {
     // Content this edit replaces is exempt, wherever it was
     // required: the person destroyed it, not Saqta. So are the
     // contents the file only grew from since the last snapshot
@@ -1379,12 +1441,6 @@ fn hand_edit(root: &Path, name: &Path, data: &[u8], ledger: &mut Ledger) -> bool
             }
         }
     }
-    // An editor's save: a new file renamed over the old name, so
-    // a kept hard link of the old file is never written through.
-    let temp = path.with_file_name(".hand-edit");
-    fs::write(&temp, data).unwrap();
-    fs::rename(&temp, &path).unwrap();
-    true
 }
 
 fn pending(s: &Sandbox, id: u64) -> bool {
@@ -1403,7 +1459,7 @@ fn finish_pending(
     s: &Sandbox,
     root: &Path,
     id: u64,
-    edit: Option<(u8, Vec<u8>)>,
+    edit: Option<(u8, HandEdit)>,
     (before, result): (&[Option<Entry>], &[Option<Entry>]),
     ledger: &mut Ledger,
 ) -> Finished {
@@ -1422,10 +1478,35 @@ fn finish_pending(
         .filter(|(name, (before, result))| before != result && now.get(*name) == result.as_ref())
         .map(|(name, _)| name)
         .collect();
-    let edited = match (&edit, unrestored.is_empty()) {
-        (Some((pick, data)), false) => {
-            let name = unrestored[usize::from(*pick) % unrestored.len()];
-            hand_edit(root, name, data, ledger).then_some((name.clone(), data))
+    // A deletion picks among those with a file or link to delete: most held
+    // paths the restore hasn't put back yet are absent.
+    let candidates: Vec<&std::path::PathBuf> = match &edit {
+        Some((_, HandEdit::Delete)) => unrestored
+            .iter()
+            .copied()
+            .filter(|name| matches!(now.get(*name), Some(Entry::File(_) | Entry::Link(_))))
+            .collect(),
+        _ => unrestored,
+    };
+    let edited = match (&edit, candidates.is_empty()) {
+        (Some((pick, edit)), false) => {
+            let name = candidates[usize::from(*pick) % candidates.len()];
+            match edit {
+                HandEdit::Save(data) => hand_edit(root, name, data, ledger).then(|| {
+                    use std::os::unix::fs::MetadataExt;
+                    let m = fs::symlink_metadata(root.join(name)).unwrap();
+                    (
+                        name.clone(),
+                        Edited::Saved {
+                            data,
+                            inode: (m.dev(), m.ino()),
+                        },
+                    )
+                }),
+                HandEdit::Delete => {
+                    hand_delete(root, name, ledger).then(|| (name.clone(), Edited::Deleted))
+                }
+            }
         }
         _ => None,
     };
@@ -1439,21 +1520,26 @@ fn finish_pending(
     };
     let o = resume(false);
     let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
-    let finished = if let Some((name, data)) = &edited
+    let restore = home.join(format!("holds/{id}/restore"));
+    let finished = if let Some((name, edited)) = &edited
         && o.status.success()
     {
-        // No refusal: the resume must have kept the edit's exact bytes.
-        let in_project = snapshot(root)
-            .values()
-            .any(|e| matches!(e, Entry::File(c) if c == *data));
         let logged = recovery_log_paths(s, root, id);
-        let in_restore =
-            logged.contains(name) && holds_content(&home.join(format!("holds/{id}/restore")), data);
-        if !in_project && !in_restore {
-            step_failed(&o, "resume over a hand edit without a refusal kept no edit");
+        // No refusal: the resume must have kept the edited file itself,
+        // under any name in the project, or its bytes in holds/N/restore
+        // with a recovery.log line for the edited path.
+        if let Edited::Saved { data, inode } = edited {
+            let in_project = has_inode(root, *inode);
+            let in_restore = logged.contains(name) && holds_content(&restore, data);
+            if !in_project && !in_restore {
+                step_failed(&o, "resume over a hand edit without a refusal kept no edit");
+            }
         }
-        Finished::Unrefused { logged }
-    } else if let Some((_, data)) = &edited {
+        Finished::Unrefused {
+            logged,
+            deleted: matches!(edited, Edited::Deleted),
+        }
+    } else if let Some((_, edited)) = &edited {
         if !documented(&o) {
             step_failed(&o, "resume over a hand edit (refused undocumented)");
         }
@@ -1461,8 +1547,15 @@ fn finish_pending(
         if !o.status.success() {
             step_failed(&o, "resume --force");
         }
-        Finished::Forced {
-            edit_kept: holds_content(&home.join(format!("holds/{id}/restore")), data),
+        match edited {
+            Edited::Saved { data, .. } => Finished::Forced {
+                edit_kept: holds_content(&restore, data),
+                deleted: false,
+            },
+            Edited::Deleted => Finished::Forced {
+                edit_kept: false,
+                deleted: true,
+            },
         }
     } else {
         if !o.status.success() {
@@ -1647,11 +1740,13 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                             let restore = (&at(&before, &names)[..], &at(&result, &names)[..]);
                             reached.resumed += 1;
                             match finish_pending(&s, &root, id, edit, restore, &mut ledger) {
-                                Finished::Forced { edit_kept } => {
+                                Finished::Forced { edit_kept, deleted } => {
                                     reached.forced += 1;
                                     reached.edit_kept += usize::from(edit_kept);
+                                    reached.deleted += usize::from(deleted);
                                 }
-                                Finished::Unrefused { logged } => {
+                                Finished::Unrefused { logged, deleted } => {
+                                    reached.deleted += usize::from(deleted);
                                     reached.unrefused.push(Unrefused {
                                         before: before.clone(),
                                         after: snapshot(&root),
@@ -1901,7 +1996,7 @@ fn hold_restore_failing_partway_over_a_written_then_deleted_file_resumes() {
 fn hold_resume_over_a_hand_edit_refuses_then_force_keeps_the_edit() {
     let reached = check_holds(vec![Step::Faulty(
         vec![op(9, 11, 0), op(9, 10, 0), op(9, 12, 0)],
-        Fault::FailPartway(1, Some((0, vec![0]))),
+        Fault::FailPartway(1, Some((0, HandEdit::Save(vec![0])))),
     )]);
     assert_eq!(
         (
@@ -1939,12 +2034,48 @@ fn hold_resume_over_a_replaced_move_source_refuses_then_force_finishes() {
                 data: vec![],
             },
         ],
-        Fault::FailPartway(1, Some((0, vec![]))),
+        Fault::FailPartway(1, Some((0, HandEdit::Save(vec![])))),
     )]);
     assert_eq!(
         (reached.held, reached.resumed, reached.forced),
         (1, 1, 1),
         "a refused resume, then a forced one"
+    );
+}
+
+/// As above, but the person deletes d2/f0 instead of saving it. The resume
+/// refuses before changing anything, and `--resume --force` leaves d1/f1 as
+/// it is and finishes (decision 0050).
+#[test]
+fn hold_resume_over_a_deleted_move_source_refuses_then_force_finishes() {
+    let reached = check_holds(vec![Step::Faulty(
+        vec![
+            Op {
+                kind: 7,
+                a: 9,
+                b: 10,
+                n: 0,
+                data: vec![],
+            },
+            Op {
+                kind: 14,
+                a: 9,
+                b: 0,
+                n: 0,
+                data: vec![],
+            },
+        ],
+        Fault::FailPartway(1, Some((0, HandEdit::Delete))),
+    )]);
+    assert_eq!(
+        (
+            reached.held,
+            reached.resumed,
+            reached.forced,
+            reached.deleted
+        ),
+        (1, 1, 1, 1),
+        "a deletion, a refused resume, then a forced one"
     );
 }
 
@@ -1966,7 +2097,7 @@ fn hold_resume_over_a_hand_edit_moved_with_its_folder_needs_no_refusal() {
     };
     let reached = check_holds(vec![Step::Faulty(
         vec![o(9, 13, 0), o(8, 0, 3), o(9, 14, 0), o(9, 6, 0), o(9, 9, 0)],
-        Fault::FailPartway(3, Some((0, vec![]))),
+        Fault::FailPartway(3, Some((0, HandEdit::Save(vec![])))),
     )]);
     assert_eq!(
         (
@@ -3021,15 +3152,17 @@ proptest! {
         FORCED.fetch_add(reached.forced, Relaxed);
         FAILED_BEFORE.fetch_add(reached.failed_before, Relaxed);
         UNREFUSED.fetch_add(reached.unrefused.len(), Relaxed);
+        DELETED.fetch_add(reached.deleted, Relaxed);
         let cases = RULES_CASES.fetch_add(1, Relaxed) + 1;
         let commands = AGENT_COMMANDS.fetch_add(ran, Relaxed) + ran;
         let holds = HOLDS_FIRED.fetch_add(fired, Relaxed) + fired;
         if cases.is_multiple_of(50) {
             eprintln!(
-                "holds property: {cases} cases, {commands} agent commands, {holds} held; faults: {} resumed, {} refused then forced, {} resumed over a hand edit without refusal, {} failed before any change",
+                "holds property: {cases} cases, {commands} agent commands, {holds} held; faults: {} resumed, {} refused then forced, {} resumed over a hand edit without refusal, {} hand edits were deletions, {} failed before any change",
                 RESUMED.load(Relaxed),
                 FORCED.load(Relaxed),
                 UNREFUSED.load(Relaxed),
+                DELETED.load(Relaxed),
                 FAILED_BEFORE.load(Relaxed)
             );
         }
