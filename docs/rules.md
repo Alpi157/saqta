@@ -217,38 +217,49 @@ once the command started (decision 0050).
   kept notice counts it and `saqta show ID` gives the reason.
 
 Before it starts, `saqta undo ID --resume` of a pending automatic restore
-compares the paths of each effect it has not reversed yet, except the one it
-was reversing when it stopped, with the state the command left there. It
-compares only paths that no later effect of the command touches, at, above or
-below them. If one differs, it refuses, lists the paths and names
-`saqta undo ID --resume --force`. While it runs, a step that finds a new entry
-where it is about to put a version back refuses the same way.
+compares the paths of each effect it has not reached yet with the state the
+command left there. It compares only paths that no later effect of the
+command touches, at, above or below them. If one differs, it refuses, lists
+the paths and names `saqta undo ID --resume --force`.
 
-Any resume, automatic or manual, also checks the step it stopped at. If that
-step moves a file back and something replaced or deleted the file since, for
-example a person saved over it or removed it, the resume refuses before
-changing anything, names the path and `saqta undo ID --resume --force`, and
-keeps both versions. With `--force` it moves a newer entry there to the
-recovery folder, logged in `recovery.log`, and never to the step's
-destination; after a deletion there is nothing to move. The file the step
-would have moved is gone, so the destination is left as it is: the output
-names it, says why, and names another link to that file in the store if Saqta
-keeps one. The restore then goes on with its remaining steps. A source that
-is gone during a cross-device move Saqta was copying is not a deletion: the
-copy replays.
+Any resume, automatic or manual, also checks the rest of the plan for the
+effect it stopped in (decision 0052). Each checkpoint records what that plan
+expects at every path it names in the project: the state when the plan was
+made, or after the last step that changed the path. A file must be the same
+file with the same mode, size and modification time, so a save in place
+counts as a change; a folder only has to be the same folder. If a person
+changed one of those paths since, for example saved over a file, edited it in
+place, removed it, or made a new entry where a version goes back, the resume
+refuses before changing anything, lists the paths, keeps both versions and
+names `saqta undo ID --resume --force`. A restore that is still running
+checks the same before each step that takes an entry from the project, and
+stops there the same way, before that step.
 
-A path a later
-effect touches, such as one the command changed more than once, is not
-compared, and a newer version there causes no refusal. It moves along with
-its folder when a step moves that folder, and stays in the project. Or a step
-replaces it: then it is moved to `$SAQTA_HOME/holds/ID/restore/`, and the end
-message names that folder. `--resume --force`
-skips the comparison and moves every newer version a step would replace to that
-folder.
-Apart from the step it stopped at, the resume of a manual undo compares nothing
-before it starts: it moves newer
-versions to its recovery folder in `$SAQTA_HOME/q/main/`, and refuses over
-newer work only in the step case above.
+With `--force`, when that step provably never ran, the resume plans the rest
+of the effect again from the disk as it is now, as a fresh
+`saqta undo ID --force` would. A newer version goes to the recovery folder,
+logged in `recovery.log`, and the original comes back. For a rename, a copy
+of the newer version also goes to the old name. Names the effect already put
+back stay as they are. If what a rename or exchange moved is gone, nothing
+can go back to the old name: it is left as it is, the output says so, and
+the summary doesn't count the effect as reversed. A pending automatic restore
+prints nothing, so `saqta undo ID --resume` prints those notes when it
+finishes. When the step may have run, for example after a crash, the resume
+replays it instead of planning again. A step that puts a version back where
+something new is now moves the new entry to the recovery folder first, and
+without `--force` refuses the same way.
+
+A path a later effect touches, such as one the command changed more than
+once, is not compared before the resume reaches that effect, and a newer
+version there causes no refusal then. It moves along with its folder when a
+step moves that folder, and stays in the project. Or a step replaces it: then
+it is moved to `$SAQTA_HOME/holds/ID/restore/`, and the end message names
+that folder. `--resume --force` skips the comparison of effects not reached
+yet and moves every newer version a step would replace to that folder.
+The resume of a manual undo doesn't compare the effects it hasn't reached
+before it starts: it moves newer versions there to its recovery folder in
+`$SAQTA_HOME/q/main/` when a step would replace them. It refuses up front only
+over the effect it stopped in.
 
 A person can run `saqta release ID` from their own terminal to apply the held
 versions. That means a separate terminal, not one inside an agent session: in
