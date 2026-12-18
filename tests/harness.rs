@@ -1116,7 +1116,7 @@ fn fault() -> impl Strategy<Value = Fault> {
         (6u8..18).prop_map(Fault::UnknownPost),
         Just(Fault::FailBefore),
         (
-            1u8..=4,
+            1u8..=8,
             proptest::option::of((
                 any::<u8>(),
                 prop_oneof![
@@ -2065,6 +2065,53 @@ fn hold_resume_over_a_deleted_move_source_refuses_then_force_finishes() {
                 data: vec![],
             },
         ],
+        Fault::FailPartway(1, Some((0, HandEdit::Delete))),
+    )]);
+    assert_eq!(
+        (
+            reached.held,
+            reached.resumed,
+            reached.forced,
+            reached.deleted
+        ),
+        (1, 1, 1, 1),
+        "a deletion, a refused resume, then a forced one"
+    );
+}
+
+/// The command empties the held d2/f0, then deletes d0/f1. The restore
+/// fails after its first step, with the restore of d2/f0 in place planned,
+/// and a person saves d2/f0. The resume refuses before changing anything,
+/// and `--resume --force` plans d2/f0 again: the save goes to
+/// holds/1/restore and the original comes back (decision 0052). Found by
+/// the GitHub harness run 50260542993.
+#[test]
+fn hold_resume_over_a_saved_in_place_restore_plans_it_again() {
+    let reached = check_holds(vec![Step::Faulty(
+        vec![op(1, 10, 0), op(9, 7, 0)],
+        Fault::FailPartway(1, Some((0, HandEdit::Save(vec![])))),
+    )]);
+    assert_eq!(
+        (
+            reached.held,
+            reached.resumed,
+            reached.forced,
+            reached.edit_kept
+        ),
+        (1, 1, 1, 1),
+        "a hand edit, a refused resume, a forced one, the edit in holds/1/restore"
+    );
+}
+
+/// The command exchanges the held d2/f0 with d1/f1, then deletes d1/f1.
+/// The restore puts d1/f1 back and fails with the exchange planned, and a
+/// person deletes d2/f0, the only held path left to restore. The resume
+/// refuses, and `--resume --force` plans the exchange again: what is left
+/// goes back to d2/f0 (decision 0052).
+#[test]
+fn hold_resume_over_an_exchange_that_lost_a_side_plans_it_again() {
+    let reached = check_holds(vec![Step::Faulty(
+        vec![op(8, 10, 9), op(9, 9, 0)],
         Fault::FailPartway(1, Some((0, HandEdit::Delete))),
     )]);
     assert_eq!(
