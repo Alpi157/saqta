@@ -702,6 +702,81 @@ fn a_resumed_undo_whose_move_source_was_replaced_needs_force_and_keeps_both() {
     }
 }
 
+/// As above, but the person deletes f0 instead of saving it. The plain
+/// resume refuses before changing anything; `--resume --force` has nothing
+/// to move aside, leaves f1 as it is and finishes (decision 0050).
+#[test]
+fn a_resumed_undo_whose_move_source_was_deleted_needs_force() {
+    let (s, p) = capture_fixture("fail-undo-deleted-source");
+    fs::write(p.join("f0"), "original f0\n").unwrap();
+    fs::write(p.join("f1"), "original f1\n").unwrap();
+    assert_success(&script(&s, &p, "mv f1 f0; echo agent > f1"));
+    let mut c = s.saqta(&["undo", "1"]);
+    c.env("SAQTA_TEST_FAIL_RESTORE_AFTER", "1");
+    assert!(!run(c).status.success());
+    assert!(!p.join("f1").exists());
+    fs::remove_file(p.join("f0")).unwrap();
+    let before = files(&p);
+    let o = saqta(&s, &["undo", "1", "--resume"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains("f0 is gone; kept both versions"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+    assert_eq!(files(&p), before, "the refusal changed nothing");
+    let o = follow(&s, &o);
+    assert_success(&o);
+    assert!(out(&o).contains("f1 as it is"), "{}", out(&o));
+    assert!(out(&o).contains("f0 was deleted"), "{}", out(&o));
+    assert_eq!(fs::read_to_string(p.join("f0")).unwrap(), "original f0\n");
+    assert!(!p.join("f1").exists());
+    assert!(recovered(&s, 1).contains(&b"agent\n".to_vec()));
+}
+
+/// The automatic case: the command renames d1/f1 over the precious d2/f0
+/// and makes d1/f1 again. The restore stops with the move of d2/f0 back to
+/// d1/f1 planned, and the person deletes d2/f0. The plain resume refuses
+/// and names `--resume --force`, which leaves d1/f1 as it is, puts back
+/// d2/f0 and finishes (decision 0050).
+#[test]
+fn a_resumed_automatic_restore_whose_move_source_was_deleted_needs_force() {
+    let (s, p) = fixture("fail-hold-deleted-source");
+    for (dir, name, text) in [("d1", "f1", "one"), ("d2", "f0", "two")] {
+        fs::create_dir_all(p.join(dir)).unwrap();
+        fs::write(p.join(dir).join(name), text).unwrap();
+    }
+    fs::write(p.join(".saqta.toml"), "precious = [\"d2/f0\"]\n").unwrap();
+    let o = exec_with(
+        &s,
+        &p,
+        "mv d1/f1 d2/f0; : > d1/f1",
+        &[("SAQTA_TEST_FAIL_RESTORE_AFTER", "1")],
+    );
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    let hold = home(&s).join("holds/1");
+    assert!(hold.join("plan").exists() && !hold.join("ready").exists());
+    fs::remove_file(p.join("d2/f0")).unwrap();
+    let before = files(&p);
+    let o = saqta(&s, &["undo", "1", "--resume"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains("d2/f0 is gone; kept both versions"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+    assert_eq!(files(&p), before, "the refusal changed nothing");
+    let o = follow(&s, &o);
+    assert_success(&o);
+    assert!(out(&o).contains("d1/f1 as it is"), "{}", out(&o));
+    assert_eq!(fs::read_to_string(p.join("d2/f0")).unwrap(), "two");
+    assert!(!p.join("d1/f1").exists());
+    assert!(!hold.join("plan").exists() || hold.join("ready").exists());
+    assert_success(&saqta(&s, &["dismiss", "1"]));
+}
+
 /// Commands: 1 deletes an unrelated file, 2 the files whose undo is
 /// interrupted, then three no-ops. Returns the project tree before command 2.
 fn interrupted(name: &str) -> (Sandbox, PathBuf, std::collections::BTreeMap<Vec<u8>, u64>) {

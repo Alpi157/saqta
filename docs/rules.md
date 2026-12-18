@@ -225,14 +225,17 @@ below them. If one differs, it refuses, lists the paths and names
 where it is about to put a version back refuses the same way.
 
 Any resume, automatic or manual, also checks the step it stopped at. If that
-step moves a file back and something replaced the file since, for example a
-person saved over it, the resume refuses before changing anything, names the
-path and `saqta undo ID --resume --force`, and keeps both versions. With
-`--force` it moves the newer entry to the recovery folder, logged in
-`recovery.log`, and never to the step's destination. The file the step would
-have moved is gone, so the destination is left as it is: the output names it,
-says why, and names another link to that file in the store if Saqta keeps
-one. The restore then goes on with its remaining steps.
+step moves a file back and something replaced or deleted the file since, for
+example a person saved over it or removed it, the resume refuses before
+changing anything, names the path and `saqta undo ID --resume --force`, and
+keeps both versions. With `--force` it moves a newer entry there to the
+recovery folder, logged in `recovery.log`, and never to the step's
+destination; after a deletion there is nothing to move. The file the step
+would have moved is gone, so the destination is left as it is: the output
+names it, says why, and names another link to that file in the store if Saqta
+keeps one. The restore then goes on with its remaining steps. A source that
+is gone during a cross-device move Saqta was copying is not a deletion: the
+copy replays.
 
 A path a later
 effect touches, such as one the command changed more than once, is not

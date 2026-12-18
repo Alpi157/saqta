@@ -1715,8 +1715,16 @@ fn changed_since_restore_started(
 
 /// For a resumed undo: the move it stopped at, when its source outside the
 /// store is no longer the file the step planned to move and the move has
-/// not happened. Returns the move's source and destination.
-fn replaced_move_source(root: i32, home: &Path, recovery: &Recovery) -> Option<(String, String)> {
+/// not happened. A source that is gone counts too, unless a cross-device
+/// copy of the step is in progress (its marker exists): that copy replays.
+/// Returns the move's source and destination, and whether the source is
+/// gone.
+fn replaced_move_source(
+    root: i32,
+    home: &Path,
+    backup: &Path,
+    recovery: &Recovery,
+) -> Option<(String, String, bool)> {
     if recovery.completed_through == Some(recovery.effect) {
         return None;
     }
@@ -1732,17 +1740,43 @@ fn replaced_move_source(root: i32, home: &Path, recovery: &Recovery) -> Option<(
     if state(&destination).is_some_and(|s| s.same_inode(expected)) {
         return None;
     }
-    let replaced = match state(&source) {
-        Some(now) => !now.same_inode(expected),
-        None => recovery.replaced_input,
+    let (replaced, gone) = match state(&source) {
+        Some(now) => (!now.same_inode(expected), false),
+        None => (
+            recovery.replaced_input
+                || !copy_marker(backup, recovery.effect, recovery.cursor).exists(),
+            !recovery.replaced_input,
+        ),
     };
-    replaced.then(|| (from.clone(), to.clone()))
+    replaced.then(|| (from.clone(), to.clone(), gone))
 }
-/// The refusal of a resume whose next move lost its source.
-fn replaced_source_message(id: u64, from: &str, to: &str, backup: &Path) -> String {
+/// Notes of the paths a resumed --force run left as they are, in the
+/// recovery folder.
+const LEFT_IN_PLACE: &str = "left-in-place.log";
+/// The notes `Undo::leave_replaced` wrote in `backup`, each once.
+fn left_in_place_notes(backup: &Path) -> Vec<String> {
+    let text = fs::read_to_string(backup.join(LEFT_IN_PLACE)).unwrap_or_default();
+    let mut seen = HashSet::new();
+    text.lines()
+        .filter(|line| seen.insert(*line))
+        .map(str::to_owned)
+        .collect()
+}
+/// The marker of a cross-device copy for the step at `cursor` of `effect`.
+fn copy_marker(backup: &Path, effect: u64, cursor: usize) -> PathBuf {
+    backup.join(format!("copy-{effect}-{cursor}.json"))
+}
+/// The refusal of a resume whose next move lost its source, to a newer
+/// entry or to a deletion (`gone`).
+fn replaced_source_message(id: u64, from: &str, to: &str, gone: bool, backup: &Path) -> String {
+    let command = undo_command(id, true, true);
+    if gone {
+        return format!(
+            "the step this undo stopped at moves {from} back to {to}, but {from} is gone; kept both versions. Run `{command}` to finish it: {to} is left as it is"
+        );
+    }
     format!(
-        "the step this undo stopped at moves {from} back to {to}, but {from} is no longer the file it planned to move; kept both versions. Run `{}` to finish it: the newer version is moved to {} first, and {to} is left as it is",
-        undo_command(id, true, true),
+        "the step this undo stopped at moves {from} back to {to}, but {from} is no longer the file it planned to move; kept both versions. Run `{command}` to finish it: the newer version is moved to {} first, and {to} is left as it is",
         journal::display(backup)
     )
 }
@@ -1919,6 +1953,9 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
         }
         output.line(format_args!("finished automatic restore for command {id}"));
         let restore = crate::hold::directory(&home, id).join("restore");
+        for note in left_in_place_notes(&restore) {
+            output.line(format_args!("{note}"));
+        }
         if fs::metadata(restore.join("recovery.log")).is_ok_and(|m| m.len() > 0) {
             output.line(format_args!(
                 "displaced versions kept in {} (see recovery.log)",
@@ -2067,9 +2104,13 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     }
     if !force
         && let Some(recovery) = &resumed
-        && let Some((from, to)) = replaced_move_source(root.as_raw_fd(), home, recovery)
+        && let Some((from, to, gone)) =
+            replaced_move_source(root.as_raw_fd(), home, &backup_path, recovery)
     {
-        bail!("{}", replaced_source_message(id, &from, &to, &backup_path));
+        bail!(
+            "{}",
+            replaced_source_message(id, &from, &to, gone, &backup_path)
+        );
     }
     if !places.is_empty() && !resuming {
         output.line(format_args!(
