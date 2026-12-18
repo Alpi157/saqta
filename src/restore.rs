@@ -1767,6 +1767,22 @@ fn changed_since_restore_started(
 fn copy_marker(backup: &Path, effect: u64, cursor: usize) -> PathBuf {
     backup.join(format!("copy-{effect}-{cursor}.json"))
 }
+/// How far the cross-device copy of a step got, as its marker says.
+enum Copying {
+    No,
+    /// The staged copy may be partial: nothing was published or removed.
+    Begun,
+    /// The copy is complete: staged, or published at the destination.
+    Staged(State),
+}
+fn copying(backup: &Path, recovery: &Recovery) -> io::Result<Copying> {
+    let marker = copy_marker(backup, recovery.effect, recovery.cursor);
+    if !marker.exists() {
+        return Ok(Copying::No);
+    }
+    let (_, staged): (String, Option<State>) = journal::read_json(&marker)?;
+    Ok(staged.map_or(Copying::Begun, Copying::Staged))
+}
 
 /// --force on a possibly incomplete log: list the kept copies no recorded
 /// effect names. They stay in the store, so nothing is lost.

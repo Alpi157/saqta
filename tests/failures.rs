@@ -1081,6 +1081,112 @@ fn a_crash_after_a_units_first_step_plans_a_later_changed_unit_again() {
     }
 }
 
+/// `saqta args` with the project on its own mount, so every move between
+/// the project and the store is a cross-device copy.
+fn across_devices(s: &Sandbox, p: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut c = s.command("unshare");
+    c.args(["-Urm", "sh", "-c"])
+        .arg("mount --bind \"$1\" \"$1\" && cd \"$1\" && shift && exec \"$@\"")
+        .arg("sh")
+        .arg(p)
+        .arg(env!("CARGO_BIN_EXE_saqta"))
+        .args(args);
+    for (key, value) in env {
+        c.env(key, value);
+    }
+    run(c)
+}
+/// The undo of a write to f crashes at `crash`, while its first step copies
+/// the agent's f to a store on another device. The person then edits f. The
+/// plain resume refuses and leaves f alone. `--resume --force` finishes:
+/// the original comes back, and the edit is in the recovery folder.
+fn resume_over_an_interrupted_copy(name: &str, crash: (&str, &str), edit: Edit) {
+    let (s, p) = capture_fixture(name);
+    let mut probe = s.command("unshare");
+    probe.args(["-Urm", "sh", "-c", "mount --bind \"$1\" \"$1\"", "sh"]);
+    probe.arg(&p);
+    if !probe.output().is_ok_and(|o| o.status.success()) {
+        println!("SKIP: unshare -Urm with a bind mount is not permitted here");
+        return;
+    }
+    let f = p.join("f");
+    fs::write(&f, "original\n").unwrap();
+    assert_success(&script(&s, &p, "printf agent > f"));
+    let o = across_devices(&s, &p, &["undo", "1"], &[crash]);
+    assert_eq!(o.status.code(), Some(86), "{}", err(&o));
+    let newer = match edit {
+        Edit::Save => {
+            save(&f, "hand\n");
+            Some("hand\n")
+        }
+        Edit::InPlace => {
+            fs::write(&f, "hand in place\n").unwrap();
+            Some("hand in place\n")
+        }
+        Edit::Delete => {
+            fs::remove_file(&f).unwrap();
+            None
+        }
+    };
+    if let Some(newer) = newer {
+        let o = across_devices(&s, &p, &["undo", "1", "--resume"], &[]);
+        assert!(!o.status.success(), "{}", out(&o));
+        assert!(err(&o).contains("kept both versions"), "{}", err(&o));
+        assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+        // The original may be staged beside f by now, for the next resume.
+        assert_eq!(fs::read_to_string(&f).unwrap(), newer);
+        let o = across_devices(&s, &p, &["undo", "1", "--resume", "--force"], &[]);
+        assert_success(&o);
+        assert!(
+            recovered(&s, 1).contains(&newer.as_bytes().to_vec()),
+            "{crash:?}: the person's version is in the recovery folder"
+        );
+    } else {
+        let o = across_devices(&s, &p, &["undo", "1", "--resume", "--force"], &[]);
+        assert_success(&o);
+    }
+    assert_eq!(fs::read_to_string(&f).unwrap(), "original\n");
+    assert_eq!(files(&p).len(), 1, "no staged copy is left behind");
+}
+
+/// The copy never finished, so the step never ran: it is planned again, and
+/// the new step doesn't take the old copy for its own.
+#[test]
+fn an_unfinished_cross_device_copy_is_planned_again_over_an_edit() {
+    for (name, edit) in [
+        ("copy-begun-save", Edit::Save),
+        ("copy-begun-in-place", Edit::InPlace),
+        ("copy-begun-delete", Edit::Delete),
+    ] {
+        resume_over_an_interrupted_copy(name, ("SAQTA_TEST_ABORT_COPYING", "0"), edit);
+    }
+}
+
+/// The copy finished but wasn't published, so the step goes on from it. The
+/// person's file at its source is newer than the copy, and is never removed
+/// as if the copy had kept it.
+#[test]
+fn a_finished_cross_device_copy_never_removes_a_newer_source() {
+    for (name, edit) in [
+        ("copy-staged-save", Edit::Save),
+        ("copy-staged-in-place", Edit::InPlace),
+        ("copy-staged-delete", Edit::Delete),
+    ] {
+        resume_over_an_interrupted_copy(name, ("SAQTA_TEST_ABORT_STAGED", "0"), edit);
+    }
+}
+
+/// The copy was published and its source removed before the crash: the step
+/// ran, and a new file at the source belongs to the person.
+#[test]
+fn a_published_cross_device_copy_continues_over_a_new_file() {
+    resume_over_an_interrupted_copy(
+        "copy-published-save",
+        ("SAQTA_TEST_ABORT_AFTER", "1"),
+        Edit::Save,
+    );
+}
+
 /// A file with two names that existed before the command, which writes it
 /// through one of them. Only that name is in the command's effects, so the
 /// undo logs one displaced version.

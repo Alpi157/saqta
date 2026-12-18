@@ -99,6 +99,48 @@ impl Undo {
         }
     }
 
+    /// A killed copy may be partial. Retain it in the recovery folder.
+    fn keep_partial(&self, temp: &Path) -> io::Result<()> {
+        if self.state(temp)?.is_none() {
+            return Ok(());
+        }
+        let partial = self.backup_path.join(format!(
+            "partial-{}-{}-{}",
+            self.recovery.effect,
+            self.recovery.cursor,
+            journal::now()
+        ));
+        match self.rename(temp, &partial) {
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                let a = self.parent(temp)?;
+                let b = self.parent(&partial)?;
+                let st = sys::stat_at(a.fd.as_raw_fd(), &a.name)?
+                    .ok_or_else(|| io::Error::other("missing partial copy"))?;
+                Self::copy_entry(a.fd.as_raw_fd(), &a.name, b.fd.as_raw_fd(), &b.name, &st)?;
+                sys::unlink_at(
+                    a.fd.as_raw_fd(),
+                    &a.name,
+                    st.st_mode & libc::S_IFMT == libc::S_IFDIR,
+                )
+            }
+            result => result,
+        }
+    }
+    /// Planning the step at the cursor again gives up a copy it began and
+    /// never finished. Retire the marker, or the new step would take that
+    /// copy for its own.
+    pub(super) fn retire_copy(&self) -> io::Result<()> {
+        let (effect, cursor) = (self.recovery.effect, self.recovery.cursor);
+        let marker = copy_marker(&self.backup_path, effect, cursor);
+        if !marker.exists() {
+            return Ok(());
+        }
+        let (temp, _): (String, Option<State>) = journal::read_json(&marker)?;
+        self.keep_partial(&journal::path(&temp)?)?;
+        let retired = format!("retired-copy-{effect}-{cursor}-{}.json", journal::now());
+        fs::rename(&marker, self.backup_path.join(retired))
+    }
+
     fn copy_atomic(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let marker = copy_marker(
             &self.backup_path,
@@ -116,42 +158,16 @@ impl Undo {
         };
         let temp = journal::path(&progress.0)?;
         if progress.1.is_none() {
-            if self.state(&temp)?.is_some() {
-                // A killed copy may be partial. Retain it before rebuilding from its immutable source.
-                let partial = self.backup_path.join(format!(
-                    "partial-{}-{}-{}",
-                    self.recovery.effect,
-                    self.recovery.cursor,
-                    journal::now()
-                ));
-                match self.rename(&temp, &partial) {
-                    Ok(()) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                        let a = self.parent(&temp)?;
-                        let b = self.parent(&partial)?;
-                        let st = sys::stat_at(a.fd.as_raw_fd(), &a.name)?
-                            .ok_or_else(|| io::Error::other("missing partial copy"))?;
-                        Self::copy_entry(
-                            a.fd.as_raw_fd(),
-                            &a.name,
-                            b.fd.as_raw_fd(),
-                            &b.name,
-                            &st,
-                        )?;
-                        sys::unlink_at(
-                            a.fd.as_raw_fd(),
-                            &a.name,
-                            st.st_mode & libc::S_IFMT == libc::S_IFDIR,
-                        )?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            self.keep_partial(&temp)?;
             let a = self.parent(from)?;
             let b = self.parent(&temp)?;
             Self::copy_tree(a.fd.as_raw_fd(), &a.name, b.fd.as_raw_fd(), &b.name)?;
+            #[cfg(debug_assertions)]
+            units::abort_at("SAQTA_TEST_ABORT_COPYING", self.recovery.steps);
             progress.1 = self.state(&temp)?;
             journal::json_write(&marker, &progress)?;
+            #[cfg(debug_assertions)]
+            units::abort_at("SAQTA_TEST_ABORT_STAGED", self.recovery.steps);
         }
         let st = progress
             .1
@@ -261,34 +277,37 @@ impl Undo {
             .before
             .clone()
             .ok_or_else(|| io::Error::other("missing move identity"))?;
-        let moved =
-            journal::state_at(b.fd.as_raw_fd(), &b.name)?.is_some_and(|s| s.same_inode(&expected));
+        let copy = copying(&self.backup_path, &self.recovery)?;
+        let staged = match &copy {
+            Copying::Staged(staged) => Some(staged),
+            Copying::No | Copying::Begun => None,
+        };
+        // The destination has the entry, or its finished cross-device copy.
+        let moved = journal::state_at(b.fd.as_raw_fd(), &b.name)?.is_some_and(|s| {
+            s.same_inode(&expected) || staged.is_some_and(|copy| s.same_inode(copy))
+        });
         // A gone source is a deletion, unless a cross-device copy of this
-        // step is in progress: its marker exists, and the copy replays.
-        let copying = || {
-            copy_marker(
-                &self.backup_path,
-                self.recovery.effect,
-                self.recovery.cursor,
-            )
-            .exists()
-        };
+        // step is in progress: the copy replays. Once the copy is complete,
+        // a source saved in place since is newer than it: never remove it.
         let replaced = match &source {
+            Some(actual) if staged.is_some() => !units::unchanged(Some(&expected), Some(actual)),
             Some(actual) => !actual.same_inode(&expected),
-            None => !copying(),
+            None => matches!(copy, Copying::No),
         };
-        if replaced && !moved {
+        if replaced && !moved && staged.is_none() {
             if from.starts_with(&self.home) {
                 return Err(io::Error::other(
                     "recovery move input changed; kept both versions",
                 ));
             }
-            // A project input moves only at a unit start, which hasn't
-            // begun: the refusal over a changed path (decision 0052).
+            // A project input moves only at a unit start, and this one never
+            // ran: neither the entry nor a finished copy of it is elsewhere.
+            // The refusal over a changed path (decision 0052).
             return Err(self.stale(vec![journal::display(&from)]));
         }
-        // A newer entry at the source of a move that already happened is
-        // not this step's input: leave it to the steps that publish there.
+        // A newer entry at the source of a move that already happened, or
+        // whose copy is complete, is not this step's input: leave it to the
+        // steps that publish there.
         if source.is_some() && !replaced {
             let rename = |a: &Parent, b: &Parent| {
                 sys::rename_at(
