@@ -222,12 +222,25 @@ was reversing when it stopped, with the state the command left there. It
 compares only paths that no later effect of the command touches, at, above or
 below them. If one differs, it refuses, lists the paths and names
 `saqta undo ID --resume --force`. While it runs, a step that finds a new entry
-where it is about to put a version back refuses the same way. A path a later
+where it is about to put a version back refuses the same way.
+
+Any resume, automatic or manual, also checks the step it stopped at. If that
+step moves a file back and something replaced the file since, for example a
+person saved over it, the resume refuses before changing anything, names the
+path and `saqta undo ID --resume --force`, and keeps both versions. With
+`--force` it moves the newer entry to the recovery folder, logged in
+`recovery.log`, and never to the step's destination. The file the step would
+have moved is gone, so the destination is left as it is: the output names it,
+says why, and names another link to that file in the store if Saqta keeps
+one. The restore then goes on with its remaining steps.
+
+A path a later
 effect touches, such as one the command changed more than once, is not
 compared: a newer version there is moved to `$SAQTA_HOME/holds/ID/restore/`
 without a refusal, and the end message names that folder. `--resume --force`
 skips the comparison and moves every newer version it meets to that folder.
-The resume of a manual undo compares nothing before it starts: it moves newer
+Apart from the step it stopped at, the resume of a manual undo compares nothing
+before it starts: it moves newer
 versions to its recovery folder in `$SAQTA_HOME/q/main/`, and refuses over
 newer work only in the step case above.
 

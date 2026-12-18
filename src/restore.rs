@@ -105,6 +105,15 @@ struct Recovery {
     /// Paths under a folder that is gone or is now a file (--force makes it).
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     orphans: HashSet<String>,
+    /// The current move's source was replaced after the step was planned,
+    /// and a resumed --force run is moving the newer entry aside (set before
+    /// it moves, so a replay knows the source is gone on purpose).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    replaced_input: bool,
+    /// Effects with a move left undone that way. The output names each
+    /// destination, and the summary doesn't count the effect as restored.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    left_in_place: BTreeSet<u64>,
 }
 struct Undo {
     home: PathBuf,
@@ -1704,6 +1713,40 @@ fn changed_since_restore_started(
     changed.into_iter().collect()
 }
 
+/// For a resumed undo: the move it stopped at, when its source outside the
+/// store is no longer the file the step planned to move and the move has
+/// not happened. Returns the move's source and destination.
+fn replaced_move_source(root: i32, home: &Path, recovery: &Recovery) -> Option<(String, String)> {
+    if recovery.completed_through == Some(recovery.effect) {
+        return None;
+    }
+    let Some(Action::Move { from, to }) = recovery.pending.get(recovery.cursor) else {
+        return None;
+    };
+    let expected = recovery.before.as_ref()?;
+    let (source, destination) = (journal::path(from).ok()?, journal::path(to).ok()?);
+    if source.starts_with(home) {
+        return None;
+    }
+    let state = |p: &Path| current_unfollowed(root, p).ok().flatten();
+    if state(&destination).is_some_and(|s| s.same_inode(expected)) {
+        return None;
+    }
+    let replaced = match state(&source) {
+        Some(now) => !now.same_inode(expected),
+        None => recovery.replaced_input,
+    };
+    replaced.then(|| (from.clone(), to.clone()))
+}
+/// The refusal of a resume whose next move lost its source.
+fn replaced_source_message(id: u64, from: &str, to: &str, backup: &Path) -> String {
+    format!(
+        "the step this undo stopped at moves {from} back to {to}, but {from} is no longer the file it planned to move; kept both versions. Run `{}` to finish it: the newer version is moved to {} first, and {to} is left as it is",
+        undo_command(id, true, true),
+        journal::display(backup)
+    )
+}
+
 /// --force on a possibly incomplete log: list the kept copies no recorded
 /// effect names. They stay in the store, so nothing is lost.
 fn report_unreferenced(output: &mut Progress<io::Stdout>, r: &journal::Record, qpath: &Path) {
@@ -1764,6 +1807,7 @@ fn restore_effects(
             undo.recovery.pending.clear();
             undo.recovery.cursor = 0;
             undo.recovery.before = None;
+            undo.recovery.replaced_input = false;
             undo.recovery.effect = e.seq;
             undo.plan(e)?;
             if let Some(Action::Move { from, .. }) = undo.recovery.pending.first() {
@@ -1783,8 +1827,11 @@ fn restore_effects(
         undo.recovery.completed_through = Some(e.seq);
         // The next plan checkpoints this completion before its first mutation.
         // If killed first, replay recognizes the last action from its identities.
-        // A path left as it is (a changed kept copy) was not restored.
-        if undo.recovery.changed_preimages.contains(&e.seq) {
+        // A path left as it is (a changed kept copy, or a move whose source
+        // was replaced) was not restored.
+        if undo.recovery.changed_preimages.contains(&e.seq)
+            || undo.recovery.left_in_place.contains(&e.seq)
+        {
             continue;
         }
         summary.record(e);
@@ -2017,6 +2064,12 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                 journal::display(&backup_path)
             );
         }
+    }
+    if !force
+        && let Some(recovery) = &resumed
+        && let Some((from, to)) = replaced_move_source(root.as_raw_fd(), home, recovery)
+    {
+        bail!("{}", replaced_source_message(id, &from, &to, &backup_path));
     }
     if !places.is_empty() && !resuming {
         output.line(format_args!(

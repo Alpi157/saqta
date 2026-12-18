@@ -664,6 +664,44 @@ fn a_cut_effects_log_never_stops_a_store_wide_pass() {
     damaged_store(true);
 }
 
+/// A manual undo stops with a move planned: put f0, which the command moved
+/// over, back at f1. A person then saves f0. The plain resume refuses before
+/// changing anything and names `--resume --force`, which keeps the save in
+/// the recovery folder, leaves f1 as it is and finishes (decision 0050).
+#[test]
+fn a_resumed_undo_whose_move_source_was_replaced_needs_force_and_keeps_both() {
+    let (s, p) = capture_fixture("fail-undo-replaced-source");
+    fs::write(p.join("f0"), "original f0\n").unwrap();
+    fs::write(p.join("f1"), "original f1\n").unwrap();
+    assert_success(&script(&s, &p, "mv f1 f0; echo agent > f1"));
+    let mut c = s.saqta(&["undo", "1"]);
+    c.env("SAQTA_TEST_FAIL_RESTORE_AFTER", "1");
+    let o = run(c);
+    assert!(!o.status.success(), "{}", out(&o));
+    // The create is undone; the move of f0 back to f1 is planned.
+    assert!(!p.join("f1").exists());
+    assert_eq!(fs::read_to_string(p.join("f0")).unwrap(), "original f1\n");
+    fs::write(p.join(".f0.tmp"), "hand\n").unwrap();
+    fs::rename(p.join(".f0.tmp"), p.join("f0")).unwrap();
+    let before = files(&p);
+    let o = saqta(&s, &["undo", "1", "--resume"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(err(&o).contains("kept both versions"), "{}", err(&o));
+    assert!(err(&o).contains("f0 is no longer the file"), "{}", err(&o));
+    assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+    assert_eq!(files(&p), before, "the refusal changed nothing");
+    let o = follow(&s, &o);
+    assert_success(&o);
+    assert!(out(&o).contains("f1 as it is"), "{}", out(&o));
+    assert!(!out(&o).contains("reversed renames"), "{}", out(&o));
+    assert_eq!(fs::read_to_string(p.join("f0")).unwrap(), "original f0\n");
+    assert!(!p.join("f1").exists());
+    let kept = recovered(&s, 1);
+    for version in ["hand\n", "agent\n"] {
+        assert!(kept.contains(&version.as_bytes().to_vec()), "{version}");
+    }
+}
+
 /// Commands: 1 deletes an unrelated file, 2 the files whose undo is
 /// interrupted, then three no-ops. Returns the project tree before command 2.
 fn interrupted(name: &str) -> (Sandbox, PathBuf, std::collections::BTreeMap<Vec<u8>, u64>) {

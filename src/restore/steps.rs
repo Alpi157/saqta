@@ -222,6 +222,14 @@ impl Undo {
             self.recovery.cursor += 1;
             self.recovery.steps += 1;
             self.recovery.before = None;
+            self.recovery.replaced_input = false;
+            // Record the next move's input before a checkpoint, as planning
+            // does for a first move: a resume then knows the file it planned
+            // to move, even if something replaced it meanwhile.
+            if let Some(Action::Move { from, .. }) = self.recovery.pending.get(self.recovery.cursor)
+            {
+                self.recovery.before = self.state(&journal::path(from)?)?;
+            }
             if self.recovery.cursor < self.recovery.pending.len() {
                 self.save_state()?;
             }
@@ -246,12 +254,31 @@ impl Undo {
             .before
             .clone()
             .ok_or_else(|| io::Error::other("missing move identity"))?;
-        if let Some(actual) = source {
-            if !actual.same_inode(&expected) {
+        let moved =
+            journal::state_at(b.fd.as_raw_fd(), &b.name)?.is_some_and(|s| s.same_inode(&expected));
+        let replaced = match &source {
+            Some(actual) => !actual.same_inode(&expected),
+            None => self.recovery.replaced_input,
+        };
+        if replaced && !moved {
+            if from.starts_with(&self.home) {
                 return Err(io::Error::other(
                     "recovery move input changed; kept both versions",
                 ));
             }
+            if !(self.force && self.resuming) {
+                return Err(io::Error::other(replaced_source_message(
+                    self.id,
+                    &journal::display(&from),
+                    &journal::display(&to),
+                    &self.backup_path,
+                )));
+            }
+            return self.leave_replaced(&from, &to, &expected, source.is_some());
+        }
+        // A newer entry at the source of a move that already happened is
+        // not this step's input: leave it to the steps that publish there.
+        if source.is_some() && !replaced {
             let rename = |a: &Parent, b: &Parent| {
                 sys::rename_at(
                     a.fd.as_raw_fd(),
@@ -278,9 +305,7 @@ impl Undo {
                 }
                 Err(e) => return Err(e),
             }
-        } else if !journal::state_at(b.fd.as_raw_fd(), &b.name)?
-            .is_some_and(|s| s.same_inode(&expected))
-        {
+        } else if !moved {
             self.copy_atomic(&from, &to)?;
         }
         let name = journal::display(&to);
@@ -301,6 +326,49 @@ impl Undo {
             self.recovery.origins.insert(name, (expected, actual));
         }
         Ok(())
+    }
+
+    /// A resumed --force run at a move whose source was replaced after the
+    /// step was planned: the file it planned to move is gone. Move the newer
+    /// entry to the recovery folder, logged like any displaced version,
+    /// leave the destination as it is and go on (decision 0050).
+    fn leave_replaced(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        expected: &State,
+        present: bool,
+    ) -> io::Result<()> {
+        self.recovery.left_in_place.insert(self.recovery.effect);
+        if present {
+            // Persisted by displace's checkpoint before the entry moves.
+            self.recovery.replaced_input = true;
+            self.displace(from)?;
+        }
+        let copy = self
+            .kept_link(expected)
+            .map(|p| format!("; Saqta keeps that file at {}", journal::display(&p)))
+            .unwrap_or_default();
+        self.output.line(format_args!(
+            "left {} as it is: {} was replaced after this undo planned to move it there, so the file it planned to move is no longer there{copy}; the newer version is kept in {} (see recovery.log)",
+            journal::display(to),
+            journal::display(from),
+            journal::display(&self.backup_path)
+        ));
+        Ok(())
+    }
+    /// Another name of `expected` in this command's store or recovery folder.
+    fn kept_link(&self, expected: &State) -> Option<PathBuf> {
+        [&self.qpath, &self.backup_path]
+            .into_iter()
+            .flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+            .map(|entry| entry.path())
+            .find(|p| {
+                self.state(p)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.same_inode(expected))
+            })
     }
 
     fn execute_directory(&mut self, path: String, before: State) -> io::Result<()> {
