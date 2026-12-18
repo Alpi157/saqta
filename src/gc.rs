@@ -844,7 +844,7 @@ struct Deferral {
     reason: String,
 }
 
-/// Commands whose background restore could not finish.
+/// Commands whose automatic restore could not finish.
 fn restore_failures(home: &Path) -> Vec<u64> {
     let mut ids: Vec<u64> = fs::read_dir(home.join("cmd"))
         .into_iter()
@@ -892,7 +892,7 @@ pub fn status(home: &Path) -> Result<()> {
         }
         if let Some(exit) = crate::hold::failed_exit(home, id) {
             println!(
-                "automatic restore after a background job could not finish: {id} (run {exit} in your own terminal)"
+                "automatic restore could not finish: command {id} (run {exit} in your own terminal)"
             );
         }
     }

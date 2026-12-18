@@ -1512,7 +1512,7 @@ fn dismiss_refuses_an_interrupted_release() {
     assert_eq!(shown(&s, 1)["dismissed"], false);
 }
 
-const PENDING_DISMISS: &str = "saqta: the automatic restore of command 1 stopped partway after changing files. Run `saqta undo 1 --resume` in your own terminal to finish it; if it refuses over newer work, `saqta undo 1 --resume --force` finishes it and keeps every displaced version\n";
+const PENDING_DISMISS: &str = "saqta: the automatic restore of command 1 stopped partway and may have put back some files. Run `saqta undo 1 --resume` in your own terminal to finish it; if it refuses over newer work, `saqta undo 1 --resume --force` finishes it and keeps every displaced version\n";
 
 #[test]
 // Protects F16: dismiss waits for an interrupted automatic restore to finish
