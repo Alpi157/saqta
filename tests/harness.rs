@@ -1254,10 +1254,12 @@ const DOCUMENTED: &[&str] = &[
 ];
 /// Faulted outcomes the holds property reached, summed over its cases:
 /// pending restores resumed, resumes refused over a hand edit then forced,
-/// and restores that failed before changing anything.
+/// restores that failed before changing anything, and resumes over a hand
+/// edit that finished without a refusal.
 static RESUMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAILED_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UNREFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// What one holds case reached.
 #[derive(Default)]
 struct Reached {
@@ -1270,6 +1272,16 @@ struct Reached {
     /// Of the forced ones, those that kept the edit in holds/N/restore.
     edit_kept: usize,
     failed_before: usize,
+    /// Resumes over a hand edit that finished without a refusal.
+    unrefused: Vec<Unrefused>,
+}
+/// A plain resume over a hand edit that finished without a refusal.
+struct Unrefused {
+    /// The project at the start of the agent command, and after the resume.
+    before: Tree,
+    after: Tree,
+    /// The project paths recovery.log names, relative to the project.
+    logged: Vec<std::path::PathBuf>,
 }
 /// How `finish_pending` finished a pending restore.
 enum Finished {
@@ -1279,6 +1291,25 @@ enum Finished {
     Forced {
         edit_kept: bool,
     },
+    /// Finished over a hand edit without a refusal, with the paths
+    /// recovery.log names.
+    Unrefused {
+        logged: Vec<std::path::PathBuf>,
+    },
+}
+/// The paths holds/N/restore/recovery.log names, relative to `root` when
+/// they are inside it.
+fn recovery_log_paths(s: &Sandbox, root: &Path, id: u64) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let log = fs::read(home.join(format!("holds/{id}/restore/recovery.log"))).unwrap_or_default();
+    log.split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b'\t').nth(1))
+        .map(|path| {
+            let path = Path::new(std::ffi::OsStr::from_bytes(path));
+            path.strip_prefix(root).unwrap_or(path).to_path_buf()
+        })
+        .collect()
 }
 /// Whether a file under `dir` holds exactly `data`.
 fn holds_content(dir: &Path, data: &[u8]) -> bool {
@@ -1363,9 +1394,11 @@ fn pending(s: &Sandbox, id: u64) -> bool {
 }
 
 /// Finish an automatic restore that failed partway, the way its messages
-/// say: dismiss refuses and names `saqta undo N --resume`; after a hand edit
-/// on a path it still has to restore, the resume refuses and names
-/// `--resume --force`, which finishes it.
+/// say: dismiss refuses and names `saqta undo N --resume`. After a hand edit
+/// on a path it still has to restore, the resume either refuses and names
+/// `--resume --force`, which finishes it, or finishes without a refusal
+/// and keeps the edit: in the project, or in holds/N/restore with a
+/// recovery.log line for the edited path (decision 0050).
 fn finish_pending(
     s: &Sandbox,
     root: &Path,
@@ -1392,7 +1425,7 @@ fn finish_pending(
     let edited = match (&edit, unrestored.is_empty()) {
         (Some((pick, data)), false) => {
             let name = unrestored[usize::from(*pick) % unrestored.len()];
-            hand_edit(root, name, data, ledger).then_some(data)
+            hand_edit(root, name, data, ledger).then_some((name.clone(), data))
         }
         _ => None,
     };
@@ -1405,15 +1438,29 @@ fn finish_pending(
         run(c)
     };
     let o = resume(false);
-    let finished = if let Some(data) = edited {
-        if o.status.success() || !documented(&o) {
-            step_failed(&o, "resume over a hand edit (must refuse)");
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let finished = if let Some((name, data)) = &edited
+        && o.status.success()
+    {
+        // No refusal: the resume must have kept the edit's exact bytes.
+        let in_project = snapshot(root)
+            .values()
+            .any(|e| matches!(e, Entry::File(c) if c == *data));
+        let logged = recovery_log_paths(s, root, id);
+        let in_restore =
+            logged.contains(name) && holds_content(&home.join(format!("holds/{id}/restore")), data);
+        if !in_project && !in_restore {
+            step_failed(&o, "resume over a hand edit without a refusal kept no edit");
+        }
+        Finished::Unrefused { logged }
+    } else if let Some((_, data)) = &edited {
+        if !documented(&o) {
+            step_failed(&o, "resume over a hand edit (refused undocumented)");
         }
         let o = resume(true);
         if !o.status.success() {
             step_failed(&o, "resume --force");
         }
-        let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
         Finished::Forced {
             edit_kept: holds_content(&home.join(format!("holds/{id}/restore")), data),
         }
@@ -1599,11 +1646,19 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                             let names = hold_names(&s, &root, id);
                             let restore = (&at(&before, &names)[..], &at(&result, &names)[..]);
                             reached.resumed += 1;
-                            if let Finished::Forced { edit_kept } =
-                                finish_pending(&s, &root, id, edit, restore, &mut ledger)
-                            {
-                                reached.forced += 1;
-                                reached.edit_kept += usize::from(edit_kept);
+                            match finish_pending(&s, &root, id, edit, restore, &mut ledger) {
+                                Finished::Forced { edit_kept } => {
+                                    reached.forced += 1;
+                                    reached.edit_kept += usize::from(edit_kept);
+                                }
+                                Finished::Unrefused { logged } => {
+                                    reached.unrefused.push(Unrefused {
+                                        before: before.clone(),
+                                        after: snapshot(&root),
+                                        logged,
+                                    });
+                                }
+                                Finished::Resumed => {}
                             }
                         }
                         let after = snapshot(&root);
@@ -1891,6 +1946,54 @@ fn hold_resume_over_a_replaced_move_source_refuses_then_force_finishes() {
         (1, 1, 1),
         "a refused resume, then a forced one"
     );
+}
+
+/// The command deletes d3/f1, exchanges folders d0 and d3, then deletes
+/// d4/f0, d0/f0 and d1/f1. The restore fails after three steps, and a person
+/// saves d3/f0, which no compared path covers: the later exchange touches
+/// d3. The plain resume exchanges the folders back without a refusal, so
+/// the save moves with its folder to d0/f0, and d3/f0 gets its original
+/// content back (decision 0050). Found by the harness with seed
+/// 432406573761391589.
+#[test]
+fn hold_resume_over_a_hand_edit_moved_with_its_folder_needs_no_refusal() {
+    let o = |kind, a, b| Op {
+        kind,
+        a,
+        b,
+        n: 0,
+        data: vec![],
+    };
+    let reached = check_holds(vec![Step::Faulty(
+        vec![o(9, 13, 0), o(8, 0, 3), o(9, 14, 0), o(9, 6, 0), o(9, 9, 0)],
+        Fault::FailPartway(3, Some((0, vec![]))),
+    )]);
+    assert_eq!(
+        (
+            reached.held,
+            reached.resumed,
+            reached.forced,
+            reached.unrefused.len()
+        ),
+        (1, 1, 0, 1),
+        "a resume over a hand edit without a refusal"
+    );
+    let resumed = &reached.unrefused[0];
+    let (d0f0, d3f0) = (Path::new("d0/f0"), Path::new("d3/f0"));
+    assert_eq!(resumed.after.get(d0f0), Some(&Entry::File(vec![])));
+    let original = resumed.before.get(d3f0);
+    assert!(
+        matches!(original, Some(Entry::File(c)) if !c.is_empty()),
+        "{original:?}"
+    );
+    assert_eq!(resumed.after.get(d3f0), original);
+    for path in [d0f0, d3f0] {
+        assert!(
+            !resumed.logged.iter().any(|l| l == path),
+            "recovery.log names {path:?}: {:?}",
+            resumed.logged
+        );
+    }
 }
 
 /// The command deletes a precious file, then exchanges another file with
@@ -2917,14 +3020,16 @@ proptest! {
         RESUMED.fetch_add(reached.resumed, Relaxed);
         FORCED.fetch_add(reached.forced, Relaxed);
         FAILED_BEFORE.fetch_add(reached.failed_before, Relaxed);
+        UNREFUSED.fetch_add(reached.unrefused.len(), Relaxed);
         let cases = RULES_CASES.fetch_add(1, Relaxed) + 1;
         let commands = AGENT_COMMANDS.fetch_add(ran, Relaxed) + ran;
         let holds = HOLDS_FIRED.fetch_add(fired, Relaxed) + fired;
         if cases.is_multiple_of(50) {
             eprintln!(
-                "holds property: {cases} cases, {commands} agent commands, {holds} held; faults: {} resumed, {} refused then forced, {} failed before any change",
+                "holds property: {cases} cases, {commands} agent commands, {holds} held; faults: {} resumed, {} refused then forced, {} resumed over a hand edit without refusal, {} failed before any change",
                 RESUMED.load(Relaxed),
                 FORCED.load(Relaxed),
+                UNREFUSED.load(Relaxed),
                 FAILED_BEFORE.load(Relaxed)
             );
         }
