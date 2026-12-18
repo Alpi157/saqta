@@ -1860,6 +1860,39 @@ fn hold_resume_over_a_hand_edit_refuses_then_force_keeps_the_edit() {
     );
 }
 
+/// The command renames d1/f1 over the held d2/f0, then creates d1/f1. The
+/// restore undoes the create and fails with the move of d2/f0 back to d1/f1
+/// planned. A person then saves d2/f0. The resume refuses before changing
+/// anything, and `--resume --force` moves the save to holds/1/restore and
+/// finishes (decision 0050). Found by the GitHub harness run 50230317931.
+#[test]
+fn hold_resume_over_a_replaced_move_source_refuses_then_force_finishes() {
+    let reached = check_holds(vec![Step::Faulty(
+        vec![
+            Op {
+                kind: 7,
+                a: 9,
+                b: 10,
+                n: 0,
+                data: vec![],
+            },
+            Op {
+                kind: 14,
+                a: 9,
+                b: 0,
+                n: 0,
+                data: vec![],
+            },
+        ],
+        Fault::FailPartway(1, Some((0, vec![]))),
+    )]);
+    assert_eq!(
+        (reached.held, reached.resumed, reached.forced),
+        (1, 1, 1),
+        "a refused resume, then a forced one"
+    );
+}
+
 /// The command deletes a precious file, then exchanges another file with
 /// the directory that held it. The hold must undo the exchange too, or it
 /// can't put the precious file back.
