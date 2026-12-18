@@ -177,6 +177,11 @@ impl Undo {
                     self.recovery.steps
                 )));
             }
+            #[cfg(debug_assertions)]
+            self.race_edit();
+            // A unit reads a project entry a person may have changed since
+            // the plan was made: refuse before it starts (decision 0052).
+            self.check_unit_start()?;
             self.began.set(true);
             let knowledge = action.clone();
             match action {
@@ -195,22 +200,23 @@ impl Undo {
             }
             // Only optimize absences proved by preflight or a completed move.
             // Publication still uses NOREPLACE if unrelated work appears later.
-            match knowledge {
+            match &knowledge {
                 Action::Move { from, to } => {
                     if self.recovery.before.as_ref().is_some_and(State::directory) {
                         self.absent.clear();
                     }
-                    self.absent.remove(&journal::path(&to)?);
-                    self.absent.insert(journal::path(&from)?);
+                    self.absent.remove(&journal::path(to)?);
+                    self.absent.insert(journal::path(from)?);
                 }
                 Action::Directory { path, .. } => {
-                    self.absent.remove(&journal::path(&path)?);
+                    self.absent.remove(&journal::path(path)?);
                 }
                 Action::Write { to, .. } => {
-                    self.absent.remove(&journal::path(&to)?);
+                    self.absent.remove(&journal::path(to)?);
                 }
                 Action::Copy { .. } | Action::Exchange { .. } => self.absent.clear(),
             }
+            self.expect_after(&knowledge)?;
             // Abort after the mutation but before its completion record. Resume must identify it.
             #[cfg(debug_assertions)]
             if std::env::var("SAQTA_TEST_ABORT_AFTER")
@@ -223,13 +229,13 @@ impl Undo {
             self.recovery.cursor += 1;
             self.recovery.steps += 1;
             self.recovery.before = None;
-            self.recovery.replaced_input = false;
             // Record the next move's input before a checkpoint, as planning
-            // does for a first move: a resume then knows the file it planned
-            // to move, even if something replaced it meanwhile.
-            if let Some(Action::Move { from, .. }) = self.recovery.pending.get(self.recovery.cursor)
+            // does for a first move: the entry the plan expects there, so a
+            // replacement since is never taken for it.
+            if let Some(Action::Move { from, .. }) =
+                self.recovery.pending.get(self.recovery.cursor).cloned()
             {
-                self.recovery.before = self.state(&journal::path(from)?)?;
+                self.recovery.before = self.input_state(&from)?;
             }
             if self.recovery.cursor < self.recovery.pending.len() {
                 self.save_state()?;
@@ -267,10 +273,9 @@ impl Undo {
             )
             .exists()
         };
-        let gone = source.is_none() && !self.recovery.replaced_input;
         let replaced = match &source {
             Some(actual) => !actual.same_inode(&expected),
-            None => self.recovery.replaced_input || !copying(),
+            None => !copying(),
         };
         if replaced && !moved {
             if from.starts_with(&self.home) {
@@ -278,16 +283,9 @@ impl Undo {
                     "recovery move input changed; kept both versions",
                 ));
             }
-            if !(self.force && self.resuming) {
-                return Err(io::Error::other(replaced_source_message(
-                    self.id,
-                    &journal::display(&from),
-                    &journal::display(&to),
-                    gone,
-                    &self.backup_path,
-                )));
-            }
-            return self.leave_replaced(&from, &to, &expected, source.is_some(), gone);
+            // A project input moves only at a unit start, which hasn't
+            // begun: the refusal over a changed path (decision 0052).
+            return Err(self.stale(vec![journal::display(&from)]));
         }
         // A newer entry at the source of a move that already happened is
         // not this step's input: leave it to the steps that publish there.
@@ -341,72 +339,18 @@ impl Undo {
         Ok(())
     }
 
-    /// A resumed --force run at a move whose source was replaced or deleted
-    /// after the step was planned: the file it planned to move is gone. Move
-    /// a newer entry to the recovery folder, logged like any displaced
-    /// version, leave the destination as it is and go on (decision 0050).
-    fn leave_replaced(
-        &mut self,
-        from: &Path,
-        to: &Path,
-        expected: &State,
-        present: bool,
-        gone: bool,
-    ) -> io::Result<()> {
-        self.recovery.left_in_place.insert(self.recovery.effect);
-        if present {
-            // Persisted by displace's checkpoint before the entry moves.
-            self.recovery.replaced_input = true;
-            self.displace(from)?;
-        }
-        let copy = self
-            .kept_link(expected)
-            .map(|p| format!("; Saqta keeps that file at {}", journal::display(&p)))
-            .unwrap_or_default();
-        let note = if gone {
-            format!(
-                "left {} as it is: {} was deleted after this undo planned to move it there{copy}",
-                journal::display(to),
-                journal::display(from),
-            )
-        } else {
-            format!(
-                "left {} as it is: {} was replaced after this undo planned to move it there, so the file it planned to move is no longer there{copy}; the newer version is kept in {} (see recovery.log)",
-                journal::display(to),
-                journal::display(from),
-                journal::display(&self.backup_path)
-            )
-        };
-        self.output.line(format_args!("{note}"));
-        // An automatic restore prints nothing; `saqta undo N --resume`
-        // prints these notes after it (see `left_in_place_notes`).
-        let mut log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(self.backup_path.join(LEFT_IN_PLACE))?;
-        writeln!(log, "{note}")?;
-        log.sync_data()
-    }
-    /// Another name of `expected` in this command's store or recovery folder.
-    fn kept_link(&self, expected: &State) -> Option<PathBuf> {
-        [&self.qpath, &self.backup_path]
-            .into_iter()
-            .flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
-            .map(|entry| entry.path())
-            .find(|p| {
-                self.state(p)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| s.same_inode(expected))
-            })
-    }
-
     fn execute_directory(&mut self, path: String, before: State) -> io::Result<()> {
         let p = journal::path(&path)?;
         let at = self.parent(&p)?;
-        if sys::stat_at(at.fd.as_raw_fd(), &at.name)?.is_none() {
-            sys::mkdir_at(at.fd.as_raw_fd(), &at.name, before.mode & 0o7777)?;
+        match sys::stat_at(at.fd.as_raw_fd(), &at.name)? {
+            None => sys::mkdir_at(at.fd.as_raw_fd(), &at.name, before.mode & 0o7777)?,
+            // Newer work where the folder goes, as at a publication: a
+            // resumed --force run moves it aside, any other run refuses.
+            Some(st) if st.st_mode & libc::S_IFMT != libc::S_IFDIR => {
+                self.occupied(&p, io::Error::from_raw_os_error(libc::EEXIST))?;
+                sys::mkdir_at(at.fd.as_raw_fd(), &at.name, before.mode & 0o7777)?;
+            }
+            Some(_) => {}
         }
         let fd = sys::open_at(
             at.fd.as_raw_fd(),
@@ -463,12 +407,9 @@ impl Undo {
         let path_a = journal::path(&a)?;
         let path_b = journal::path(&b)?;
         if self.recovery.before.is_none() {
-            first = self
-                .state(&path_a)?
-                .ok_or_else(|| io::Error::other("missing exchange input"))?;
-            second = self
-                .state(&path_b)?
-                .ok_or_else(|| io::Error::other("missing exchange input"))?;
+            // Both sides must still be what the plan expects.
+            first = self.exchange_input(&a)?;
+            second = self.exchange_input(&b)?;
             self.recovery.before = Some(first.clone());
             self.recovery.pending[self.recovery.cursor] = Action::Exchange {
                 a: a.clone(),

@@ -3,6 +3,7 @@ mod checkpoints;
 pub mod dependencies;
 mod relocate;
 mod steps;
+mod units;
 use crate::{
     journal::{self, Effect, State},
     output::Progress,
@@ -105,15 +106,22 @@ struct Recovery {
     /// Paths under a folder that is gone or is now a file (--force makes it).
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     orphans: HashSet<String>,
-    /// The current move's source was replaced after the step was planned,
-    /// and a resumed --force run is moving the newer entry aside (set before
-    /// it moves, so a replay knows the source is gone on purpose).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    replaced_input: bool,
-    /// Effects with a move left undone that way. The output names each
-    /// destination, and the summary doesn't count the effect as restored.
+    /// The current effect's plan in units, with what planning each changed
+    /// in the bookkeeping (decision 0052).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    units: Vec<units::Unit>,
+    /// What the plan expects at each project path it names: the state when
+    /// planned, or after the last action that changed it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    expected: BTreeMap<String, Option<State>>,
+    /// Names the current modify or size effect already put back. Planning
+    /// it again skips them.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    left_in_place: BTreeSet<u64>,
+    finished: BTreeSet<String>,
+    /// The current effect's plan leaves a path as it is: the summary doesn't
+    /// count the effect.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    noted: bool,
 }
 struct Undo {
     home: PathBuf,
@@ -142,6 +150,14 @@ struct Undo {
     /// Set just before the first action runs: from then on, files may have
     /// changed (decision 0050).
     began: Rc<Cell<bool>>,
+    /// An automatic restore (a hold): it prints nothing.
+    automatic: bool,
+    /// The unit start already compared with the disk, or just planned from
+    /// it (decision 0052).
+    checked: Option<usize>,
+    /// A resumed --force run over changed paths whose unit at the cursor
+    /// never started: plan the rest of that effect again first.
+    stale: Option<Vec<String>>,
 }
 impl Undo {
     fn parent(&self, p: &Path) -> io::Result<Parent> {
@@ -220,6 +236,8 @@ impl Undo {
         };
         let shared = raw.st_nlink > 1;
         let st = State::at(at.fd.as_raw_fd(), &at.name, &raw);
+        // Moving an entry aside reads the project: a unit starts here.
+        self.recovery.begin_unit(None);
         self.recovery.serial += 1;
         let saved = self.backup_path.join(self.recovery.serial.to_string());
         writeln!(
@@ -244,7 +262,7 @@ impl Undo {
             saved.clone()
         };
         self.retain_data_handles(p, &retained)?;
-        if self.recovery.git_indexes.remove(&journal::display(p)) {
+        if self.recovery.take_git_index(&journal::display(p)) {
             self.output.line(format_args!(
                 "kept the newer git index in {} (git rewrites it on commands like git status)",
                 journal::display(&saved)
@@ -257,9 +275,7 @@ impl Undo {
             return Ok(());
         };
         if state.mode & libc::S_IFMT == libc::S_IFREG && state.incarnation.available() {
-            self.recovery
-                .data_handles
-                .insert(journal::display(retained), state);
+            self.recovery.set_handle(journal::display(retained), state);
         } else if state.directory() {
             for entry in fs::read_dir(source)? {
                 let entry = entry?;
@@ -314,7 +330,8 @@ impl Undo {
         Ok(())
     }
     fn keep_move_input(&mut self, p: &Path) -> io::Result<()> {
-        if self.recovery.conflicts.remove(&journal::display(p))
+        self.recovery.begin_unit(None);
+        if self.recovery.take_conflict(&journal::display(p))
             && let Some((saved, _)) = self.save_current(p)?
         {
             self.push_copy(&saved, p);
@@ -401,13 +418,16 @@ impl Undo {
                 // Replaced outside Saqta where no conflict check saw it (a
                 // folder above moved): the conflict refusal, as for any
                 // replaced path (decision 0043).
+                // A resume names --resume --force: plain --force refuses
+                // while an undo is unfinished.
                 Prefix::Gone if !force => {
                     return Err(io::Error::other(format!(
                         "missing original prefix for grown file; {}",
-                        conflict_message(
+                        conflict_message_naming(
                             record.meta.id,
                             std::slice::from_ref(&e.path),
                             &self.backup_path,
+                            &undo_command(record.meta.id, self.resuming, true),
                         )
                     )));
                 }
@@ -869,6 +889,7 @@ impl Undo {
     }
     fn plan_repair(&mut self, e: &Effect, p: &Path, source: &Path) -> io::Result<()> {
         self.repair_target(p)?;
+        self.recovery.begin_unit(Some(journal::display(p)));
         if let Some((live, st)) = self.save_current(p)?
             && st.mode & libc::S_IFMT == libc::S_IFREG
             && st.incarnation.available()
@@ -888,14 +909,11 @@ impl Undo {
                 // The effect log cannot refresh lineage or directory state for
                 // an alias it never named.
                 self.recovery
-                    .repaired_aliases
-                    .insert(name.clone(), (before.clone(), st));
+                    .set_repaired(name.clone(), (before.clone(), st));
                 if let Some(parent) = p.parent()
                     && let Ok(Some(state)) = self.state(parent)
                 {
-                    self.recovery
-                        .alias_parents
-                        .insert(journal::display(parent), state);
+                    self.recovery.set_parent(journal::display(parent), state);
                 }
             }
             self.push_copy(&live, &post);
@@ -944,7 +962,9 @@ impl Undo {
                     .as_ref()
                     .ok_or_else(|| io::Error::other("missing pre-image metadata"))?;
                 for p in self.alias_paths(&p, before)? {
-                    self.plan_repair(e, &p, &source)?;
+                    if !self.recovery.finished.contains(&journal::display(&p)) {
+                        self.plan_repair(e, &p, &source)?;
+                    }
                 }
             }
             "delete" if !e.quarantine.is_empty() => {
@@ -958,7 +978,8 @@ impl Undo {
                 self.save_current(&p)?;
             }
             "rmdir" => {
-                if self.recovery.conflicts.remove(&e.path) {
+                self.recovery.begin_unit(None);
+                if self.recovery.take_conflict(&e.path) {
                     self.save_current(&p)?;
                 }
                 if self.state(&p)?.is_none() || !self.recovery.pending.is_empty() {
@@ -982,13 +1003,19 @@ impl Undo {
                 let aliases = self.alias_paths(&p, before)?;
                 let source = self.backup_path.join(format!("size-{}", e.seq));
                 for p in aliases {
-                    self.plan_repair(e, &p, &source)?;
+                    if !self.recovery.finished.contains(&journal::display(&p)) {
+                        self.plan_repair(e, &p, &source)?;
+                    }
                 }
             }
             "rename" => {
                 let dest = journal::path(&e.path2)?;
                 let Some(now) = self.state(&dest)? else {
-                    return Ok(());
+                    // What the command moved is gone: nothing goes back.
+                    return self.note(format!(
+                        "left {} as it is: {}, where command {} moved it, is gone",
+                        e.path, e.path2, self.id
+                    ));
                 };
                 if let Some(before) = e.note.before.as_ref().filter(|b| b.directory())
                     && !now.directory()
@@ -1016,26 +1043,45 @@ impl Undo {
                 }
                 self.keep_move_input(&dest)?;
                 self.save_current(&p)?;
+                self.recovery.begin_unit(None);
                 self.push_move(&dest, &p);
             }
             "exchange" => {
                 let dest = journal::path(&e.path2)?;
                 let first = self.state(&p)?;
                 let second = self.state(&dest)?;
+                // A side that is gone can't go back: the other name, which
+                // should get it, ends up empty.
+                let gone = |empty: &str, gone: &str| {
+                    format!(
+                        "left {empty} empty: {gone}, which command {} exchanged with it, is gone",
+                        self.id
+                    )
+                };
                 let (first, second) = match (first, second) {
                     (Some(a), Some(b)) => (a, b),
                     (None, Some(_)) => {
+                        let note = gone(&e.path2, &e.path);
+                        self.recovery.begin_unit(None);
                         self.push_move(&dest, &p);
-                        return Ok(());
+                        return self.note(note);
                     }
                     (Some(_), None) => {
+                        let note = gone(&e.path, &e.path2);
+                        self.recovery.begin_unit(None);
                         self.push_move(&p, &dest);
-                        return Ok(());
+                        return self.note(note);
                     }
-                    (None, None) => return Ok(()),
+                    (None, None) => {
+                        return self.note(format!(
+                            "left {} and {} as they are: both are gone",
+                            e.path, e.path2
+                        ));
+                    }
                 };
                 self.keep_move_input(&p)?;
                 self.keep_move_input(&dest)?;
+                self.recovery.begin_unit(None);
                 // Input copies receive fresh identities. The executor records those just before exchanging.
                 self.recovery.pending.push(Action::Exchange {
                     a: e.path.clone(),
@@ -1557,6 +1603,10 @@ fn is_git_index(p: &Path) -> bool {
 }
 
 fn conflict_message(id: u64, conflicts: &[String], backup: &Path) -> String {
+    conflict_message_naming(id, conflicts, backup, &undo_command(id, false, true))
+}
+/// `conflict_message`, naming `command` as the way on.
+fn conflict_message_naming(id: u64, conflicts: &[String], backup: &Path, command: &str) -> String {
     let mut message = format!(
         "paths changed after command {id}; refusing to overwrite newer work:\n{}",
         conflicts
@@ -1570,7 +1620,7 @@ fn conflict_message(id: u64, conflicts: &[String], backup: &Path) -> String {
         message.push_str(&format!("\n+{} more", conflicts.len() - 10));
     }
     message.push_str(&format!(
-        "\nRun `saqta undo {id} --force` to restore anyway. Every newer version is moved to {} first, so nothing is lost.",
+        "\nRun `{command}` to restore anyway. Every newer version is moved to {} first, so nothing is lost.",
         journal::display(backup)
     ));
     message
@@ -1713,72 +1763,9 @@ fn changed_since_restore_started(
     changed.into_iter().collect()
 }
 
-/// For a resumed undo: the move it stopped at, when its source outside the
-/// store is no longer the file the step planned to move and the move has
-/// not happened. A source that is gone counts too, unless a cross-device
-/// copy of the step is in progress (its marker exists): that copy replays.
-/// Returns the move's source and destination, and whether the source is
-/// gone.
-fn replaced_move_source(
-    root: i32,
-    home: &Path,
-    backup: &Path,
-    recovery: &Recovery,
-) -> Option<(String, String, bool)> {
-    if recovery.completed_through == Some(recovery.effect) {
-        return None;
-    }
-    let Some(Action::Move { from, to }) = recovery.pending.get(recovery.cursor) else {
-        return None;
-    };
-    let expected = recovery.before.as_ref()?;
-    let (source, destination) = (journal::path(from).ok()?, journal::path(to).ok()?);
-    if source.starts_with(home) {
-        return None;
-    }
-    let state = |p: &Path| current_unfollowed(root, p).ok().flatten();
-    if state(&destination).is_some_and(|s| s.same_inode(expected)) {
-        return None;
-    }
-    let (replaced, gone) = match state(&source) {
-        Some(now) => (!now.same_inode(expected), false),
-        None => (
-            recovery.replaced_input
-                || !copy_marker(backup, recovery.effect, recovery.cursor).exists(),
-            !recovery.replaced_input,
-        ),
-    };
-    replaced.then(|| (from.clone(), to.clone(), gone))
-}
-/// Notes of the paths a resumed --force run left as they are, in the
-/// recovery folder.
-const LEFT_IN_PLACE: &str = "left-in-place.log";
-/// The notes `Undo::leave_replaced` wrote in `backup`, each once.
-fn left_in_place_notes(backup: &Path) -> Vec<String> {
-    let text = fs::read_to_string(backup.join(LEFT_IN_PLACE)).unwrap_or_default();
-    let mut seen = HashSet::new();
-    text.lines()
-        .filter(|line| seen.insert(*line))
-        .map(str::to_owned)
-        .collect()
-}
 /// The marker of a cross-device copy for the step at `cursor` of `effect`.
 fn copy_marker(backup: &Path, effect: u64, cursor: usize) -> PathBuf {
     backup.join(format!("copy-{effect}-{cursor}.json"))
-}
-/// The refusal of a resume whose next move lost its source, to a newer
-/// entry or to a deletion (`gone`).
-fn replaced_source_message(id: u64, from: &str, to: &str, gone: bool, backup: &Path) -> String {
-    let command = undo_command(id, true, true);
-    if gone {
-        return format!(
-            "the step this undo stopped at moves {from} back to {to}, but {from} is gone; kept both versions. Run `{command}` to finish it: {to} is left as it is"
-        );
-    }
-    format!(
-        "the step this undo stopped at moves {from} back to {to}, but {from} is no longer the file it planned to move; kept both versions. Run `{command}` to finish it: the newer version is moved to {} first, and {to} is left as it is",
-        journal::display(backup)
-    )
 }
 
 /// --force on a possibly incomplete log: list the kept copies no recorded
@@ -1818,6 +1805,24 @@ fn undo_command(id: u64, resume: bool, force: bool) -> String {
     command
 }
 
+/// Run effect `e`'s plan. A resumed --force run that finds a person's
+/// change at a unit start plans the rest of the effect again there: the
+/// unit never started (decision 0052).
+fn execute_effect(undo: &mut Undo, e: &Effect) -> io::Result<()> {
+    loop {
+        let Err(error) = undo.execute() else {
+            return Ok(());
+        };
+        let changed = units::stale_paths(&error)
+            .filter(|_| undo.force && undo.resuming)
+            .filter(|_| units::unit_start(&undo.recovery, undo.recovery.cursor));
+        match changed {
+            Some(changed) => undo.replan(e, &changed)?,
+            None => return Err(error),
+        }
+    }
+}
+
 fn restore_effects(
     undo: &mut Undo,
     record: &journal::Record,
@@ -1839,17 +1844,16 @@ fn restore_effects(
         }
         if undo.recovery.effect != e.seq {
             undo.recovery.pending.clear();
+            undo.recovery.units.clear();
+            undo.recovery.finished.clear();
             undo.recovery.cursor = 0;
             undo.recovery.before = None;
-            undo.recovery.replaced_input = false;
             undo.recovery.effect = e.seq;
-            undo.plan(e)?;
-            if let Some(Action::Move { from, .. }) = undo.recovery.pending.first() {
-                undo.recovery.before = undo.state(&journal::path(from)?)?;
-            }
-            undo.save_state()?;
+            undo.plan_from(e)?;
+        } else if let Some(changed) = undo.stale.take() {
+            undo.replan(e, &changed)?;
         }
-        undo.execute().with_context(|| {
+        execute_effect(undo, e).with_context(|| {
             format!(
                 "could not undo {} {}; recovery files: {}",
                 e.op,
@@ -1861,11 +1865,9 @@ fn restore_effects(
         undo.recovery.completed_through = Some(e.seq);
         // The next plan checkpoints this completion before its first mutation.
         // If killed first, replay recognizes the last action from its identities.
-        // A path left as it is (a changed kept copy, or a move whose source
-        // was replaced) was not restored.
-        if undo.recovery.changed_preimages.contains(&e.seq)
-            || undo.recovery.left_in_place.contains(&e.seq)
-        {
+        // A path left as it is (a changed kept copy, or a rename or exchange
+        // whose input is gone) was not restored.
+        if undo.recovery.changed_preimages.contains(&e.seq) || undo.recovery.noted {
             continue;
         }
         summary.record(e);
@@ -1953,7 +1955,7 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
         }
         output.line(format_args!("finished automatic restore for command {id}"));
         let restore = crate::hold::directory(&home, id).join("restore");
-        for note in left_in_place_notes(&restore) {
+        for note in units::notes(&restore) {
             output.line(format_args!("{note}"));
         }
         if fs::metadata(restore.join("recovery.log")).is_ok_and(|m| m.len() > 0) {
@@ -2077,7 +2079,11 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     }
     let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
     let resumed = if resuming {
-        Some(checkpoints::load(&backup_path)?)
+        let mut recovery = checkpoints::load(&backup_path)?;
+        // A crash while planning logged serials no checkpoint counts: never
+        // reuse them.
+        recovery.serial = recovery.serial.max(units::logged_serial(&backup_path)?);
+        Some(recovery)
     } else {
         None
     };
@@ -2087,30 +2093,36 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         None => relocate::places(home, root.as_raw_fd(), &r, &posts, &unknown),
     };
     relocate::relocate(&mut r, &mut posts, &places);
-    if automatic
-        && resuming
-        && !force
-        && let Some(recovery) = &resumed
-    {
-        let changed = changed_since_restore_started(root.as_raw_fd(), &r, &posts, recovery);
-        if !changed.is_empty() {
-            bail!(
-                "paths changed after the automatic restore of command {id} started; kept both versions:\n{}\nRun `{}` to finish it. Every newer version is moved to {} first, so nothing is lost.",
-                changed.join("\n"),
-                undo_command(id, true, true),
-                journal::display(&backup_path)
-            );
+    // A resume compares what the rest of its plan expects with the disk
+    // (decision 0052). Over a change, a plain resume refuses before changing
+    // anything; --force plans the unit it stopped at again, when that unit
+    // never started, and otherwise replays it.
+    let mut stale = None;
+    if let Some(recovery) = &resumed {
+        let check = units::resume_check(root.as_raw_fd(), home, &backup_path, recovery);
+        if force {
+            stale = (check.unstarted && !check.changed.is_empty()).then_some(check.changed);
+        } else {
+            let mut changed = check.changed;
+            // An automatic restore also compares the files it hasn't
+            // reached with what the command left there.
+            if automatic {
+                changed.extend(changed_since_restore_started(
+                    root.as_raw_fd(),
+                    &r,
+                    &posts,
+                    recovery,
+                ));
+            }
+            changed.sort();
+            changed.dedup();
+            if !changed.is_empty() {
+                bail!(
+                    "{}",
+                    units::changed_message(id, automatic, &changed, &backup_path)
+                );
+            }
         }
-    }
-    if !force
-        && let Some(recovery) = &resumed
-        && let Some((from, to, gone)) =
-            replaced_move_source(root.as_raw_fd(), home, &backup_path, recovery)
-    {
-        bail!(
-            "{}",
-            replaced_source_message(id, &from, &to, gone, &backup_path)
-        );
     }
     if !places.is_empty() && !resuming {
         output.line(format_args!(
@@ -2514,13 +2526,21 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             .flat_map(|e| [e.path.clone(), e.path2.clone()])
             .filter(|s| !s.is_empty())
             .collect(),
+        checked: None,
         output,
         lost_prefixes: BTreeSet::new(),
         force,
         id,
         resuming,
         began,
+        automatic,
+        stale,
     };
+    // A resume decided about the unit at its cursor above: the executor
+    // doesn't compare it again.
+    if resuming {
+        undo.checked = Some(undo.recovery.cursor);
+    }
     if !resuming {
         undo.save_state()?;
         journal::synced_json_write(

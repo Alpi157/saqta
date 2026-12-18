@@ -666,8 +666,10 @@ fn a_cut_effects_log_never_stops_a_store_wide_pass() {
 
 /// A manual undo stops with a move planned: put f0, which the command moved
 /// over, back at f1. A person then saves f0. The plain resume refuses before
-/// changing anything and names `--resume --force`, which keeps the save in
-/// the recovery folder, leaves f1 as it is and finishes (decision 0050).
+/// changing anything and names `--resume --force`. That plans the rename
+/// again, as a fresh `undo --force` would: the save goes to the recovery
+/// folder, a copy of it goes back to f1, and the original f0 comes back
+/// (decision 0052).
 #[test]
 fn a_resumed_undo_whose_move_source_was_replaced_needs_force_and_keeps_both() {
     let (s, p) = capture_fixture("fail-undo-replaced-source");
@@ -687,15 +689,19 @@ fn a_resumed_undo_whose_move_source_was_replaced_needs_force_and_keeps_both() {
     let o = saqta(&s, &["undo", "1", "--resume"]);
     assert!(!o.status.success(), "{}", out(&o));
     assert!(err(&o).contains("kept both versions"), "{}", err(&o));
-    assert!(err(&o).contains("f0 is no longer the file"), "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("\n{}\n", p.join("f0").display())),
+        "{}",
+        err(&o)
+    );
     assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
     assert_eq!(files(&p), before, "the refusal changed nothing");
     let o = follow(&s, &o);
     assert_success(&o);
-    assert!(out(&o).contains("f1 as it is"), "{}", out(&o));
-    assert!(!out(&o).contains("reversed renames"), "{}", out(&o));
+    assert!(!out(&o).contains("as it is"), "{}", out(&o));
+    assert!(out(&o).contains("reversed renames: 1"), "{}", out(&o));
     assert_eq!(fs::read_to_string(p.join("f0")).unwrap(), "original f0\n");
-    assert!(!p.join("f1").exists());
+    assert_eq!(fs::read_to_string(p.join("f1")).unwrap(), "hand\n");
     let kept = recovered(&s, 1);
     for version in ["hand\n", "agent\n"] {
         assert!(kept.contains(&version.as_bytes().to_vec()), "{version}");
@@ -703,8 +709,9 @@ fn a_resumed_undo_whose_move_source_was_replaced_needs_force_and_keeps_both() {
 }
 
 /// As above, but the person deletes f0 instead of saving it. The plain
-/// resume refuses before changing anything; `--resume --force` has nothing
-/// to move aside, leaves f1 as it is and finishes (decision 0050).
+/// resume refuses before changing anything. `--resume --force` plans the
+/// rename again: what it moved is gone, so it leaves f1 as it is, says so
+/// and doesn't count the rename as reversed (decision 0052).
 #[test]
 fn a_resumed_undo_whose_move_source_was_deleted_needs_force() {
     let (s, p) = capture_fixture("fail-undo-deleted-source");
@@ -720,7 +727,10 @@ fn a_resumed_undo_whose_move_source_was_deleted_needs_force() {
     let o = saqta(&s, &["undo", "1", "--resume"]);
     assert!(!o.status.success(), "{}", out(&o));
     assert!(
-        err(&o).contains("f0 is gone; kept both versions"),
+        err(&o).contains(&format!(
+            "kept both versions:\n{}\n",
+            p.join("f0").display()
+        )),
         "{}",
         err(&o)
     );
@@ -729,7 +739,12 @@ fn a_resumed_undo_whose_move_source_was_deleted_needs_force() {
     let o = follow(&s, &o);
     assert_success(&o);
     assert!(out(&o).contains("f1 as it is"), "{}", out(&o));
-    assert!(out(&o).contains("f0 was deleted"), "{}", out(&o));
+    assert!(
+        out(&o).contains("f0, where command 1 moved it, is gone"),
+        "{}",
+        out(&o)
+    );
+    assert!(!out(&o).contains("reversed renames"), "{}", out(&o));
     assert_eq!(fs::read_to_string(p.join("f0")).unwrap(), "original f0\n");
     assert!(!p.join("f1").exists());
     assert!(recovered(&s, 1).contains(&b"agent\n".to_vec()));
@@ -739,7 +754,7 @@ fn a_resumed_undo_whose_move_source_was_deleted_needs_force() {
 /// and makes d1/f1 again. The restore stops with the move of d2/f0 back to
 /// d1/f1 planned, and the person deletes d2/f0. The plain resume refuses
 /// and names `--resume --force`, which leaves d1/f1 as it is, puts back
-/// d2/f0 and finishes (decision 0050).
+/// d2/f0, finishes and prints the note the restore kept (decision 0052).
 #[test]
 fn a_resumed_automatic_restore_whose_move_source_was_deleted_needs_force() {
     let (s, p) = fixture("fail-hold-deleted-source");
@@ -762,7 +777,10 @@ fn a_resumed_automatic_restore_whose_move_source_was_deleted_needs_force() {
     let o = saqta(&s, &["undo", "1", "--resume"]);
     assert!(!o.status.success(), "{}", out(&o));
     assert!(
-        err(&o).contains("d2/f0 is gone; kept both versions"),
+        err(&o).contains(&format!(
+            "after the automatic restore of command 1 started; kept both versions:\n{}\n",
+            p.join("d2/f0").display()
+        )),
         "{}",
         err(&o)
     );
@@ -775,6 +793,574 @@ fn a_resumed_automatic_restore_whose_move_source_was_deleted_needs_force() {
     assert!(!p.join("d1/f1").exists());
     assert!(!hold.join("plan").exists() || hold.join("ready").exists());
     assert_success(&saqta(&s, &["dismiss", "1"]));
+}
+
+// ----------------------------- resume after a person's edit (decision 0052)
+
+const FAIL_AFTER: &str = "SAQTA_TEST_FAIL_RESTORE_AFTER";
+
+/// A person saves `p` the way an editor does: a new file renamed over it.
+fn save(p: &Path, text: &str) {
+    let temp = p.with_file_name(".hand-save");
+    fs::write(&temp, text).unwrap();
+    fs::rename(&temp, p).unwrap();
+}
+/// Run `saqta undo 1`, with `env`, and expect it to stop.
+fn undo_stops(s: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut c = s.saqta(args);
+    for (key, value) in env {
+        c.env(key, value);
+    }
+    let o = run(c);
+    assert!(!o.status.success(), "{}", out(&o));
+    o
+}
+/// The plain resume refuses over `changed` before changing anything, and
+/// names `--resume --force`.
+fn resume_refuses(s: &Sandbox, p: &Path, changed: &Path) -> Output {
+    let before = files(p);
+    let o = saqta(s, &["undo", "1", "--resume"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains(&format!("kept both versions:\n{}\n", changed.display())),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+    assert_eq!(files(p), before, "the refusal changed nothing");
+    o
+}
+/// recovery.log of command 1's undo: each line's serial and path.
+fn logged(s: &Sandbox) -> Vec<(String, PathBuf)> {
+    let log = fs::read(backup(s, 1).join("recovery.log")).unwrap();
+    log.split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let mut fields = line.splitn(3, |&b| b == b'\t');
+            let serial = String::from_utf8_lossy(fields.next().unwrap()).into_owned();
+            let path = String::from_utf8_lossy(fields.next().unwrap()).into_owned();
+            (serial, PathBuf::from(path))
+        })
+        .collect()
+}
+/// The command exchanges `a` and `b` with renameat2.
+fn exchange(a: &str, b: &str) -> String {
+    format!(
+        "python3 -I -c 'import ctypes; l=ctypes.CDLL(None, use_errno=True); assert l.renameat2(-100, b\"{a}\", -100, b\"{b}\", 2) == 0'"
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    Save,
+    Delete,
+    InPlace,
+}
+/// A manual undo of a write stops before its first step, with the restore
+/// of f in place planned. A person then changes f. The plain resume refuses
+/// before changing anything and names `--resume --force`, which plans f
+/// again from the disk: the original comes back, and a newer version goes
+/// to the recovery folder under a serial recovery.log names for f.
+fn resume_over_a_changed_in_place_restore(name: &str, edit: Edit) {
+    let (s, p) = capture_fixture(name);
+    let f = p.join("f");
+    fs::write(&f, "original\n").unwrap();
+    assert_success(&script(&s, &p, "printf agent > f"));
+    undo_stops(&s, &["undo", "1"], &[(FAIL_AFTER, "0")]);
+    assert_eq!(fs::read_to_string(&f).unwrap(), "agent");
+    let newer = match edit {
+        Edit::Save => {
+            save(&f, "hand\n");
+            Some("hand\n")
+        }
+        Edit::Delete => {
+            fs::remove_file(&f).unwrap();
+            None
+        }
+        Edit::InPlace => {
+            fs::write(&f, "hand in place\n").unwrap();
+            Some("hand in place\n")
+        }
+    };
+    let o = resume_refuses(&s, &p, &f);
+    assert_success(&follow(&s, &o));
+    assert_eq!(fs::read_to_string(&f).unwrap(), "original\n");
+    if let Some(newer) = newer {
+        let folder = backup(&s, 1);
+        let lines = logged(&s);
+        assert!(
+            lines.iter().any(|(serial, path)| path == &f
+                && fs::read(folder.join(serial)).is_ok_and(|b| b == newer.as_bytes())),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+fn a_resumed_in_place_restore_over_a_save_refuses_then_force_keeps_it() {
+    resume_over_a_changed_in_place_restore("resume-in-place-save", Edit::Save);
+}
+
+#[test]
+fn a_resumed_in_place_restore_over_a_deletion_refuses_then_force_restores() {
+    resume_over_a_changed_in_place_restore("resume-in-place-delete", Edit::Delete);
+}
+
+#[test]
+fn a_resumed_in_place_restore_over_a_write_in_place_refuses_then_force_keeps_it() {
+    resume_over_a_changed_in_place_restore("resume-in-place-write", Edit::InPlace);
+}
+
+/// A manual undo stops with the exchange of d1/f1 and d2/f0 planned, and a
+/// person deletes d2/f0. The plain resume refuses before changing anything
+/// and names `--resume --force`, which plans the exchange again: what is
+/// left goes back to d2/f0, d1/f1 is left empty, and the output says so.
+#[test]
+fn a_resumed_undo_whose_exchange_lost_a_side_needs_force() {
+    let (s, p) = capture_fixture("resume-exchange-side");
+    if !python(&s) {
+        return;
+    }
+    for (name, text) in [("d1/f1", "one\n"), ("d2/f0", "two\n"), ("d3/f0", "three\n")] {
+        fs::create_dir_all(p.join(name).parent().unwrap()).unwrap();
+        fs::write(p.join(name), text).unwrap();
+    }
+    let command = format!("{} && rm d3/f0", exchange("d1/f1", "d2/f0"));
+    assert_success(&script(&s, &p, &command));
+    undo_stops(&s, &["undo", "1"], &[(FAIL_AFTER, "1")]);
+    assert_eq!(fs::read_to_string(p.join("d3/f0")).unwrap(), "three\n");
+    assert_eq!(fs::read_to_string(p.join("d2/f0")).unwrap(), "one\n");
+    fs::remove_file(p.join("d2/f0")).unwrap();
+    let o = resume_refuses(&s, &p, &p.join("d2/f0"));
+    let o = follow(&s, &o);
+    assert_success(&o);
+    let note = format!(
+        "left {} empty: {}, which command 1 exchanged with it, is gone",
+        p.join("d1/f1").display(),
+        p.join("d2/f0").display()
+    );
+    assert!(out(&o).contains(&note), "{}", out(&o));
+    assert!(!out(&o).contains("reversed renames"), "{}", out(&o));
+    assert_eq!(fs::read_to_string(p.join("d2/f0")).unwrap(), "two\n");
+    assert!(!p.join("d1/f1").exists());
+    assert_eq!(fs::read_to_string(p.join("d3/f0")).unwrap(), "three\n");
+}
+
+/// The automatic case: the command exchanges the precious d2/f0 with d1/f1,
+/// then deletes d1/f1. The restore stops with the exchange planned, and a
+/// person deletes d2/f0. The plain resume refuses; `--resume --force` puts
+/// the precious content back at d2/f0 and prints the note the restore kept.
+#[test]
+fn a_resumed_automatic_restore_whose_exchange_lost_a_side_needs_force() {
+    let (s, p) = fixture("resume-hold-exchange-side");
+    if !python(&s) {
+        return;
+    }
+    for (name, text) in [("d1/f1", "one"), ("d2/f0", "two")] {
+        fs::create_dir_all(p.join(name).parent().unwrap()).unwrap();
+        fs::write(p.join(name), text).unwrap();
+    }
+    fs::write(p.join(".saqta.toml"), "precious = [\"d2/f0\"]\n").unwrap();
+    let command = format!("{} && rm d1/f1", exchange("d1/f1", "d2/f0"));
+    let o = exec_with(&s, &p, &command, &[(FAIL_AFTER, "1")]);
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    fs::remove_file(p.join("d2/f0")).unwrap();
+    let o = resume_refuses(&s, &p, &p.join("d2/f0"));
+    assert!(
+        err(&o).contains("after the automatic restore of command 1 started"),
+        "{}",
+        err(&o)
+    );
+    let o = follow(&s, &o);
+    assert_success(&o);
+    let note = format!(
+        "left {} empty: {}, which command 1 exchanged with it, is gone",
+        p.join("d1/f1").display(),
+        p.join("d2/f0").display()
+    );
+    assert!(out(&o).contains(&note), "{}", out(&o));
+    assert_eq!(fs::read_to_string(p.join("d2/f0")).unwrap(), "two");
+    assert!(!p.join("d1/f1").exists());
+    assert_success(&saqta(&s, &["dismiss", "1"]));
+}
+
+/// The command links d2/f1 to d2/f0, then writes the file. A manual undo
+/// puts the original back under d2/f0 and stops before the unit for d2/f1,
+/// the file's other name. A person then saves d2/f1. The plain resume
+/// refuses, and `--resume --force` plans d2/f1 again and skips d2/f0,
+/// already put back: both names end as before the command, the save is
+/// kept, and the recovery folder gets no needless copy of the original.
+#[test]
+fn a_resumed_undo_stopped_between_two_names_of_a_file_plans_the_second_again() {
+    let (s, p) = capture_fixture("resume-second-name");
+    fs::create_dir(p.join("d2")).unwrap();
+    fs::write(p.join("d2/f0"), "original\n").unwrap();
+    assert_success(&script(&s, &p, "ln d2/f0 d2/f1 && printf agent > d2/f0"));
+    undo_stops(&s, &["undo", "1"], &[(FAIL_AFTER, "7")]);
+    for name in ["d2/f0", "d2/f1"] {
+        assert_eq!(fs::read_to_string(p.join(name)).unwrap(), "original\n");
+    }
+    save(&p.join("d2/f1"), "hand\n");
+    let o = resume_refuses(&s, &p, &p.join("d2/f1"));
+    assert_success(&follow(&s, &o));
+    assert_eq!(fs::read_to_string(p.join("d2/f0")).unwrap(), "original\n");
+    assert!(!p.join("d2/f1").exists());
+    let kept = recovered(&s, 1);
+    for version in ["hand\n", "agent"] {
+        assert!(kept.contains(&version.as_bytes().to_vec()), "{version}");
+    }
+    assert!(
+        !kept.contains(&b"original\n".to_vec()),
+        "a needless copy of the original"
+    );
+}
+
+/// An undo crashes right after the first step of the in-place restore of
+/// f: f is in the recovery folder, and the checkpoint still says the step
+/// is next. A person then makes a new f. The step provably ran, so the
+/// resume continues it and doesn't plan f again: the plain resume refuses
+/// at the step that puts f back, and `--resume --force` moves the new f
+/// aside and puts back the command's own file, the same inode.
+#[test]
+fn a_crash_after_a_units_first_step_continues_the_unit() {
+    let (s, p) = capture_fixture("crash-continues-unit");
+    let f = p.join("f");
+    fs::write(&f, "original\n").unwrap();
+    let inode = fs::metadata(&f).unwrap().ino();
+    assert_success(&script(&s, &p, "printf agent > f"));
+    let o = undo_stops(&s, &["undo", "1"], &[("SAQTA_TEST_ABORT_AFTER", "1")]);
+    assert_eq!(o.status.code(), Some(86));
+    assert!(!f.exists());
+    fs::write(&f, "hand\n").unwrap();
+    let before = files(&p);
+    let o = saqta(&s, &["undo", "1", "--resume"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains(&format!(
+            "after this undo planned its step: {}; kept both versions",
+            f.display()
+        )),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+    assert_eq!(files(&p), before, "the refusal changed nothing");
+    assert_success(&follow(&s, &o));
+    assert_eq!(fs::read_to_string(&f).unwrap(), "original\n");
+    assert_eq!(fs::metadata(&f).unwrap().ino(), inode);
+    assert!(recovered(&s, 1).contains(&b"hand\n".to_vec()));
+}
+
+/// As above, for a file with two names: the crash comes right after the
+/// first step for d2/f0, and the person makes a new d2/f0 and saves d2/f1,
+/// the input of the later unit. The plain resume refuses before changing
+/// anything. `--resume --force` continues the started unit, then plans
+/// d2/f1 again: d2/f0 gets the command's own file back, d2/f1 ends as
+/// before the command, and both of the person's files are kept.
+#[test]
+fn a_crash_after_a_units_first_step_plans_a_later_changed_unit_again() {
+    let (s, p) = capture_fixture("crash-later-unit");
+    fs::create_dir(p.join("d2")).unwrap();
+    let (f0, f1) = (p.join("d2/f0"), p.join("d2/f1"));
+    fs::write(&f0, "original\n").unwrap();
+    let inode = fs::metadata(&f0).unwrap().ino();
+    assert_success(&script(&s, &p, "ln d2/f0 d2/f1 && printf agent > d2/f0"));
+    let o = undo_stops(&s, &["undo", "1"], &[("SAQTA_TEST_ABORT_AFTER", "1")]);
+    assert_eq!(o.status.code(), Some(86));
+    assert!(!f0.exists());
+    fs::write(&f0, "hand0\n").unwrap();
+    save(&f1, "hand1\n");
+    let o = resume_refuses(&s, &p, &f1);
+    assert_success(&follow(&s, &o));
+    assert_eq!(fs::read_to_string(&f0).unwrap(), "original\n");
+    assert_eq!(fs::metadata(&f0).unwrap().ino(), inode);
+    assert!(!f1.exists());
+    let kept = recovered(&s, 1);
+    for version in ["hand0\n", "hand1\n", "agent"] {
+        assert!(kept.contains(&version.as_bytes().to_vec()), "{version}");
+    }
+}
+
+/// A file with two names that existed before the command, which writes it
+/// through one of them. Only that name is in the command's effects, so the
+/// undo logs one displaced version.
+fn two_names_written(name: &str) -> (Sandbox, PathBuf, std::collections::BTreeMap<Vec<u8>, u64>) {
+    let (s, p) = capture_fixture(name);
+    fs::create_dir(p.join("d2")).unwrap();
+    fs::write(p.join("d2/f0"), "original\n").unwrap();
+    fs::hard_link(p.join("d2/f0"), p.join("d2/f1")).unwrap();
+    let before = tree_hash(&p);
+    assert_success(&script(&s, &p, "printf agent > d2/f0"));
+    (s, p, before)
+}
+
+/// An undo crashes right after it checkpoints its plan, before any step.
+/// Nothing changed since, so the resume replays the plan: the files end as
+/// before the command, and the resume logs nothing new in recovery.log.
+#[test]
+fn a_crash_right_after_planning_replays_the_plan() {
+    let (s, p, before) = two_names_written("crash-after-planning");
+    let o = undo_stops(&s, &["undo", "1"], &[("SAQTA_TEST_ABORT_PLANNED", "0")]);
+    assert_eq!(o.status.code(), Some(86));
+    let log = fs::read(backup(&s, 1).join("recovery.log")).unwrap();
+    assert_eq!(logged(&s).len(), 1);
+    assert_success(&saqta(&s, &["undo", "1", "--resume"]));
+    assert_tree(&before, &p);
+    assert_eq!(fs::read(backup(&s, 1).join("recovery.log")).unwrap(), log);
+}
+
+/// An undo crashes after planning logged the versions it will move aside
+/// and before its checkpoint. The resume plans again and never reuses a
+/// serial recovery.log already names, so each line names its own copy.
+#[test]
+fn a_crash_while_planning_never_reuses_a_logged_serial() {
+    let (s, p, before) = two_names_written("crash-while-planning");
+    let o = undo_stops(&s, &["undo", "1"], &[("SAQTA_TEST_ABORT_PLANNING", "0")]);
+    assert_eq!(o.status.code(), Some(86));
+    assert_eq!(logged(&s).len(), 1);
+    assert_success(&saqta(&s, &["undo", "1", "--resume"]));
+    assert_tree(&before, &p);
+    let serials: Vec<String> = logged(&s).into_iter().map(|(serial, _)| serial).collect();
+    let unique: std::collections::BTreeSet<&String> = serials.iter().collect();
+    assert_eq!(unique.len(), serials.len(), "{serials:?}");
+    assert_eq!(serials.len(), 2, "{serials:?}");
+}
+
+/// While an undo of a file with two names runs, a person saves the second
+/// name just before its unit starts. The undo stops there, before changing
+/// it, and names `--resume --force`; the plain resume refuses too. The
+/// forced resume plans that name again and finishes, keeping the save.
+#[test]
+fn a_save_while_the_undo_runs_stops_it_before_that_unit() {
+    let (s, p) = capture_fixture("race-later-unit");
+    fs::create_dir(p.join("d2")).unwrap();
+    fs::write(p.join("d2/f0"), "original\n").unwrap();
+    assert_success(&script(&s, &p, "ln d2/f0 d2/f1 && printf agent > d2/f0"));
+    let f1 = p.join("d2/f1");
+    let target = f1.display().to_string();
+    let o = undo_stops(
+        &s,
+        &["undo", "1"],
+        &[
+            ("SAQTA_TEST_EDIT_BEFORE", "7"),
+            ("SAQTA_TEST_EDIT_PATH", &target),
+        ],
+    );
+    assert!(
+        err(&o).contains(&format!("kept both versions:\n{}\n", f1.display())),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+    assert_eq!(fs::read_to_string(&f1).unwrap(), "race\n");
+    assert_eq!(fs::read_to_string(p.join("d2/f0")).unwrap(), "original\n");
+    let o = resume_refuses(&s, &p, &f1);
+    assert_success(&follow(&s, &o));
+    assert_eq!(fs::read_to_string(p.join("d2/f0")).unwrap(), "original\n");
+    assert!(!f1.exists());
+    assert!(recovered(&s, 1).contains(&b"race\n".to_vec()));
+}
+
+/// A manual undo of `rmdir d` stops before it makes d again, and a person
+/// puts a file at d. The plain resume refuses before changing anything and
+/// names `--resume --force`, which moves the file to the recovery folder
+/// and makes the folder.
+#[test]
+fn a_resumed_undo_over_a_file_where_a_folder_goes_needs_force() {
+    let (s, p) = capture_fixture("resume-folder-over-file");
+    fs::create_dir(p.join("d")).unwrap();
+    assert_success(&script(&s, &p, "rmdir d"));
+    undo_stops(&s, &["undo", "1"], &[(FAIL_AFTER, "0")]);
+    fs::write(p.join("d"), "hand\n").unwrap();
+    let before = files(&p);
+    let o = saqta(&s, &["undo", "1", "--resume"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(err(&o).contains("kept both versions"), "{}", err(&o));
+    assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+    assert_eq!(files(&p), before, "the refusal changed nothing");
+    assert_success(&follow(&s, &o));
+    assert!(p.join("d").is_dir());
+    assert!(recovered(&s, 1).contains(&b"hand\n".to_vec()));
+}
+
+/// An undo --force leaves a grown file whose original bytes are gone as it
+/// is, and stops partway. The plain resume refuses over that file. It names
+/// `--resume --force`, which finishes, not `--force`, which refuses while
+/// an undo is unfinished.
+#[test]
+fn a_resumed_undo_over_a_lost_prefix_names_a_command_that_works() {
+    let (s, p) = capture_fixture("resume-lost-prefix");
+    if !python(&s) {
+        return;
+    }
+    fs::write(p.join("other1"), "one\n").unwrap();
+    fs::write(p.join("other2"), "two\n").unwrap();
+    fs::write(p.join("grown"), "base\n").unwrap();
+    let grow = "python3 -I -c 'import os; os.truncate(\"grown\", 100)'";
+    assert_success(&script(&s, &p, &format!("rm other1; {grow}; rm other2")));
+    save(&p.join("grown"), "x");
+    undo_stops(&s, &["undo", "1", "--force"], &[(FAIL_AFTER, "1")]);
+    let o = saqta(&s, &["undo", "1", "--resume"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(err(&o).contains("missing original prefix"), "{}", err(&o));
+    assert_eq!(named_command(&o), ["undo", "1", "--resume", "--force"]);
+    assert_success(&follow(&s, &o));
+    assert_eq!(fs::read_to_string(p.join("other1")).unwrap(), "one\n");
+    assert_eq!(fs::read_to_string(p.join("other2")).unwrap(), "two\n");
+    assert_eq!(fs::read_to_string(p.join("grown")).unwrap(), "x");
+}
+
+/// `text` with each recovery serial in a path under `folder` renamed by
+/// `rank`.
+fn renumbered(text: &str, folder: &str, rank: &std::collections::BTreeMap<u64, usize>) -> String {
+    let Some(rest) = text.strip_prefix(folder) else {
+        return text.to_owned();
+    };
+    let (first, tail) = rest.split_once('/').map_or((rest, ""), |(a, b)| (a, b));
+    let (lead, number, trail) = serial_parts(first);
+    match number.and_then(|n| rank.get(&n)) {
+        Some(r) if tail.is_empty() => format!("{folder}{lead}#{r}{trail}"),
+        Some(r) => format!("{folder}{lead}#{r}{trail}/{tail}"),
+        None => text.to_owned(),
+    }
+}
+/// `inode-12`, `12` or `12-post`: the text around the serial, and the serial.
+fn serial_parts(name: &str) -> (&str, Option<u64>, &str) {
+    let lead = if name.starts_with("inode-") {
+        "inode-"
+    } else {
+        ""
+    };
+    let rest = &name[lead.len()..];
+    let trail = if rest.ends_with("-post") { "-post" } else { "" };
+    let number = rest[..rest.len() - trail.len()].parse().ok();
+    (lead, number, trail)
+}
+fn each_string(value: &Value, found: &mut impl FnMut(&str)) {
+    match value {
+        Value::String(text) => found(text),
+        Value::Array(items) => items.iter().for_each(|item| each_string(item, found)),
+        Value::Object(map) => {
+            for (key, item) in map {
+                found(key);
+                each_string(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+fn map_strings(value: &Value, f: &impl Fn(&str) -> String) -> Value {
+    match value {
+        Value::String(text) => Value::String(f(text)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|item| map_strings(item, f)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (f(key), map_strings(item, f)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+/// The last checkpoint of command 1's undo: what planning changes in the
+/// bookkeeping, the plan and what it expects. Recovery serials are numbered
+/// from 1 in order, so two plans that differ only in serials compare equal.
+fn planned(s: &Sandbox) -> Value {
+    let folder = backup(s, 1);
+    let log = fs::read(folder.join("state.log")).unwrap();
+    let last = log
+        .split(|&b| b == b'\n')
+        .rfind(|line| !line.is_empty())
+        .unwrap();
+    let frame: Value = serde_json::from_slice(last).unwrap();
+    let prefix = format!("{}/", folder.display());
+    let mut serials = std::collections::BTreeSet::new();
+    each_string(&frame, &mut |text| {
+        if let Some(rest) = text.strip_prefix(&prefix)
+            && let (_, Some(n), _) = serial_parts(rest.split('/').next().unwrap())
+        {
+            serials.insert(n);
+        }
+    });
+    let rank = serials
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| (n, i + 1))
+        .collect();
+    let frame = map_strings(&frame, &|text| renumbered(text, &prefix, &rank));
+    let sorted = |key: &str| {
+        let mut names: Vec<String> = frame[key]
+            .as_array()
+            .map(|a| a.iter().map(|n| n.as_str().unwrap().to_owned()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    serde_json::json!({
+        "conflicts": sorted("conflicts"),
+        "git_indexes": sorted("git_indexes"),
+        "data_handles": frame["data_handles"],
+        "repaired_aliases": frame["repaired_aliases"],
+        "alias_parents": frame["alias_parents"],
+        "units": frame["units"],
+        "pending": frame["pending"],
+        "expected": frame["expected"],
+        "before": frame["before"],
+    })
+}
+/// The command runs, an undo stops before its first step, and the person
+/// edits. Then the plan `--resume --force` makes again, and the plan a
+/// first `undo --force` makes from the same disk.
+fn replanned_and_first(name: &str, command: &str, edit: impl Fn(&Path)) -> (Value, Value) {
+    let (s, p) = capture_fixture(name);
+    fs::create_dir(p.join("d")).unwrap();
+    fs::write(p.join("d/f0"), "original\n").unwrap();
+    assert_success(&script(&s, &p, command));
+    undo_stops(&s, &["undo", "1"], &[(FAIL_AFTER, "0")]);
+    edit(&p);
+    undo_stops(
+        &s,
+        &["undo", "1", "--resume", "--force"],
+        &[(FAIL_AFTER, "0")],
+    );
+    let replanned = planned(&s);
+    // Neither run changed the project: forget them, and plan afresh.
+    fs::remove_dir_all(backup(&s, 1)).unwrap();
+    fs::remove_file(home(&s).join("cmd/1/undo-in-progress")).unwrap();
+    undo_stops(&s, &["undo", "1", "--force"], &[(FAIL_AFTER, "0")]);
+    (replanned, planned(&s))
+}
+
+/// Planning again starts from exactly the bookkeeping a first plan starts
+/// from: a plan made again after a stop and a person's edit equals the plan
+/// a first `undo --force` makes from the same disk, conflicts, git indexes,
+/// data handles, repaired aliases and alias parents included.
+#[test]
+fn planning_again_starts_from_the_bookkeeping_of_a_first_plan() {
+    // Two names of a file: data handles, a repaired alias and its parent.
+    let (replanned, first) = replanned_and_first(
+        "replan-bookkeeping-aliases",
+        "ln d/f0 d/f1 && printf agent > d/f0",
+        |p| fs::write(p.join("d/f1"), "hand in place\n").unwrap(),
+    );
+    assert_eq!(replanned, first);
+    for key in ["data_handles", "repaired_aliases", "alias_parents"] {
+        assert!(
+            replanned[key].as_object().is_some_and(|m| !m.is_empty()),
+            "{key}: {replanned}"
+        );
+    }
+    // A rename over a changed destination: a conflict planning consumes.
+    let (replanned, first) =
+        replanned_and_first("replan-bookkeeping-conflict", "mv d/f0 d/f1", |p| {
+            save(&p.join("d/f1"), "hand\n")
+        });
+    assert_eq!(replanned, first);
+    assert!(
+        replanned["units"].to_string().contains("Conflict"),
+        "{replanned}"
+    );
 }
 
 /// Commands: 1 deletes an unrelated file, 2 the files whose undo is
