@@ -50,9 +50,11 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 /// What a person can do about an automatic restore that stopped partway.
+/// Its failed step may have done part of its work, so the text never says
+/// how much changed.
 pub fn pending_message(id: u64) -> String {
     format!(
-        "the automatic restore of command {id} stopped partway after changing files. Run `saqta undo {id} --resume` in your own terminal to finish it; if it refuses over newer work, `saqta undo {id} --resume --force` finishes it and keeps every displaced version"
+        "the automatic restore of command {id} stopped partway and may have put back some files. Run `saqta undo {id} --resume` in your own terminal to finish it; if it refuses over newer work, `saqta undo {id} --resume --force` finishes it and keeps every displaced version"
     )
 }
 
@@ -146,17 +148,22 @@ fn session_commands(home: &Path, session: &str, before: u64) -> Result<Vec<(u64,
         .collect())
 }
 
-/// A background phase's automatic restore that could not finish: the
-/// session's next command tells the agent once, and status lists it.
-pub fn failed_notice(home: &Path, id: u64, partway: bool) {
-    let _ = journal::json_write(
-        &home.join("cmd").join(id.to_string()).join(FAILED),
-        &partway,
-    );
+/// An automatic restore that could not finish: status lists it while it
+/// needs an exit. A pending one is listed as unfinished, so only a
+/// background phase records that kind. After a background phase the
+/// session's next command also tells the agent once; a foreground agent
+/// already had the message, so its notice starts out read.
+pub fn failed_notice(home: &Path, id: u64, partway: bool, background: bool) {
+    let folder = home.join("cmd").join(id.to_string());
+    if !background {
+        let _ = journal::json_write(&folder.join(NOTICE_READ), &true);
+    }
+    let _ = journal::json_write(&folder.join(FAILED), &partway);
 }
 const FAILED: &str = "restore-failed";
+const NOTICE_READ: &str = "restore-failed-read";
 
-/// The exit for a background restore that could not finish, while it still
+/// The exit for an automatic restore that could not finish, while it still
 /// needs one: `saqta undo N --resume` while pending, `saqta undo N` until
 /// the command is undone.
 pub fn failed_exit(home: &Path, id: u64) -> Option<String> {
@@ -179,7 +186,7 @@ pub fn notices(home: &Path, session: &str) {
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(folder.join("restore-failed-read"))
+                    .open(folder.join(NOTICE_READ))
                     .is_ok()
             {
                 sys::write(2, format!("[saqta {id}] An automatic restore after a background job could not finish. The user can run {exit} in their own terminal (details: saqta show {id})\n").as_bytes());

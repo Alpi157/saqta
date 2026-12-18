@@ -826,7 +826,7 @@ pub struct Record {
     /// Changes the rules could not check, with the reason.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unclassified: Vec<(String, String)>,
-    /// An automatic restore stopped partway after changing files.
+    /// An automatic restore stopped partway and may have changed files.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub restore_pending: bool,
     pub recovery_note: Option<String>,

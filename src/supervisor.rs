@@ -624,9 +624,7 @@ fn failed_before(
         .unwrap_or_default();
     let count = names.len();
     let noun = if count == 1 { "file" } else { "files" };
-    if detached {
-        hold::failed_notice(&j.home, id, false);
-    }
+    hold::failed_notice(&j.home, id, false, detached);
     (
         capture.tripped(),
         format!(
@@ -636,8 +634,9 @@ fn failed_before(
     )
 }
 
-/// An automatic restore that stopped after changing files. Its hold stays
-/// pending until `saqta undo N --resume` finishes it.
+/// An automatic restore that stopped once its first step began, so it may
+/// have changed files. Its hold stays pending until `saqta undo N --resume`
+/// finishes it.
 fn failed_partway(capture: &Capture, reason: &str, detached: bool) -> (bool, String) {
     let j = &capture.journal;
     let id = j.meta.id;
@@ -648,12 +647,12 @@ fn failed_partway(capture: &Capture, reason: &str, detached: bool) -> (bool, Str
         ),
     );
     if detached {
-        hold::failed_notice(&j.home, id, true);
+        hold::failed_notice(&j.home, id, true, true);
     }
     (
         true,
         format!(
-            "[saqta {id}] Saqta's automatic restore stopped partway after putting back some files this command discarded.\n  The user can finish it with saqta undo {id} --resume in their own terminal. Details: saqta show {id}\n"
+            "[saqta {id}] Saqta's automatic restore stopped partway and may have put back some of the files this command discarded.\n  The user can finish it with saqta undo {id} --resume in their own terminal. Details: saqta show {id}\n"
         ),
     )
 }

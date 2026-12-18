@@ -41,7 +41,5 @@ Independent copies can grow the store. Manual undo keeps its Git index
 conflict exception. Automatic restore and release require matching
 identities. Recovery covers process interruption.
 
-Amended by decision 0050: a restore that fails before changing any file
-removes `holds/ID` and the command ends as an ordinary one, with its own exit
-status. One that fails after changing files stays pending and exits 77;
-`saqta undo ID --resume` (or `--resume --force` over newer work) finishes it.
+Amended by 0050: a failed restore leaves no hold if no step began;
+otherwise it stays pending for `saqta undo ID --resume`.

@@ -332,6 +332,93 @@ fn restore_that_fails_before_changing_anything_leaves_no_hold() {
     assert!(home(&s).join("last-gc").exists());
 }
 
+/// A foreground restore that failed before changing anything: the agent had
+/// the message, so status lists the exit until the command is undone, and
+/// the session's next command prints no notice.
+#[test]
+fn a_foreground_restore_that_failed_before_is_listed_until_undone() {
+    let (s, p) = fixture("fail-hold-before-status");
+    drafts(&p);
+    let session = |text: &str, env: &[(&str, &str)]| {
+        let mut c = s.exec(&["--session", "agent", "-c", text]);
+        c.current_dir(&p);
+        for (key, value) in env {
+            c.env(key, value);
+        }
+        run(c)
+    };
+    let o = session("rm u1.txt u2.txt u3.txt", &[("SAQTA_TEST_HOLD_RACE", "1")]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).contains("could not put back 3 files"),
+        "{}",
+        err(&o)
+    );
+    let status = status_text(&s);
+    assert!(
+        status.contains(
+            "automatic restore could not finish: command 1 (run saqta undo 1 in your own terminal)"
+        ),
+        "{status}"
+    );
+    let o = session("true", &[]);
+    assert_success(&o);
+    assert_eq!(err(&o), "");
+    // The race left a newer u1.txt, so the undo needs --force.
+    assert_success(&saqta(&s, &["undo", "1", "--force"]));
+    assert_drafts(&p);
+    let status = status_text(&s);
+    assert!(!status.contains("saqta undo 1"), "{status}");
+}
+
+/// A real failure, no injection: the command deletes files in d2, then in
+/// d1, then makes d1 read-only. The restore runs newest effect first, so its
+/// first step fails in d1. Nothing changed, but the step began, so the
+/// restore stays pending and its messages don't claim files were put back.
+#[test]
+fn a_restore_whose_first_step_fails_says_it_may_have_put_back_files() {
+    let (s, p) = fixture("fail-hold-first-step");
+    if root_user(&p) {
+        return;
+    }
+    for (dir, name) in [("d1", "a.txt"), ("d1", "b.txt"), ("d2", "c.txt")] {
+        fs::create_dir_all(p.join(dir)).unwrap();
+        fs::write(p.join(dir).join(name), format!("{name} draft\n")).unwrap();
+    }
+    let o = exec_with(
+        &s,
+        &p,
+        "rm d2/c.txt; rm d1/a.txt d1/b.txt; chmod 500 d1",
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(err(&o).contains("may have put back"), "{}", err(&o));
+    assert!(!err(&o).contains("after putting back"), "{}", err(&o));
+    for name in ["d1/a.txt", "d1/b.txt", "d2/c.txt"] {
+        assert!(!p.join(name).exists(), "{name}");
+    }
+    let hold = home(&s).join("holds/1");
+    assert!(hold.join("plan").exists() && !hold.join("ready").exists());
+    let shown = show_text(&s, 1);
+    assert!(shown.contains("may have put back some files"), "{shown}");
+    assert!(!shown.contains("after changing files"), "{shown}");
+    let o = saqta(&s, &["dismiss", "1"]);
+    assert!(!o.status.success());
+    assert!(!err(&o).contains("after changing files"), "{}", err(&o));
+    assert_eq!(named_command(&o), ["undo", "1", "--resume"]);
+    let o = saqta(&s, &["undo", "1", "--resume"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(err(&o).contains("Permission denied"), "{}", err(&o));
+    chmod(&p.join("d1"), 0o700);
+    assert_success(&saqta(&s, &["undo", "1", "--resume"]));
+    for (dir, name) in [("d1", "a.txt"), ("d1", "b.txt"), ("d2", "c.txt")] {
+        assert_eq!(
+            fs::read_to_string(p.join(dir).join(name)).unwrap(),
+            format!("{name} draft\n")
+        );
+    }
+}
+
 fn partway(name: &str) -> (Sandbox, PathBuf) {
     let (s, p) = fixture(name);
     drafts(&p);

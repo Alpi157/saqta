@@ -1259,7 +1259,7 @@ static RESUMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAILED_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The refusal of dismiss or release while an automatic restore is pending.
-const PENDING: &str = "stopped partway after changing files. Run `saqta undo";
+const PENDING: &str = "stopped partway and may have put back some files. Run `saqta undo";
 
 /// Check 4's ledger: every file on disk at the start of an agent command or
 /// Saqta action, and the entries that a hand edit exempted.

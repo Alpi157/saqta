@@ -198,20 +198,35 @@ inspect them. The held versions are in `$SAQTA_HOME/holds/ID/`. A later
 `saqta undo ID` reverses the original command's remaining effects.
 
 When Saqta's own step fails, the command keeps its exit status: 77 only when
-Saqta stopped the command (R1) or changed files after it, never 125 once the
-command started (decision 0050).
+Saqta stopped the command (R1) or began restoring files after it, never 125
+once the command started (decision 0050).
 
-- If the automatic restore fails before changing any file, there is no hold.
-  The message names the files Saqta couldn't put back and says the person can
-  restore them with `saqta undo ID` in their own terminal. `saqta show ID`
-  gives the reason.
-- If it fails after changing files, the command exits 77 and the restore is
-  pending. `saqta undo ID --resume` finishes it. If that refuses over newer
-  work, `saqta undo ID --resume --force` moves the newer version to
-  `$SAQTA_HOME/holds/ID/restore/` and finishes. Dismiss and release name both
-  exits until then.
+- If the automatic restore fails before its first step begins, no file
+  changed and there is no hold. The message names the files Saqta couldn't put
+  back and says the person can restore them with `saqta undo ID` in their own
+  terminal. `saqta show ID` gives the reason, and `saqta status` lists it until
+  the command is undone.
+- If it fails once a step began, the command exits 77 and the restore is
+  pending. The failed step may have done part of its work, so the messages say
+  the restore may have put back some files. Dismiss and release refuse and
+  name `saqta undo ID --resume` and `saqta undo ID --resume --force`.
 - After a background job, the session's next command prints a one-time notice
-  naming the exit, and `saqta status` lists it.
+  naming the exit. A foreground agent already got the message, so it gets no
+  notice.
+
+Before it starts, `saqta undo ID --resume` of a pending automatic restore
+compares the paths of each effect it has not reversed yet, except the one it
+was reversing when it stopped, with the state the command left there. It
+compares only paths that no later effect of the command touches, at, above or
+below them. If one differs, it refuses, lists the paths and names
+`saqta undo ID --resume --force`. While it runs, a step that finds a new entry
+where it is about to put a version back refuses the same way. A path the
+command changed more than once is not compared: a newer version there is moved
+to `$SAQTA_HOME/holds/ID/restore/` without a refusal, and the end message names
+that folder. `--resume --force` skips the comparison and moves every newer
+version it meets to that folder. The resume of a manual undo compares nothing
+before it starts: it moves newer versions to its recovery folder in
+`$SAQTA_HOME/q/main/`, and refuses only in the step case above.
 - A change whose state Saqta can't read after the command is not held. The
   kept notice counts it and `saqta show ID` gives the reason.
 
