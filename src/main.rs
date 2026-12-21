@@ -24,6 +24,9 @@ mod sessions;
 mod supervisor;
 mod sys;
 
+/// This build's version, from Cargo.toml.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() {
     #[cfg(debug_assertions)]
     if std::env::args_os().nth(1).is_some_and(|s| s == "__harness") {
@@ -77,7 +80,7 @@ fn main() {
     }
     let cli = clap::Command::new("saqta")
         .about("Run coding agent commands under a seccomp supervisor")
-        .version(env!("CARGO_PKG_VERSION"))
+        .version(VERSION)
         .subcommand_required(true)
         .subcommand(
             clap::Command::new("doctor")

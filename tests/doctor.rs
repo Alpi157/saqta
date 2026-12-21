@@ -166,7 +166,10 @@ fn cli_help_describes_commands_and_arguments() {
     command.arg("--version");
     let o = run(command);
     assert_success(&o);
-    assert_eq!(o.stdout, b"saqta 0.1.0\n");
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!("saqta {}\n", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]

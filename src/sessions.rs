@@ -192,6 +192,7 @@ mod tests {
             place: None,
             supervisor_start: None,
             child_start: None,
+            saqta_version: None,
         }
     }
 

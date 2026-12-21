@@ -272,6 +272,10 @@ pub struct Meta {
     pub supervisor_start: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_start: Option<u64>,
+    /// The Saqta that ran the command. Records from before 0.1.0-alpha.1
+    /// have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saqta_version: Option<String>,
 }
 /// Who started a supervised command, and the command text to journal instead
 /// of the shell's argv. The wrapper passes it to the supervisor as one argument.
@@ -540,6 +544,7 @@ impl Journal {
             place: liveness::here().cloned(),
             supervisor_start: liveness::own_start(),
             child_start: None,
+            saqta_version: Some(crate::VERSION.into()),
         };
         // The session's list first: it may name a command without a meta,
         // never the other way round (docs/decisions/0042).
@@ -1593,6 +1598,9 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
             count("blocked"),
             count("not protected")
         );
+        if let Some(version) = &r.meta.saqta_version {
+            println!("ran under saqta {}", one_line(version, 60));
+        }
         if let Some(rule) = r.hold_rule {
             println!("automatic restore rule {rule:?}");
             if !r.hold_also.is_empty() {
