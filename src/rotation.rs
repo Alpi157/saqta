@@ -50,7 +50,8 @@ struct Marked {
     id: u64,
     meta: Meta,
     folder: PathBuf,
-    /// None while the command hasn't ended.
+    /// None while the command may still run. One whose supervisor died has no
+    /// `end`: its last recorded effect stands in (decision 0053).
     end_ns: Option<u64>,
 }
 
@@ -137,7 +138,8 @@ fn marked(home: &Path) -> Result<Vec<Marked>> {
         let end_ns = journal::read_json_optional::<journal::End>(&folder.join("end"))
             .ok()
             .flatten()
-            .map(|end| end.end_ns);
+            .map(|end| end.end_ns)
+            .or_else(|| journal::over_at(home, &folder, &meta));
         rows.push(Marked {
             id,
             end_ns,

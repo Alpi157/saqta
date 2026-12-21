@@ -324,7 +324,10 @@ fn snapshot_plan(
             path2: String::new(),
             quarantine: String::new(),
             flags: 0,
-            note: Detail::default(),
+            note: Detail {
+                pid_start: crate::liveness::own_start(),
+                ..Detail::default()
+            },
         };
         if present {
             e.quarantine = format!("version-{}", result.len() + 1);

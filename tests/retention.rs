@@ -564,6 +564,43 @@ fn temp_rotation_expires_only_copies_of_journaled_creations() {
         })
     );
 }
+/// F3: a command whose supervisor died takes part in rotation once none of
+/// its processes is left: its copies expire, and what it created counts.
+#[test]
+#[cfg(debug_assertions)]
+fn temp_rotation_includes_a_dead_command() {
+    let (s, p, temp) = temp_fixture("rotation-dead");
+    let t = temp.display();
+    assert_success(&script(&s, &p, &format!("echo one > {t}/one; true")));
+    let text = format!(
+        "exec >/dev/null 2>&1; rm {t}/one; echo two > {t}/two; sleep 0.05; echo later > {t}/later; echo up > up; i=0; while [ ! -e release ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.02; done"
+    );
+    let mut c = s.exec(&["-c", &text]);
+    c.current_dir(&p);
+    let running = Running::spawn(c, None);
+    wait_until(Duration::from_secs(5), || {
+        s.run_markers().len() == 1 && fs::metadata(p.join("up")).is_ok_and(|m| m.len() > 0)
+    });
+    signal(s.run_markers()[0], libc::SIGKILL);
+    assert!(!running.output().status.success());
+    fs::write(p.join("release"), b"").unwrap();
+    let log = fs::read_to_string(home(&s).join("cmd/2/effects.log")).unwrap();
+    wait_until(Duration::from_secs(5), || {
+        log.lines().all(|l| {
+            !Path::new("/proc")
+                .join(l.split('\t').nth(2).unwrap())
+                .exists()
+        })
+    });
+    // Saqta learns what the command left when it first reads the dead record.
+    assert_eq!(shown(&s, 2)["status"], "incomplete");
+    assert_eq!(kept_names(&s, 2), 1);
+    assert_success(&script(&s, &p, &format!("rm {t}/two")));
+    assert_success(&script(&s, &p, &format!("echo four > {t}/four")));
+    wait_swept(&s, 3);
+    assert_eq!(kept_names(&s, 2), 0, "the dead command's copy of `one`");
+    assert_eq!(kept_names(&s, 3), 0, "a copy of what the dead command made");
+}
 /// Rotation's expiry is labelled in show and undo and isn't a gap.
 #[test]
 #[cfg(debug_assertions)]

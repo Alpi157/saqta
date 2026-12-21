@@ -12,6 +12,7 @@ mod hold;
 mod hook;
 mod install;
 mod journal;
+mod liveness;
 mod output;
 mod paths;
 mod regenerable;

@@ -4,6 +4,7 @@ mod procfs;
 use crate::{
     classify::{self, GitDeletion, Indexes},
     journal::{self, Detail, Effect, Journal, State},
+    liveness,
     rules::{Breaker, Policy},
     sys,
 };
@@ -342,6 +343,9 @@ pub struct Capture {
     max_copy: u64,
     vm_unavailable: bool,
     tasks: TaskCache,
+    /// The task whose call is being handled, and its start time, read while
+    /// its notification was valid.
+    caller: Option<(u32, u64)>,
     page: usize,
     copied: HashMap<(u64, u64), (String, State)>,
     original_links: HashMap<(u64, u64), PathBuf>,
@@ -387,6 +391,7 @@ impl Capture {
                 eligible: None,
                 task: None,
             },
+            caller: None,
             copied: HashMap::new(),
             original_links: HashMap::new(),
             created: BTreeSet::new(),
@@ -511,6 +516,7 @@ impl Capture {
                 before: kept.before,
                 kept: kept.kept,
                 message: kept.message,
+                pid_start: liveness::own_start(),
                 ..Detail::default()
             },
         };
@@ -540,7 +546,15 @@ impl Capture {
         }
     }
 
+    /// The start time of the notifying task, when it was read for this call.
+    fn caller_start(&self, pid: u32) -> Option<u64> {
+        self.caller
+            .filter(|(caller, _)| *caller == pid)
+            .map(|(_, start)| start)
+    }
+
     pub fn handle(&mut self, listener: i32, n: &sys::Notification) -> bool {
+        self.caller = None;
         self.complete(n.pid);
         self.observe_pending();
         if self.tripped() {
@@ -763,12 +777,14 @@ impl Capture {
         };
         let first = target(call.dir, p, call.follow);
         let second = p2.map(|p| target(call.dir2, p, false));
+        let start = task.start;
         task.root = resolver.root;
         task.cwd = resolver.base.filter(|base| base.dir == libc::AT_FDCWD);
         self.tasks.put(task);
         if !sys::valid(listener, n.id) {
             return Ok(None);
         }
+        self.caller = Some((n.pid, start));
         Ok(Some(CallTargets {
             call,
             first,
@@ -823,6 +839,7 @@ impl Capture {
                         p.state()
                     }
                 }),
+                pid_start: self.caller_start(n.pid),
                 ..Detail::default()
             },
         }
@@ -864,6 +881,7 @@ impl Capture {
             note: Detail {
                 lookup_failed: true,
                 message: message.into(),
+                pid_start: self.caller_start(n.pid),
                 ..Detail::default()
             },
         }

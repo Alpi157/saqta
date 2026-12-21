@@ -12,8 +12,8 @@ oldest commands until retained commands and versions fit five decimal GB. CLI
 options override the last two limits. Count logical bytes once per inode across
 `cmd/` and `q/`.
 
-Protect the newest three command ids, live commands, incomplete journals and
-partial undos. Take the same command lock as undo, then check protection again.
+Protect the newest three command ids, live commands, incomplete journals that
+may still run (decision 0053) and partial undos. Take the same command lock as undo, then check protection again.
 One lock serializes collectors. An unfinished restore keeps only the commands
 it can read, including older undo folders that hold shared inode handles; when
 Saqta can't tell which, it defers the whole store and says why (decision 0051).

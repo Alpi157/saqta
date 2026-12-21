@@ -11,6 +11,7 @@ use crate::{
     classify::Birth,
     hook::{log, normalize},
     journal::{self, Detail, Effect, Journal, Origin, State},
+    liveness::start_time,
     sys,
 };
 use anyhow::{Context, Result};
@@ -785,22 +786,6 @@ pub fn answered(call: &Call) -> bool {
         .agent_transcript
         .as_deref()
         .is_some_and(|t| result_since(Path::new(t), call.agent_offset.unwrap_or(0), id, false))
-}
-
-/// The starttime of a process: field 22 of /proc/<pid>/stat, read after the
-/// last `)` because the command name can hold anything.
-pub fn start_time(pid: i32) -> io::Result<u64> {
-    let stat = fs::read(format!("/proc/{pid}/stat"))?;
-    let close = stat
-        .iter()
-        .rposition(|&b| b == b')')
-        .ok_or_else(|| io::Error::other("malformed stat"))?;
-    let rest = std::str::from_utf8(&stat[close + 1..]).map_err(io::Error::other)?;
-    // Field 3 (state) is the first after `)`, so field 22 is the 20th.
-    rest.split_ascii_whitespace()
-        .nth(19)
-        .and_then(|f| f.parse().ok())
-        .ok_or_else(|| io::Error::other("malformed stat"))
 }
 
 /// True only when Claude Code's process is provably gone: its stat is missing

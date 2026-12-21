@@ -1,5 +1,8 @@
 //! S writes plain files. Only the CLI opens SQLite, which is a rebuildable index.
-use crate::{paths, sys};
+use crate::{
+    liveness::{self, Life, Place},
+    paths, sys,
+};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -261,6 +264,14 @@ pub struct Meta {
     /// The file Claude Code's invocation tail writes the final cwd to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd_file: Option<String>,
+    /// With the start times: what proves that a process with a recorded pid
+    /// is still the recorded one (decision 0053). Older records have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_start: Option<u64>,
 }
 /// Who started a supervised command, and the command text to journal instead
 /// of the shell's argv. The wrapper passes it to the supervisor as one argument.
@@ -299,6 +310,9 @@ pub struct Detail {
     pub regenerable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_created: bool,
+    /// Start time of the process that recorded the effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Effect {
@@ -523,6 +537,9 @@ impl Journal {
             tool_use_id: origin.tool_use_id,
             agent_id: origin.agent_id,
             cwd_file: origin.cwd_file,
+            place: liveness::here().cloned(),
+            supervisor_start: liveness::own_start(),
+            child_start: None,
         };
         // The session's list first: it may name a command without a meta,
         // never the other way round (docs/decisions/0042).
@@ -617,8 +634,13 @@ impl Journal {
             let _ = file.write_at(&bytes, 0);
         }
     }
+    /// Called while `pid` is this process's unreaped child.
     pub fn child(&mut self, pid: i32) -> io::Result<()> {
         self.meta.child = pid;
+        self.meta.child_start = liveness::start_time(pid).ok();
+        if let Some(start) = self.meta.child_start {
+            json_write(&self.folder.join(CHILD_START), &start)?;
+        }
         json_write(&self.folder.join("child"), &pid)
     }
     pub fn next_seq(&self) -> u64 {
@@ -803,6 +825,9 @@ fn write_once(file: &File, bytes: &[u8]) -> io::Result<()> {
 pub struct Record {
     pub meta: Meta,
     pub status: String,
+    /// For a command without `end`: whether it may still run.
+    #[serde(skip)]
+    pub life: Life,
     pub exit_status: Option<i32>,
     pub end_ns: Option<u64>,
     pub undone: bool,
@@ -835,9 +860,64 @@ pub struct Record {
     #[serde(skip)]
     pub outcomes: BTreeMap<u64, bool>,
 }
-pub fn running(home: &Path, m: &Meta) -> bool {
-    home.join("run").join(m.supervisor.to_string()).exists() && process_live(m.supervisor)
+fn marker(home: &Path, m: &Meta) -> PathBuf {
+    home.join("run").join(m.supervisor.to_string())
 }
+/// Remove the run marker of a supervisor that died. Markers are named by pid
+/// alone: one whose pid is taken can belong to another command, and a pid
+/// from another namespace can't be looked up, so both stay.
+pub fn drop_stale_marker(home: &Path, m: &Meta) {
+    let marker = marker(home, m);
+    if marker.exists() && !liveness::elsewhere(m) && liveness::gone(m.supervisor, None) {
+        let _ = fs::remove_file(marker);
+    }
+}
+/// The command's supervisor is alive: its run marker is there, and the
+/// process with its pid is that supervisor.
+pub fn running(home: &Path, m: &Meta) -> bool {
+    marker(home, m).exists() && liveness::supervisor_may_run(m)
+}
+/// True for a command that has no `end` and can no longer run (decision
+/// 0053), so it never gets one. gc and temp rotation may collect it.
+pub fn over(folder: &Path, meta: &Meta) -> bool {
+    // Claude Code's open file calls have their own sweep (claude/calls.rs).
+    if folder.join("end").exists() || folder.join("claude-call.json").exists() {
+        return false;
+    }
+    // Codex applies a patch after the hook that recorded it has exited.
+    if folder.join("hook-reference").exists() {
+        return liveness::earlier_boot(meta);
+    }
+    let mut meta = meta.clone();
+    if read_child(folder, &mut meta).is_err() {
+        return false;
+    }
+    acknowledged_effects(folder).is_ok_and(|log| liveness::life(&meta, &log.effects) == Life::Over)
+}
+/// When a command that is `over` stopped, as far as its record shows: its
+/// last effect, or its start. Settles its effect log and post-states first,
+/// as log and show do.
+pub fn over_at(home: &Path, folder: &Path, meta: &Meta) -> Option<u64> {
+    if !over(folder, meta) {
+        return None;
+    }
+    let record = refresh(home, meta.id).ok()?;
+    Some(
+        record
+            .effects
+            .last()
+            .map_or(record.meta.start_ns, |e| e.time_ns),
+    )
+}
+fn read_child(folder: &Path, meta: &mut Meta) -> io::Result<()> {
+    if let Some(child) = read_json_optional(&folder.join("child"))? {
+        meta.child = child;
+    }
+    meta.child_start = read_json_optional(&folder.join(CHILD_START))?;
+    Ok(())
+}
+/// In a command folder: the start time of the process in `child`.
+const CHILD_START: &str = "child-start";
 pub fn process_live(pid: i32) -> bool {
     if !sys::alive(pid) {
         return false;
@@ -963,28 +1043,57 @@ pub fn read_effects(folder: &Path) -> Result<Vec<Effect>> {
     complete_pins(folder, &mut effects)?;
     Ok(effects)
 }
+/// `read_effects` for gc: a command that is `over` can have stopped in the
+/// middle of its last line, which then never took effect (decision 0012).
+pub fn settled_effects(folder: &Path) -> Result<Vec<Effect>> {
+    if folder.join("end").exists() || folder.join("error").exists() {
+        return read_effects(folder);
+    }
+    let mut effects = acknowledged_effects(folder)?.effects;
+    complete_pins(folder, &mut effects)?;
+    Ok(effects)
+}
+/// The complete lines of an effect log, and what follows the last one.
+struct Acknowledged {
+    effects: Vec<Effect>,
+    cut: usize,
+    tail: Vec<u8>,
+}
+fn acknowledged_effects(folder: &Path) -> Result<Acknowledged> {
+    let log = folder.join("effects.log");
+    let text = match fs::read_to_string(&log) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let cut = text.rfind('\n').map_or(0, |i| i + 1);
+    let effects = text[..cut]
+        .lines()
+        .map(|line| Effect::parse(line, &log))
+        .collect::<Result<_>>()?;
+    Ok(Acknowledged {
+        effects,
+        cut,
+        tail: text.as_bytes()[cut..].to_vec(),
+    })
+}
 #[derive(Serialize, Deserialize)]
 struct TailRecovery {
     cut: usize,
     tail: Vec<u8>,
     note: String,
 }
-fn recover_unacknowledged_tail(folder: &Path) -> Result<Vec<Effect>> {
-    let text = fs::read_to_string(folder.join("effects.log"))?;
-    if text.ends_with('\n') {
+fn recover_unacknowledged_tail(folder: &Path, meta: &Meta) -> Result<Vec<Effect>> {
+    let Acknowledged { effects, cut, tail } = acknowledged_effects(folder)?;
+    if tail.is_empty() {
         bail!("damaged complete effects.log in {}", folder.display());
     }
-    let cut = text.rfind('\n').map_or(0, |i| i + 1);
-    let effects = text[..cut]
-        .lines()
-        .map(|line| Effect::parse(line, &folder.join("effects.log")))
-        .collect::<Result<Vec<_>>>()?;
-    if effects.iter().any(|e| process_live(e.pid as i32)) {
+    if liveness::life(meta, &effects) == Life::MayRun {
         bail!("partial effects.log still has live command processes");
     }
     let recovery = TailRecovery {
         cut,
-        tail: text.as_bytes()[cut..].to_vec(),
+        tail,
         note: format!(
             "recovered complete effect prefix; unacknowledged tail retained in {}",
             display(&folder.join("effects.log"))
@@ -1003,19 +1112,12 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
             "command not found"
         })
     })?;
-    if let Some(child) = read_json_optional(&folder.join("child"))? {
-        meta.child = child;
-    }
+    read_child(&folder, &mut meta)?;
+    let ended = folder.join("end").exists();
     let mut effects = match read_raw_effects(&folder) {
         Ok(effects) => effects,
-        Err(_)
-            if !folder.join("end").exists()
-                && !folder.join("error").exists()
-                && meta.child > 0
-                && !running(home, &meta)
-                && !process_live(meta.child) =>
-        {
-            recover_unacknowledged_tail(&folder)?
+        Err(_) if !ended && !folder.join("error").exists() && meta.child > 0 => {
+            recover_unacknowledged_tail(&folder, &meta)?
         }
         Err(e) => return Err(e),
     };
@@ -1033,10 +1135,14 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         }
     }
     let end: Option<End> = read_json_optional(&folder.join("end"))?;
-    let active = running(home, &meta);
+    let life = if end.is_some() {
+        Life::Over
+    } else {
+        liveness::life(&meta, &effects)
+    };
     let status = if end.is_some() {
         "finished"
-    } else if active {
+    } else if running(home, &meta) {
         "running"
     } else if folder.join("claude-call.json").exists() {
         // A Claude Code file-tool call that could still write.
@@ -1067,6 +1173,7 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
     Ok(Record {
         meta,
         status,
+        life,
         end_ns: end.as_ref().map(|e| e.end_ns),
         exit_status: end.map(|e| {
             if libc::WIFEXITED(e.status) {
@@ -1137,8 +1244,7 @@ fn database(home: &Path) -> Result<Connection> {
 fn recover_posts(folder: &Path, r: &Record) -> Result<()> {
     if r.status != "incomplete"
         || folder.join("recovered-post.json").exists()
-        || process_live(r.meta.child)
-        || r.effects.iter().any(|e| process_live(e.pid as i32))
+        || r.life == Life::MayRun
     {
         return Ok(());
     }
@@ -1215,9 +1321,7 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
 pub fn refresh(home: &Path, id: u64) -> Result<Record> {
     prepare(home)?;
     let record = load(home, id)?;
-    if !running(home, &record.meta) {
-        let _ = fs::remove_file(home.join("run").join(record.meta.supervisor.to_string()));
-    }
+    drop_stale_marker(home, &record.meta);
     recover_posts(&home.join("cmd").join(id.to_string()), &record)?;
     Ok(record)
 }
