@@ -657,7 +657,11 @@ fn uninstall_refuses_ambiguity() {
     let registry = fs::read(c.home.join("claude-installs.json")).unwrap();
     let o = c.uninstall();
     assert!(!o.status.success());
-    assert!(stderr(&o).contains("changed ambiguously"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).ends_with("Fix that file by hand, then run this command again.\n"),
+        "{}",
+        stderr(&o)
+    );
     assert_eq!(fs::read(c.settings()).unwrap(), bytes);
     assert_eq!(
         fs::read(c.project.join(".git/info/exclude")).unwrap(),

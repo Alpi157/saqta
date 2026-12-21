@@ -1,7 +1,7 @@
 //! Project-local Codex installation and inspection.
 use crate::{
     hook,
-    install::{self, CODEX, Change, Install, Out},
+    install::{self, CODEX, Change, Install, Out, Part},
     journal, paths,
 };
 use anyhow::{Context, Result, bail};
@@ -80,7 +80,7 @@ fn config_edit(bytes: &[u8], home: &Path, remove: bool) -> Result<Vec<u8>> {
 pub fn remove(home: &Path, key: &str, out: &mut Out) -> Result<()> {
     let mut rows = install::read(home, &CODEX)?;
     let plan = install::plan_removal(&rows, key, |c, current, cmd| {
-        remove_owned(c, current, cmd, home).map(Some)
+        remove_owned(c, current, cmd, home)
     })?;
     match plan {
         Some(plan) => install::remove(home, &CODEX, &mut rows, plan, out),
@@ -179,21 +179,44 @@ pub fn status() -> Result<i32> {
     journal::log(5, false)
 }
 
-// Undo the exact changed span when surrounding bytes have been edited. Refuse an
-// ambiguous match rather than discard newer settings. JSON removal is structural.
-fn remove_owned(c: &Change, current: &[u8], cmd: &str, home: &Path) -> Result<Vec<u8>> {
+// Undo the exact changed span when surrounding bytes have been edited. Without
+// one such span, take out the entries themselves. A file that holds none stays.
+fn remove_owned(c: &Change, current: &[u8], cmd: &str, home: &Path) -> Result<Part> {
+    let hooks = c.path.ends_with("hooks.json");
+    if !hooks && !c.path.ends_with("config.toml") {
+        return install::remove_lines(c, current);
+    }
     if let Some(out) = install::remove_span(c, current) {
-        return Ok(out);
+        return Ok(Part::Restore(out));
     }
-    let old = c.before.as_deref().unwrap_or_default();
-    if c.path.ends_with("hooks.json") {
-        return remove_hooks(current, cmd, old);
-    }
-    if c.path.ends_with("config.toml") {
-        // toml_edit retains user comments and formatting for the other values.
-        return config_edit(current, home, true);
-    }
-    Err(install::ambiguous(&c.path))
+    let left = if hooks {
+        remove_hooks(current, cmd, c.before.as_deref().unwrap_or_default())
+    } else {
+        remove_root(current, home)
+    };
+    let left = left.map_err(|e| {
+        // A TOML error goes on for lines, with a picture of the place.
+        let reason = e.to_string();
+        let reason = reason.lines().next().unwrap_or("it can't be parsed");
+        install::fix_by_hand(format_args!("{}: {reason}", c.path))
+    })?;
+    Ok(if left == current {
+        Part::Clean
+    } else {
+        Part::Restore(left)
+    })
+}
+fn remove_root(bytes: &[u8], home: &Path) -> Result<Vec<u8>> {
+    // toml_edit retains user comments and formatting for the other values.
+    let left = config_edit(bytes, home, true)?;
+    let doc = std::str::from_utf8(bytes)?.parse::<toml_edit::DocumentMut>()?;
+    let there = doc
+        .get("sandbox_workspace_write")
+        .and_then(|t| t.get("writable_roots"))
+        .and_then(toml_edit::Item::as_array)
+        .is_some_and(|roots| roots.iter().any(|r| r.as_str() == home.to_str()));
+    // Without our root, the edit would still add an empty list.
+    Ok(if there { left } else { bytes.to_vec() })
 }
 fn json_end(bytes: &[u8], start: usize) -> Result<usize> {
     let mut stream =
@@ -230,6 +253,9 @@ fn members(bytes: &[u8], start: usize) -> Result<Vec<(String, usize, usize)>> {
     Ok(result)
 }
 fn remove_hooks(bytes: &[u8], cmd: &str, original: &[u8]) -> Result<Vec<u8>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
     let _: Value = serde_json::from_slice(bytes)?;
     let before: Value = if original.is_empty() {
         json!({})
@@ -239,11 +265,12 @@ fn remove_hooks(bytes: &[u8], cmd: &str, original: &[u8]) -> Result<Vec<u8>> {
     let mut out = bytes.to_vec();
     loop {
         let bytes = &out;
-        let hooks = members(bytes, skip(bytes, 0))?
+        let Some((_, hooks, _)) = members(bytes, skip(bytes, 0))?
             .into_iter()
             .find(|(k, _, _)| k == "hooks")
-            .context("missing hooks")?
-            .1;
+        else {
+            break;
+        };
         let mut remove = None;
         'events: for (event, start, _) in members(bytes, hooks)? {
             if !matches!(event.as_str(), "PreToolUse" | "PostToolUse") {

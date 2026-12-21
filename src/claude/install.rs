@@ -1,7 +1,7 @@
 //! Setting up Claude Code in a project, removing it, status and doctor checks.
 use crate::{
     hook,
-    install::{self, CLAUDE, Change, Install, Out, Removal},
+    install::{self, CLAUDE, Change, Install, Out, Part, Removal},
     journal, paths,
 };
 use anyhow::{Context, Result, bail};
@@ -230,6 +230,10 @@ fn settings_edit(
 /// takes the shared prefix script.
 pub fn remove(home: &Path, key: &str, out: &mut Out) -> Result<()> {
     let mut rows = install::read(home, &CLAUDE)?;
+    let binary = rows.iter().find(|r| r.project == key);
+    if let Some(binary) = binary.map(|r| r.command.clone()) {
+        adopt(home, &journal::path(key)?, &mut rows, &binary)?;
+    }
     let Some(plan) = plan_removal(home, &rows, key)? else {
         install::nothing_installed(key, out);
         return Ok(());
@@ -256,7 +260,8 @@ fn plan_removal(home: &Path, rows: &[Install], key: &str) -> Result<Option<Remov
 
 /// Set up Claude Code, or repair a setup that isn't what this Saqta writes.
 /// Settings are never upgraded in place: uninstall's exact-byte guarantee
-/// depends on the recorded bytes, so a repair removes and installs again.
+/// depends on the recorded bytes, so a repair removes and installs again. A
+/// project that holds Saqta's entries without a receipt gets one first.
 pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
     let key = journal::display(project);
     let mut rows = install::read(home, &CLAUDE)?;
@@ -265,12 +270,11 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
     let script_text = utf8(&script_path(home), "SAQTA_HOME")?.to_owned();
     let claude = project.join(".claude");
     let settings = project.join(SETTINGS);
+    // Every refusal, uninstall's first, comes before anything is written.
+    let adopted = adopt(home, project, &mut rows, &binary_text)?;
     let configured = rows.iter().any(|r| r.project == key);
-    // Every refusal, uninstall's first, comes before a repair removes anything.
     let repair = if configured && outdated(home, project, &binary)? {
         plan_removal(home, &rows, &key)?
-            .map(Removal::refuse_gone)
-            .transpose()?
     } else {
         None
     };
@@ -278,10 +282,19 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
     refuse_foreign_prefix(project, &script_text)?;
     let rules = deny_rules(&fs::canonicalize(home)?)?;
     let reinstall = !configured || repair.is_some();
-    if let Some(plan) = repair {
+    if adopted {
+        install::save(home, &CLAUDE, &rows)?;
         out.line(format_args!(
-            "Repairing {key}: its Claude Code settings are from another saqta binary or an older version"
+            "{key} already held Saqta's settings, as a moved or copied project does; they are recorded now"
         ));
+    }
+    if let Some(plan) = repair {
+        let reason = if install::missing(&settings) {
+            "its Claude Code settings file is gone"
+        } else {
+            "its Claude Code settings are from another saqta binary or an older version"
+        };
+        out.line(format_args!("Repairing {key}: {reason}"));
         // The prefix script stays: a running Claude Code uses it meanwhile.
         install::remove(home, &CLAUDE, &mut rows, plan, out)?;
     }
@@ -290,7 +303,12 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
         out.line(format_args!("Wrote {}", journal::display(&script)));
     }
     if !reinstall {
-        out.line(format_args!("Already configured {key}"));
+        let state = if adopted {
+            "Recorded project"
+        } else {
+            "Already configured"
+        };
+        out.line(format_args!("{state} {key}"));
         next_steps(out);
         return Ok(());
     }
@@ -343,114 +361,216 @@ fn next_steps(out: &mut Out) {
 }
 
 /// Remove only what init provably added to a file that changed since.
-fn remove_owned(c: &Change, current: &[u8], binary: &str, script: &str) -> Result<Option<Vec<u8>>> {
+fn remove_owned(c: &Change, current: &[u8], binary: &str, script: &str) -> Result<Part> {
     if !c.path.ends_with(SETTINGS) {
-        return install::remove_span(c, current)
-            .map(Some)
-            .ok_or_else(|| install::ambiguous(&c.path));
+        return install::remove_lines(c, current);
     }
     let path = journal::path(&c.path)?;
     let before = parse(c.before.as_deref().unwrap_or_default(), &path)?;
     let after = parse(&c.after, &path)?;
-    let Ok(mut v) = parse(current, &path) else {
-        return Err(install::ambiguous(&c.path));
+    let rules: Vec<Value> = deny_list(&after)
+        .filter(|r| !deny_list(&before).any(|b| b == *r))
+        .cloned()
+        .collect();
+    let mut v = parse(current, &path).map_err(install::fix_by_hand)?;
+    let ours = Ours {
+        binary,
+        script,
+        rules: &rules,
     };
-    remove_settings(&mut v, &before, &after, binary, script)
-        .ok_or_else(|| install::ambiguous(&c.path))?;
-    if c.before.is_none() && v.as_object().is_some_and(Map::is_empty) {
-        return Ok(None);
+    if !ours.take_out(&mut v, &before, &path)? {
+        return Ok(Part::Clean);
     }
-    let mut out = serde_json::to_vec_pretty(&v)?;
-    out.push(b'\n');
-    Ok(Some(out))
+    left(&v, c.before.is_none())
 }
 
-/// Remove the env key if it still holds our script, our hook entries and the
-/// deny rules init added. None when a container has an unexpected type.
-fn remove_settings(
-    v: &mut Value,
-    before: &Value,
-    after: &Value,
-    binary: &str,
-    script: &str,
-) -> Option<()> {
-    let root = v.as_object_mut()?;
-    if before["env"].get(PREFIX).is_none() {
-        edit(root, before, "env", |env| {
-            let env = env.as_object_mut()?;
-            if env.get(PREFIX).and_then(Value::as_str) == Some(script) {
+/// What stays of the settings. A file init created goes when that is nothing.
+fn left(v: &Value, created: bool) -> Result<Part> {
+    if created && v.as_object().is_some_and(Map::is_empty) {
+        return Ok(Part::Delete);
+    }
+    let mut out = serde_json::to_vec_pretty(v)?;
+    out.push(b'\n');
+    Ok(Part::Restore(out))
+}
+
+/// Make the project's receipt cover every entry of Saqta's. A moved or copied
+/// project has them without a receipt, and an older Saqta then recorded them as
+/// the person's. Returns whether there were any. Only `rows` changes here.
+fn adopt(home: &Path, project: &Path, rows: &mut Vec<Install>, binary: &str) -> Result<bool> {
+    if install::missing(project) {
+        return Ok(false);
+    }
+    let (key, settings) = (journal::display(project), project.join(SETTINGS));
+    let path = journal::display(&settings);
+    let row = rows.iter().position(|r| r.project == key);
+    let change = row.and_then(|i| rows[i].changes.iter().position(|c| c.path == path));
+    // What the receipt calls the person's, or without one all there is.
+    let bytes = match (row, change) {
+        (Some(i), Some(j)) => rows[i].changes[j].before.clone().unwrap_or_default(),
+        _ => install::read_or_empty(&settings)?,
+    };
+    let before = match without_ours(home, &settings, &bytes, binary)? {
+        Part::Restore(before) => Some(before),
+        Part::Delete => None,
+        Part::Clean | Part::Gone => return Ok(false),
+    };
+    let line = install::adopt_line(project, SETTINGS, rows)?;
+    let i = row.unwrap_or_else(|| {
+        rows.push(Install {
+            project: key,
+            changes: Vec::new(),
+            command: binary.to_owned(),
+        });
+        rows.len() - 1
+    });
+    match change {
+        Some(j) => rows[i].changes[j].before = before,
+        None => rows[i].changes.push(Change {
+            path,
+            before,
+            after: bytes,
+        }),
+    }
+    rows[i].changes.extend(line);
+    Ok(true)
+}
+
+/// The settings without Saqta's entries, for a file that has no receipt. The
+/// general deny rules could be the person's own. They count as Saqta's only
+/// beside an entry that nobody else writes: the prefix, a hook, or the rule
+/// that names this store.
+fn without_ours(home: &Path, path: &Path, bytes: &[u8], binary: &str) -> Result<Part> {
+    let mut v = parse(bytes, path).map_err(install::fix_by_hand)?;
+    let (home, script) = (fs::canonicalize(home)?, script_path(home));
+    let nothing = json!({});
+    let mut ours = Ours {
+        binary,
+        script: utf8(&script, "SAQTA_HOME")?,
+        rules: &[json!(absolute_rule(&home, true)?)],
+    };
+    if !ours.take_out(&mut v, &nothing, path)? {
+        return Ok(Part::Clean);
+    }
+    let rules: Vec<Value> = deny_rules(&home)?.into_iter().map(Value::from).collect();
+    ours.rules = &rules;
+    ours.take_out(&mut v, &nothing, path)?;
+    left(&v, true)
+}
+
+fn deny_list(settings: &Value) -> impl Iterator<Item = &Value> {
+    let deny = settings["permissions"]["deny"].as_array();
+    deny.into_iter().flatten()
+}
+
+/// Which entries in a settings file are Saqta's.
+struct Ours<'a> {
+    binary: &'a str,
+    script: &'a str,
+    rules: &'a [Value],
+}
+impl Ours<'_> {
+    /// An exec-form entry that runs `saqta hook claude`, wherever that saqta
+    /// is: a moved project may name an older one.
+    fn is_hook(&self, entry: &Value) -> bool {
+        let Some(command) = entry["command"].as_str() else {
+            return false;
+        };
+        let name = Path::new(command).file_name().unwrap_or_default();
+        // saqta-VERSION-TARGET is the name of a downloaded release file.
+        let saqta = name == "saqta" || name.as_bytes().starts_with(b"saqta-");
+        entry["args"] == json!(["hook", "claude"]) && (saqta || command == self.binary)
+    }
+
+    /// Take Saqta's entries out of `v`, and what that empties unless `before`
+    /// had it. Returns whether there were any. Fails when a container has a
+    /// type that init never leaves.
+    fn take_out(&self, v: &mut Value, before: &Value, path: &Path) -> Result<bool> {
+        self.take_out_each(v, before)
+            .map_err(|e| install::fix_by_hand(format_args!("{}: {e}", journal::display(path))))
+    }
+
+    fn take_out_each(&self, v: &mut Value, before: &Value) -> Result<bool> {
+        let root = v.as_object_mut().context("it must hold a JSON object")?;
+        let env = edit(root, before, "env", |env| {
+            let ours = env.get(PREFIX).and_then(Value::as_str) == Some(self.script);
+            if ours {
                 env.remove(PREFIX);
             }
-            Some(())
+            Ok(ours)
         })?;
-    }
-    let entry = json!({"type":"command","command":binary,"args":["hook","claude"]});
-    edit(root, before, "hooks", |hooks| {
-        let hooks = hooks.as_object_mut()?;
-        for (event, _) in groups(binary) {
-            if before["hooks"][event].as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|g| g["hooks"].as_array().is_some_and(|h| h.contains(&entry)))
-            }) {
-                continue;
-            }
-            let Some(list) = hooks.get_mut(event) else {
-                continue;
-            };
-            let list = list.as_array_mut()?;
-            for group in list.iter_mut() {
-                let inner = group.get_mut("hooks").and_then(Value::as_array_mut);
-                if let Some(inner) = inner {
-                    inner.retain(|h| h != &entry);
+        let hooks = edit(root, before, "hooks", |hooks| {
+            for (event, _) in groups("") {
+                if hooks.get(event).is_some_and(|l| !l.is_array()) {
+                    bail!("hooks.{event} must be an array");
                 }
             }
-            list.retain(|g| !g["hooks"].as_array().is_some_and(Vec::is_empty));
-            if list.is_empty() && before["hooks"].get(event).is_none() {
-                hooks.remove(event);
-            }
-        }
-        Some(())
-    })?;
-    let added: Vec<&Value> = after["permissions"]["deny"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            !before["permissions"]["deny"]
-                .as_array()
-                .is_some_and(|a| a.contains(r))
-        })
-        .collect();
-    edit(root, before, "permissions", |permissions| {
-        let permissions = permissions.as_object_mut()?;
-        if let Some(deny) = permissions.get_mut("deny") {
-            deny.as_array_mut()?.retain(|r| !added.contains(&r));
-            if deny.as_array().is_some_and(Vec::is_empty)
-                && before["permissions"].get("deny").is_none()
-            {
+            let mut any = false;
+            hooks.retain(|event, list| {
+                let Some(list) = list.as_array_mut() else {
+                    return true;
+                };
+                let ours = self.take_hooks(list);
+                any |= ours;
+                !(ours && list.is_empty() && before["hooks"].get(event).is_none())
+            });
+            Ok(any)
+        })?;
+        let rules = edit(root, before, "permissions", |permissions| {
+            let Some(deny) = permissions.get_mut("deny") else {
+                return Ok(false);
+            };
+            let deny = deny
+                .as_array_mut()
+                .context("permissions.deny must be an array")?;
+            let all = deny.len();
+            deny.retain(|r| !self.rules.contains(r));
+            let ours = deny.len() < all;
+            if ours && deny.is_empty() && before["permissions"].get("deny").is_none() {
                 permissions.remove("deny");
             }
-        }
-        Some(())
-    })
+            Ok(ours)
+        })?;
+        Ok(env || hooks || rules)
+    }
+
+    /// Take Saqta's entries out of one event's groups, and the groups that
+    /// this empties.
+    fn take_hooks(&self, groups: &mut Vec<Value>) -> bool {
+        let mut any = false;
+        groups.retain_mut(|group| {
+            let Some(entries) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let all = entries.len();
+            entries.retain(|e| !self.is_hook(e));
+            let ours = entries.len() < all;
+            any |= ours;
+            !(ours && entries.is_empty())
+        });
+        any
+    }
 }
 
-/// Apply `change` to `root[key]` when present, then drop it if it became an
-/// empty object that did not exist before install.
+/// Apply `change` to the object `root[key]` when present. When it took
+/// something out and left nothing, the object goes too, unless `before` had it.
 fn edit(
     root: &mut Map<String, Value>,
     before: &Value,
     key: &str,
-    change: impl FnOnce(&mut Value) -> Option<()>,
-) -> Option<()> {
+    change: impl FnOnce(&mut Map<String, Value>) -> Result<bool>,
+) -> Result<bool> {
     let Some(value) = root.get_mut(key) else {
-        return Some(());
+        return Ok(false);
     };
-    change(value)?;
-    if value.as_object().is_some_and(Map::is_empty) && before.get(key).is_none() {
+    let object = value
+        .as_object_mut()
+        .with_context(|| format!("{key} must be an object"))?;
+    let ours = change(object)?;
+    if ours && object.is_empty() && before.get(key).is_none() {
         root.remove(key);
     }
-    Some(())
+    Ok(ours)
 }
 
 /// What init wrote, as found now. Used by status and doctor.

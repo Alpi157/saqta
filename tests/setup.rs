@@ -36,6 +36,35 @@ impl Setup {
         assert_success(&run(git));
         p
     }
+    /// A repository with one commit, so it can be cloned.
+    fn repository(&self, name: &str) -> PathBuf {
+        let p = self.project(name);
+        fs::write(p.join("README"), "shop\n").unwrap();
+        for args in [
+            &["add", "README"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "first",
+            ],
+        ] {
+            let mut git = self.s.command("git");
+            git.arg("--no-optional-locks").args(args).current_dir(&p);
+            assert_success(&run(git));
+        }
+        p
+    }
+    fn clone_to(&self, source: &Path, p: &Path) {
+        let mut git = self.s.command("git");
+        git.args(["--no-optional-locks", "clone", "-q"])
+            .arg(source)
+            .arg(p);
+        assert_success(&run(git));
+    }
     fn saqta(&self, project: &Path, args: &[&str]) -> Output {
         self.saqta_at(Path::new(BIN), project, args)
     }
@@ -71,6 +100,34 @@ impl Setup {
 }
 fn settings(p: &Path) -> PathBuf {
     p.join(".claude/settings.local.json")
+}
+fn exclude(p: &Path) -> PathBuf {
+    p.join(".git/info/exclude")
+}
+const LINE: &str = ".claude/settings.local.json";
+/// How many times info/exclude holds Saqta's line.
+fn excluded(p: &Path) -> usize {
+    let text = fs::read_to_string(exclude(p)).unwrap();
+    text.lines().filter(|l| *l == LINE).count()
+}
+fn read_settings(p: &Path) -> Value {
+    serde_json::from_slice(&fs::read(settings(p)).unwrap()).unwrap()
+}
+/// The refusal for settings that end in a comment line.
+fn invalid_json(p: &Path, bytes: &[u8]) -> String {
+    format!(
+        "{}: trailing characters at line {} column 1. Fix that file by hand, then run this command again.",
+        settings(p).display(),
+        bytes.iter().filter(|b| **b == b'\n').count()
+    )
+}
+fn assert_line(o: &Output, line: &str) {
+    assert_eq!(
+        out(o).lines().filter(|l| *l == line).count(),
+        1,
+        "{line}\n{}",
+        out(o)
+    );
 }
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
@@ -189,9 +246,9 @@ fn uninstall_all_continues_past_a_refusal() {
         assert!(!settings(p).exists());
     }
     let line = format!(
-        "Refused {} (Claude Code): {} changed ambiguously; retained all versions; review before uninstall",
+        "Refused {} (Claude Code): {}",
         refusing.display(),
-        settings(refusing).display()
+        invalid_json(refusing, &bytes)
     );
     assert!(out(&o).lines().any(|l| l == line), "{}", out(&o));
     assert_tree(&before, refusing);
@@ -226,9 +283,6 @@ fn uninstall_all_continues_past_a_refusal() {
     }
 }
 
-/// The binary moved: hooks and script name a path that is gone. init repairs
-/// both, keeps a person's later edits, and uninstall still returns the bytes
-/// from before the first install.
 /// A person deletes test projects. `--all` forgets them and goes on, and the
 /// shared script goes with the last one.
 #[test]
@@ -398,6 +452,9 @@ fn uninstall_works_in_a_folder_without_git() {
     }
 }
 
+/// The binary moved: hooks and script name a path that is gone. init repairs
+/// both, keeps a person's later edits, and uninstall still returns the bytes
+/// from before the first install.
 #[test]
 fn init_repairs_a_setup_whose_binary_moved() {
     let t = Setup::new("setup-moved");
@@ -452,8 +509,8 @@ fn init_repairs_a_setup_whose_binary_moved() {
 
     // The other project was repaired from its exact receipt.
     fs::remove_file(settings(&other)).unwrap();
-    let o = t.saqta(&other, &["init"]);
-    assert_eq!(o.status.code(), Some(125), "a missing file is refused");
+    assert_success(&t.saqta(&other, &["init"]));
+    assert_eq!(hook_binaries(&other), [BIN]);
     assert_success(&t.saqta(&p, &["uninstall"]));
     let left: Value = serde_json::from_slice(&fs::read(settings(&p)).unwrap()).unwrap();
     assert_eq!(
@@ -519,10 +576,7 @@ fn a_repair_that_is_refused_changes_nothing() {
     assert_eq!(uninstall.status.code(), Some(125));
     let init = t.saqta(&p, &["init"]);
     assert_eq!(init.status.code(), Some(125));
-    let reason = format!(
-        "saqta: {} changed ambiguously; retained all versions; review before uninstall\n",
-        settings(&p).display()
-    );
+    let reason = format!("saqta: {}\n", invalid_json(&p, &bytes));
     assert!(err(&init).ends_with(&reason), "{}", err(&init));
     assert_eq!(err(&init), err(&uninstall));
     assert_tree(&project, &p);
@@ -542,6 +596,431 @@ fn a_repair_that_is_refused_changes_nothing() {
     assert!(err(&init).contains("never chains shell prefixes"));
     assert_tree(&project, &p);
     assert_tree(&home, &t.home);
+}
+
+/// init installs Saqta's part again. What else was in the deleted file isn't
+/// brought back.
+#[test]
+fn init_repairs_a_deleted_settings_file() {
+    let t = Setup::new("setup-init-deleted-settings");
+    let (p, fresh) = (t.project("project"), t.project("fresh"));
+    assert_success(&t.saqta(&fresh, &["init"]));
+    let template = fs::read(exclude(&p)).unwrap();
+    fs::create_dir(p.join(".claude")).unwrap();
+    fs::write(settings(&p), "{ \"model\" : \"x\" }\n").unwrap();
+    assert_success(&t.saqta(&p, &["init"]));
+    fs::remove_file(settings(&p)).unwrap();
+
+    let o = t.saqta(&p, &["init"]);
+    assert_success(&o);
+    assert_line(
+        &o,
+        &format!(
+            "Repairing {}: its Claude Code settings file is gone",
+            p.display()
+        ),
+    );
+    assert_line(
+        &o,
+        &format!(
+            "{} no longer exists, and Saqta's part went with it",
+            settings(&p).display()
+        ),
+    );
+    assert_eq!(
+        fs::read(settings(&p)).unwrap(),
+        fs::read(settings(&fresh)).unwrap()
+    );
+    assert_eq!(hook_binaries(&p), [BIN]);
+    assert_eq!(excluded(&p), 1);
+    assert!(out(&t.saqta(&p, &["init"])).starts_with("Already configured"));
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert!(!settings(&p).exists());
+    assert_eq!(fs::read(exclude(&p)).unwrap(), template);
+}
+
+/// Deleted and cloned again at the same path: git's fresh exclude file never
+/// had Saqta's line, and the settings file is gone.
+#[test]
+fn a_project_cloned_again_is_repaired_or_uninstalled() {
+    let t = Setup::new("setup-reclone");
+    let p = t.user.join("shop");
+    let source = t.repository("source");
+    for (command, agents) in [
+        ("init", &["--claude"][..]),
+        ("uninstall", &["--claude"]),
+        ("uninstall", &["--claude", "--codex"]),
+    ] {
+        t.clone_to(&source, &p);
+        for agent in agents {
+            assert_success(&t.saqta(&p, &["init", agent]));
+        }
+        fs::remove_dir_all(&p).unwrap();
+        t.clone_to(&source, &p);
+        let clone = tree_hash(&p);
+        let template = fs::read(exclude(&p)).unwrap();
+
+        let o = t.saqta(&p, &[command]);
+        assert_success(&o);
+        let untouched = format!(
+            "{} holds nothing of Saqta's, so it stays as it is",
+            exclude(&p).display()
+        );
+        assert_eq!(out(&o).matches(&untouched).count(), agents.len());
+        if command == "init" {
+            assert_eq!(hook_binaries(&p), [BIN]);
+            assert_eq!(excluded(&p), 1);
+            assert_eq!(t.recorded("claude-installs.json").len(), 1);
+            assert_success(&t.saqta(&p, &["uninstall"]));
+            assert!(!settings(&p).exists());
+            assert_eq!(fs::read(exclude(&p)).unwrap(), template);
+        } else {
+            assert_tree(&clone, &p);
+        }
+        assert_eq!(t.recorded("claude-installs.json"), [""; 0]);
+        assert_eq!(t.recorded("codex-installs.json"), [""; 0]);
+        assert!(!t.script().exists());
+        fs::remove_dir_all(&p).unwrap();
+    }
+}
+
+/// The person wrote the settings file again. It holds none of Saqta's entries,
+/// so not a byte changes, whatever else is in it.
+#[test]
+fn uninstall_leaves_settings_without_saqtas_entries_alone() {
+    let t = Setup::new("setup-own-settings");
+    for bytes in [
+        "",
+        "{}",
+        "{ \"model\" : \"x\",\n\n \"env\": {}, \"permissions\": {\"deny\":[]},\"hooks\":{\"Stop\":[ ]} }",
+        "{\"hooks\":{\"Stop\":[{\"hooks\":[]},{\"hooks\":[{\"type\":\"command\",\"command\":\"saqta hook claude\"}]}]}}",
+    ] {
+        let p = t.project("project");
+        assert_success(&t.saqta(&p, &["init"]));
+        fs::write(settings(&p), bytes).unwrap();
+        let o = t.saqta(&p, &["uninstall"]);
+        assert_success(&o);
+        assert_line(
+            &o,
+            &format!(
+                "{} holds nothing of Saqta's, so it stays as it is",
+                settings(&p).display()
+            ),
+        );
+        assert_eq!(fs::read_to_string(settings(&p)).unwrap(), bytes);
+        assert_eq!(excluded(&p), 0);
+        fs::remove_dir_all(&p).unwrap();
+    }
+}
+
+#[test]
+fn uninstall_removes_the_entries_that_are_left() {
+    let t = Setup::new("setup-some-entries");
+    let p = t.project("project");
+    assert_success(&t.saqta(&p, &["init"]));
+    // The person dropped the prefix, most hooks and most rules, and gave one
+    // of Saqta's hooks a timeout.
+    let all = read_settings(&p);
+    let mut stop = all["hooks"]["Stop"][0]["hooks"][0].clone();
+    stop["timeout"] = 5.into();
+    let own = serde_json::json!({"type":"command","command":"echo stop"});
+    let some = serde_json::json!({
+        "env": {"FOO": "1"},
+        "hooks": {"Stop": [{"hooks": [own, stop]}], "SessionEnd": all["hooks"]["SessionEnd"]},
+        "permissions": {"deny": ["Read(./.env)", all["permissions"]["deny"][2]]}
+    });
+    fs::write(settings(&p), some.to_string()).unwrap();
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert_eq!(
+        read_settings(&p),
+        serde_json::json!({
+            "env": {"FOO": "1"},
+            "hooks": {"Stop": [{"hooks": [own]}]},
+            "permissions": {"deny": ["Read(./.env)"]}
+        })
+    );
+    assert_eq!(excluded(&p), 0);
+}
+
+/// Which of the two lines is Saqta's can't be told. The message says what to
+/// do, and doing it works.
+#[test]
+fn uninstall_refuses_an_exclude_line_that_is_there_twice() {
+    let t = Setup::new("setup-exclude-twice");
+    let p = t.project("project");
+    assert_success(&t.saqta(&p, &["init"]));
+    let once = fs::read_to_string(exclude(&p)).unwrap();
+    // A longer path with the same end is another line.
+    fs::write(exclude(&p), format!("{once}web/{LINE}\n{LINE}\n")).unwrap();
+    let (project, home) = (tree_hash(&p), tree_hash(&t.home));
+    let o = t.saqta(&p, &["uninstall", "--claude"]);
+    assert_eq!(o.status.code(), Some(125));
+    assert_eq!(
+        err(&o),
+        format!(
+            "saqta: {} holds the line {LINE} more than once, and only one is Saqta's. Delete that line there by hand, then run this command again.\n",
+            exclude(&p).display()
+        )
+    );
+    assert_tree(&project, &p);
+    assert_tree(&home, &t.home);
+
+    let without = once.replace(&format!("{LINE}\n"), "");
+    fs::write(exclude(&p), format!("{without}web/{LINE}\n")).unwrap();
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert_eq!(
+        fs::read_to_string(exclude(&p)).unwrap(),
+        format!("{without}web/{LINE}\n")
+    );
+    assert!(!settings(&p).exists());
+}
+
+/// A moved project holds Saqta's entries, but its receipt names the old path.
+/// init records them, so uninstall finds them.
+#[test]
+fn a_moved_project_is_recorded_with_what_it_holds() {
+    let t = Setup::new("setup-moved-project");
+    let edit = |p: &Path| {
+        let mut v = read_settings(p);
+        v["permissions"]["allow"] = serde_json::json!(["Bash(npm test:*)"]);
+        v["env"]["FOO"] = "1".into();
+        fs::write(settings(p), v.to_string()).unwrap();
+    };
+    for (edited, binary) in [
+        (false, None),
+        (true, None),
+        // The hooks name a binary that is gone, and one that isn't.
+        (false, Some("gone")),
+        (true, Some("old")),
+    ] {
+        let p = t.project("project");
+        let template = fs::read(exclude(&p)).unwrap();
+        let older = binary.map(|folder| t.binary(folder));
+        let first = older.as_deref().unwrap_or(Path::new(BIN));
+        assert_success(&t.saqta_at(first, &p, &["init"]));
+        if edited {
+            edit(&p);
+        }
+        if binary == Some("gone") {
+            fs::remove_file(first).unwrap();
+        }
+        let moved = t.user.join("moved");
+        fs::rename(&p, &moved).unwrap();
+        let before = fs::read(settings(&moved)).unwrap();
+
+        let o = t.saqta(&moved, &["init"]);
+        assert_success(&o);
+        assert_line(
+            &o,
+            &format!(
+                "{} already held Saqta's settings, as a moved or copied project does; they are recorded now",
+                moved.display()
+            ),
+        );
+        assert_line(&o, &format!("Recorded project {}", moved.display()));
+        assert_eq!(hook_binaries(&moved), [BIN]);
+        assert_eq!(excluded(&moved), 1);
+        if binary.is_none() {
+            assert_eq!(fs::read(settings(&moved)).unwrap(), before);
+        }
+        assert!(out(&t.saqta(&moved, &["init"])).starts_with("Already configured"));
+
+        assert_success(&t.saqta(&moved, &["uninstall"]));
+        if edited {
+            assert_eq!(
+                read_settings(&moved),
+                serde_json::json!({
+                    "env": {"FOO": "1"},
+                    "permissions": {"allow": ["Bash(npm test:*)"]}
+                })
+            );
+        } else {
+            assert!(!settings(&moved).exists());
+        }
+        assert_eq!(fs::read(exclude(&moved)).unwrap(), template);
+        // The old path is still recorded, so the script stays until it isn't.
+        assert_eq!(t.recorded("claude-installs.json"), [p.to_str().unwrap()]);
+        assert!(t.script().exists());
+        assert_success(&t.saqta(&t.user, &["uninstall", "--all"]));
+        assert!(!t.script().exists());
+        fs::remove_dir_all(&moved).unwrap();
+    }
+}
+
+/// Before this, init in a moved project wrote a receipt without changes, or
+/// one that calls the entries of an older binary the person's.
+#[test]
+fn uninstall_completes_a_receipt_from_an_older_saqta() {
+    let t = Setup::new("setup-old-receipt");
+    let registry = t.home.join("claude-installs.json");
+    for mixed in [false, true] {
+        let p = t.project("project");
+        let template = fs::read(exclude(&p)).unwrap();
+        let old = t.binary("old");
+        assert_success(&t.saqta_at(&old, &p, &["init"]));
+        let mut rows: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+        let changes = rows[0]["changes"].as_array_mut().unwrap();
+        if mixed {
+            let held = fs::read(settings(&p)).unwrap();
+            let mut v = read_settings(&p);
+            for groups in v["hooks"].as_object_mut().unwrap().values_mut() {
+                let mut group = groups[0].clone();
+                group["hooks"][0]["command"] = BIN.into();
+                groups.as_array_mut().unwrap().push(group);
+            }
+            let both = v.to_string();
+            fs::write(settings(&p), &both).unwrap();
+            changes.truncate(1);
+            changes[0]["before"] = held.into();
+            changes[0]["after"] = both.into_bytes().into();
+            rows[0]["command"] = BIN.into();
+        } else {
+            changes.clear();
+        }
+        fs::write(&registry, rows.to_string()).unwrap();
+        assert_success(&t.saqta(&p, &["uninstall"]));
+        assert!(!settings(&p).exists());
+        assert_eq!(fs::read(exclude(&p)).unwrap(), template);
+        assert_eq!(t.recorded("claude-installs.json"), [""; 0]);
+        fs::remove_dir_all(&p).unwrap();
+    }
+}
+
+#[test]
+fn a_copied_project_is_uninstalled_on_its_own() {
+    let t = Setup::new("setup-copied-project");
+    for first in ["project", "copy"] {
+        let (p, copy) = (t.project("project"), t.user.join("copy"));
+        assert_success(&t.saqta(&p, &["init"]));
+        let mut cp = t.s.command("cp");
+        cp.arg("-r").arg(&p).arg(&copy);
+        assert_success(&run(cp));
+        assert_success(&t.saqta(&copy, &["init"]));
+        let (gone, stays) = if first == "copy" {
+            (&copy, &p)
+        } else {
+            (&p, &copy)
+        };
+        let working = tree_hash(stays);
+
+        assert_success(&t.saqta(gone, &["uninstall"]));
+        assert!(!settings(gone).exists());
+        assert_eq!(excluded(gone), 0);
+        assert_tree(&working, stays);
+        assert_eq!(
+            t.recorded("claude-installs.json"),
+            [stays.to_str().unwrap()]
+        );
+        assert!(t.script().exists());
+        let status = out(&t.saqta(stays, &["status"]));
+        assert!(status.contains("script current; hooks 10/10"), "{status}");
+
+        assert_success(&t.saqta(stays, &["uninstall"]));
+        assert!(!settings(stays).exists());
+        assert_eq!(excluded(stays), 0);
+        assert!(!t.script().exists());
+        for p in [&p, &copy] {
+            fs::remove_dir_all(p).unwrap();
+        }
+    }
+}
+
+/// Worktrees share info/exclude. Claude Code copies the settings into one it
+/// makes, and the line there belongs to the repository's own installation.
+#[test]
+fn a_worktree_leaves_the_shared_exclude_line() {
+    let t = Setup::new("setup-worktree");
+    let (p, tree) = (t.repository("project"), t.user.join("tree"));
+    assert_success(&t.saqta(&p, &["init"]));
+    let mut git = t.s.command("git");
+    git.args(["--no-optional-locks", "worktree", "add", "-q", "--detach"]);
+    git.arg(&tree).current_dir(&p);
+    assert_success(&run(git));
+    fs::create_dir(tree.join(".claude")).unwrap();
+    fs::copy(settings(&p), settings(&tree)).unwrap();
+    assert_success(&t.saqta(&tree, &["init"]));
+    assert_success(&t.saqta(&tree, &["uninstall"]));
+    assert!(!settings(&tree).exists());
+    assert_eq!(excluded(&p), 1);
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert_eq!(excluded(&p), 0);
+}
+
+/// A person may deny some of the same files. Without an entry that only Saqta
+/// writes, those rules are theirs, and so is a line in info/exclude.
+#[test]
+fn a_persons_own_rules_and_line_are_not_adopted() {
+    let t = Setup::new("setup-own-rules");
+    let p = t.project("project");
+    let original = "{\"permissions\": {\"deny\": [\"Edit(~/.claude/settings.json)\"]}}";
+    fs::create_dir(p.join(".claude")).unwrap();
+    fs::write(settings(&p), original).unwrap();
+    fs::write(exclude(&p), format!("{LINE}\n")).unwrap();
+    let o = t.saqta(&p, &["init"]);
+    assert_success(&o);
+    assert!(!out(&o).contains("already held"), "{}", out(&o));
+    let kept = |p: &Path| {
+        format!(
+            "{} already has the line {LINE}; uninstall will leave it there",
+            exclude(p).display()
+        )
+    };
+    assert_line(&o, &kept(&p));
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert_eq!(fs::read_to_string(settings(&p)).unwrap(), original);
+    assert_eq!(excluded(&p), 1);
+
+    // Moved, and its settings file is gone: whose line it is can't be told.
+    let old = t.project("old");
+    assert_success(&t.saqta(&old, &["init"]));
+    let moved = t.user.join("moved");
+    fs::rename(&old, &moved).unwrap();
+    fs::remove_file(settings(&moved)).unwrap();
+    let o = t.saqta(&moved, &["init"]);
+    assert_success(&o);
+    assert_line(&o, &kept(&moved));
+    assert_success(&t.saqta(&moved, &["uninstall"]));
+    assert!(!settings(&moved).exists());
+    assert_eq!(excluded(&moved), 1);
+}
+
+#[test]
+fn uninstall_all_handles_recloned_moved_and_normal_projects() {
+    let t = Setup::new("setup-all-kinds");
+    let source = t.repository("source");
+    let recloned = t.user.join("recloned");
+    t.clone_to(&source, &recloned);
+    let (old, normal) = (t.project("old"), t.project("normal"));
+    for p in [&recloned, &old, &normal] {
+        assert_success(&t.saqta(p, &["init"]));
+    }
+    fs::remove_dir_all(&recloned).unwrap();
+    t.clone_to(&source, &recloned);
+    let clone = tree_hash(&recloned);
+    let moved = t.user.join("moved");
+    fs::rename(&old, &moved).unwrap();
+    assert_success(&t.saqta(&moved, &["init"]));
+
+    let o = t.saqta(&t.user, &["uninstall", "--all"]);
+    assert_success(&o);
+    for p in [&recloned, &moved, &normal] {
+        assert_line(
+            &o,
+            &format!("Removed project {} (Claude Code)", p.display()),
+        );
+        assert!(!settings(p).exists());
+        assert_eq!(excluded(p), 0);
+    }
+    assert_line(
+        &o,
+        &format!(
+            "Forgot project {} (Claude Code): its folder no longer exists",
+            old.display()
+        ),
+    );
+    assert_tree(&clone, &recloned);
+    assert_eq!(t.recorded("claude-installs.json"), [""; 0]);
+    assert!(!t.script().exists());
 }
 
 #[test]

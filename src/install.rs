@@ -4,7 +4,8 @@
 //! Every settings change is recorded with its exact bytes before and after, and
 //! the receipt is saved before any settings file changes. Uninstall restores the
 //! original bytes when a file still matches its receipt, and otherwise removes
-//! only what it can prove Saqta added.
+//! only what it can prove Saqta added. A file that holds none of it is left
+//! alone.
 use crate::{journal, output::Progress, paths};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -384,14 +385,8 @@ pub fn record(
     Ok(())
 }
 
-/// Plan adding untracked `names` to the repository's info/exclude file.
-pub fn exclude(
-    project: &Path,
-    names: &[&str],
-    changes: &mut Vec<Change>,
-    out: &mut Out,
-) -> Result<()> {
-    let exclude = PathBuf::from(std::ffi::OsString::from_vec(git(
+fn exclude_file(project: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(git(
         project,
         &[
             "rev-parse",
@@ -399,7 +394,47 @@ pub fn exclude(
             "--git-path",
             "info/exclude",
         ],
-    )?));
+    )?)))
+}
+
+/// A receipt row for Saqta's `line` in info/exclude, for a project whose
+/// settings hold Saqta's entries without one. None when the line isn't there,
+/// or belongs to another project: git worktrees share this file.
+pub fn adopt_line(project: &Path, line: &str, rows: &[Install]) -> Result<Option<Change>> {
+    let file = match exclude_file(project) {
+        Err(e) if e.is::<NotARepository>() => return Ok(None),
+        file => file?,
+    };
+    let path = journal::display(&file);
+    let owned = rows.iter().any(|r| {
+        r.changes.iter().any(|c| c.path == path)
+            && journal::path(&r.project).is_ok_and(|p| !missing(&p))
+    });
+    if owned {
+        return Ok(None);
+    }
+    let mut change = Change {
+        path,
+        before: None,
+        after: format!("{line}\n").into_bytes(),
+    };
+    let current = read_or_empty(&file)?;
+    let Part::Restore(before) = remove_lines(&change, &current)? else {
+        return Ok(None);
+    };
+    change.before = (!before.is_empty()).then_some(before);
+    change.after = current;
+    Ok(Some(change))
+}
+
+/// Plan adding untracked `names` to the repository's info/exclude file.
+pub fn exclude(
+    project: &Path,
+    names: &[&str],
+    changes: &mut Vec<Change>,
+    out: &mut Out,
+) -> Result<()> {
+    let exclude = exclude_file(project)?;
     let mut bytes = read_or_empty(&exclude)?;
     for name in names {
         if !git(project, &["ls-files", "--", name])?.is_empty() {
@@ -415,6 +450,11 @@ pub fn exclude(
             }
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'\n');
+        } else {
+            out.line(format_args!(
+                "{} already has the line {name}; uninstall will leave it there",
+                journal::display(&exclude)
+            ));
         }
     }
     record(exclude, bytes, changes, out)
@@ -447,40 +487,36 @@ pub struct Removal {
     files: Option<Vec<(PathBuf, Part)>>,
 }
 /// What becomes of one settings file.
-enum Part {
+pub enum Part {
+    /// Write these bytes: the file without Saqta's part.
     Restore(Vec<u8>),
     Delete,
+    /// The file is there and holds nothing of Saqta's. It isn't written.
+    Clean,
     /// The person deleted the file, and Saqta's part with it.
     Gone,
 }
-impl Removal {
-    /// For a repair: a settings file that is gone stays a refusal, because
-    /// installing again would bring back what the person deleted.
-    pub fn refuse_gone(self) -> Result<Self> {
-        for (p, part) in self.files.iter().flatten() {
-            if matches!(part, Part::Gone) {
-                read_recorded(p)?;
-            }
-        }
-        Ok(self)
-    }
-}
 
 fn read_recorded(p: &Path) -> Result<Vec<u8>> {
-    fs::read(p).with_context(|| format!("read {}", journal::display(p)))
+    fs::read(p).map_err(|e| {
+        anyhow::anyhow!(
+            "can't read {}: {e}. Make it a readable file, then run this command again.",
+            journal::display(p)
+        )
+    })
 }
-fn missing(p: &Path) -> bool {
+pub fn missing(p: &Path) -> bool {
     fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
-/// Plan undoing one project's recorded changes. `owned` removes Saqta's part
-/// from a file that changed after install (None deletes the file), or fails
-/// when ownership is ambiguous. So every file is checked before any changes.
-/// None when the project has no installation.
+/// Plan undoing one project's recorded changes. `owned` takes Saqta's part out
+/// of a file that changed after install, or fails when it can't tell what is
+/// Saqta's. So every file is checked before any changes. None when the project
+/// has no installation.
 pub fn plan_removal(
     rows: &[Install],
     key: &str,
-    owned: impl Fn(&Change, &[u8], &str) -> Result<Option<Vec<u8>>>,
+    owned: impl Fn(&Change, &[u8], &str) -> Result<Part>,
 ) -> Result<Option<Removal>> {
     let Some(index) = rows.iter().position(|r| r.project == key) else {
         return Ok(None);
@@ -497,12 +533,12 @@ pub fn plan_removal(
             continue;
         }
         let current = read_recorded(&p)?;
-        let bytes = if current == c.after {
-            c.before.clone()
+        let part = if current == c.after {
+            c.before.clone().map_or(Part::Delete, Part::Restore)
         } else {
             owned(c, &current, &row.command)?
         };
-        files.push((p, bytes.map_or(Part::Delete, Part::Restore)));
+        files.push((p, part));
     }
     Ok(Some(Removal {
         index,
@@ -522,6 +558,13 @@ pub fn remove(
         match part {
             Part::Restore(bytes) => overwrite(p, bytes)?,
             Part::Delete => fs::remove_file(p)?,
+            Part::Clean => {
+                out.line(format_args!(
+                    "{} holds nothing of Saqta's, so it stays as it is",
+                    journal::display(p)
+                ));
+                continue;
+            }
             Part::Gone => {
                 out.line(format_args!(
                     "{} no longer exists, and Saqta's part went with it",
@@ -593,6 +636,46 @@ pub fn remove_span(c: &Change, current: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn ambiguous(path: &str) -> anyhow::Error {
-    anyhow::anyhow!("{path} changed ambiguously; retained all versions; review before uninstall")
+/// Take the lines init added out of info/exclude. A line that is there more
+/// than once is refused: the person may have written the other.
+pub fn remove_lines(c: &Change, current: &[u8]) -> Result<Part> {
+    let before = c.before.as_deref().unwrap_or_default();
+    let mut left = current.to_vec();
+    for line in lines(&c.after) {
+        if lines(before).any(|l| l == line) {
+            continue;
+        }
+        match lines(&left).filter(|l| *l == line).count() {
+            0 => {}
+            1 => left = without_line(&left, line),
+            _ => bail!(
+                "{} holds the line {} more than once, and only one is Saqta's. Delete that line there by hand, then run this command again.",
+                c.path,
+                String::from_utf8_lossy(line)
+            ),
+        }
+    }
+    Ok(if left == current {
+        Part::Clean
+    } else {
+        Part::Restore(left)
+    })
+}
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\n").unwrap_or(l))
+}
+fn without_line(bytes: &[u8], line: &[u8]) -> Vec<u8> {
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .filter(|l| l.strip_suffix(b"\n").unwrap_or(l) != line)
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// A refusal that a person settles: `problem` names the file and what is wrong.
+pub fn fix_by_hand(problem: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{problem}. Fix that file by hand, then run this command again.")
 }

@@ -42,6 +42,16 @@ Init then repairs the project: it uninstalls and installs again, so a later
 uninstall still restores the exact bytes from before Saqta. If uninstall would
 refuse, init refuses with the same reason and changes nothing.
 
+Run it again too after one of these:
+
+- You deleted `.claude/settings.local.json`. Init makes it again with Saqta's
+  entries only. What else was in it doesn't come back.
+- You deleted the project and cloned it again at the same path.
+- You moved or copied the project. The entries came along, but Saqta knows only
+  the old path. Init records the new one, so `saqta uninstall` works there.
+  Until then, `saqta uninstall --all` doesn't know about it, and could delete
+  the script that its settings still name.
+
 # What is protected
 
 Every Bash tool call, a subagent's included, runs under `saqta exec` with your
@@ -136,13 +146,18 @@ exits with an error if it refused any.
 A project you deleted is no obstacle: uninstall forgets it and writes nothing.
 `saqta uninstall PATH` works for a deleted folder too, and for one that is no
 longer a git repository. If you deleted only a settings file, Saqta's part went
-with it: uninstall doesn't make the file again, and cleans up the rest. Init
-still refuses such a project until you run `saqta uninstall` there.
+with it: uninstall doesn't make the file again, and cleans up the rest. A file
+that holds nothing of Saqta's, as in a fresh clone, stays byte for byte as it is.
 
 An unchanged settings file returns to its exact original bytes, and a file init
 created is removed. After later edits, for example permissions Claude Code
-added, Saqta removes only its own entries. If it can't prove what is its own,
-it refuses before changing anything. The script goes when no project uses it.
+added, Saqta removes only its own entries. In a moved or copied project it
+removes them too, but your own settings there may come back reformatted. The
+script goes when no recorded project is left.
+
+Uninstall refuses before it changes anything when it can't read a settings file,
+or when Saqta's line is in `.git/info/exclude` more than once. The message names
+the file and says what to correct by hand. Then run the same command again.
 
 # Limits
 
