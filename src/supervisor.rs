@@ -149,6 +149,7 @@ pub fn internal(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
     // A person's own command keeps R0 (in Capture) but never meets R1 to R7.
     if !person && std::env::var_os("SAQTA_RULES").is_none_or(|s| s != "off") {
         let (policy, errors) = crate::rules::Policy::load(&cwd);
+        crate::git::settle(&home, &policy.project);
         capture.policy = Some(policy);
         for error in errors {
             sys::write(log_fd, format!("rules configuration: {error}\n").as_bytes());
