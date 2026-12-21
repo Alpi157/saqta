@@ -91,6 +91,7 @@ impl Sandbox {
             "SAQTA_TEST_ABORT_BEFORE_SIZES",
             "SAQTA_TEST_BOOT_ID",
             "SAQTA_TEST_HIDE_SYSTEM_GIT",
+            "SAQTA_TEST_OTHER_FILESYSTEM",
         ] {
             env.remove(OsStr::new(key));
         }

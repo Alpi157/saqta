@@ -1,18 +1,12 @@
 //! Project-local Codex installation and inspection.
 use crate::{
     hook,
-    install::{self, CODEX, Change, Install},
-    journal,
-    output::Progress,
-    paths,
+    install::{self, CODEX, Change, Install, Out},
+    journal, paths,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-};
+use std::{fs, os::unix::ffi::OsStrExt, path::Path};
 
 fn command() -> Result<String> {
     Ok(format!(
@@ -82,29 +76,27 @@ fn config_edit(bytes: &[u8], home: &Path, remove: bool) -> Result<Vec<u8>> {
     }
     Ok(doc.to_string().into_bytes())
 }
-pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
-    let project = install::root(project)?;
-    let home = paths::home()?;
-    let _lock = install::lock(&home)?;
-    let mut rows = install::read(&home, &CODEX)?;
-    let key = journal::display(&project);
-    let mut out = Progress::new(std::io::stdout());
-    if remove {
-        install::uninstall(
-            &home,
-            &CODEX,
-            &mut rows,
-            &key,
-            &mut out,
-            |c, current, cmd| remove_owned(c, current, cmd, &home).map(Some),
-        )?;
-        return Ok(0);
+/// Uninstall Codex from the project recorded as `key`.
+pub fn remove(home: &Path, key: &str, out: &mut Out) -> Result<()> {
+    let mut rows = install::read(home, &CODEX)?;
+    let plan = install::plan_removal(&rows, key, |c, current, cmd| {
+        remove_owned(c, current, cmd, home).map(Some)
+    })?;
+    match plan {
+        Some(plan) => install::remove(home, &CODEX, &mut rows, plan, out),
+        None => {
+            install::nothing_installed(key, out);
+            Ok(())
+        }
     }
-    install::refuse_saqta_repository(&project)?;
+}
+pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
+    let mut rows = install::read(home, &CODEX)?;
+    let key = journal::display(project);
     if rows.iter().any(|r| r.project == key) {
         out.line(format_args!("Already configured {}", key));
-        next_steps(&mut out);
-        return Ok(0);
+        next_steps(out);
+        return Ok(());
     }
     let cmd = command()?;
     let codex = project.join(".codex");
@@ -117,22 +109,22 @@ pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
         hooks.clone(),
         hooks_edit(&install::read_or_empty(&hooks)?, &cmd, false)?,
         &mut changes,
-        &mut out,
+        out,
     )?;
     install::record(
         config.clone(),
-        config_edit(&install::read_or_empty(&config)?, &home, false)?,
+        config_edit(&install::read_or_empty(&config)?, home, false)?,
         &mut changes,
-        &mut out,
+        out,
     )?;
     install::exclude(
-        &project,
+        project,
         &[".codex/hooks.json", ".codex/config.toml"],
         &mut changes,
-        &mut out,
+        out,
     )?;
     install::commit(
-        &home,
+        home,
         &CODEX,
         &mut rows,
         Install {
@@ -140,13 +132,13 @@ pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
             changes,
             command: cmd,
         },
-        &mut out,
+        out,
     )?;
     out.line(format_args!("Recorded project {}", key));
-    next_steps(&mut out);
-    Ok(0)
+    next_steps(out);
+    Ok(())
 }
-fn next_steps(out: &mut Progress<std::io::Stdout>) {
+fn next_steps(out: &mut Out) {
     out.line(format_args!("Open Codex in this project, type /hooks, and trust the three saqta hooks. Then run `saqta doctor` through Codex to check that protection works inside the sandbox."));
 }
 pub fn status() -> Result<i32> {

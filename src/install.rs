@@ -1,10 +1,11 @@
-//! Installation receipts shared by `saqta init --codex` and `saqta init --claude`.
+//! `saqta init` and `saqta uninstall`: the refusals and installation receipts
+//! that the Claude Code and Codex integrations share.
 //!
 //! Every settings change is recorded with its exact bytes before and after, and
 //! the receipt is saved before any settings file changes. Uninstall restores the
 //! original bytes when a file still matches its receipt, and otherwise removes
 //! only what it can prove Saqta added.
-use crate::{journal, output::Progress};
+use crate::{journal, output::Progress, paths};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,15 +22,25 @@ use std::{
     process::Command,
 };
 
-/// One integration's receipt file in SAQTA_HOME.
+/// One integration: its receipt file in SAQTA_HOME, and how it is set up in
+/// and removed from the project at a canonical git root.
 pub struct Registry {
     pub file: &'static str,
+    agent: &'static str,
+    init: fn(&Path, &Path, &mut Out) -> Result<()>,
+    remove: fn(&Path, &str, &mut Out) -> Result<()>,
 }
 pub const CODEX: Registry = Registry {
     file: "codex-installs.json",
+    agent: "Codex",
+    init: crate::codex::init,
+    remove: crate::codex::remove,
 };
 pub const CLAUDE: Registry = Registry {
     file: "claude-installs.json",
+    agent: "Claude Code",
+    init: crate::claude::install::init,
+    remove: crate::claude::install::remove,
 };
 const ALL: [&Registry; 2] = [&CODEX, &CLAUDE];
 
@@ -47,6 +58,73 @@ pub struct Install {
 }
 
 pub type Out = Progress<io::Stdout>;
+
+/// `saqta init`. What refuses every agent comes first, before the store exists.
+pub fn init(registry: &Registry, project: Option<&PathBuf>) -> Result<i32> {
+    let project = protectable(project)?;
+    let home = paths::home()?;
+    let _lock = lock(&home)?;
+    (registry.init)(&home, &project, &mut Progress::new(io::stdout()))?;
+    Ok(0)
+}
+
+/// `saqta uninstall` for one project: `registry`, or all that are recorded.
+pub fn uninstall_project(registry: Option<&Registry>, project: Option<&PathBuf>) -> Result<i32> {
+    let key = journal::display(&root(project)?);
+    let home = paths::home()?;
+    let _lock = lock(&home)?;
+    let mut out = Progress::new(io::stdout());
+    if let Some(registry) = registry {
+        (registry.remove)(&home, &key, &mut out)?;
+        return Ok(0);
+    }
+    let mut recorded = recorded(&home)?;
+    recorded.retain(|(_, project)| *project == key);
+    if recorded.is_empty() {
+        nothing_installed(&key, &mut out);
+    }
+    remove_each(&home, &recorded, &mut out)
+}
+
+/// `saqta uninstall --all`. It works from the receipts, so a project that is
+/// no longer a git repository is no obstacle.
+pub fn uninstall_all() -> Result<i32> {
+    let home = paths::home()?;
+    let _lock = lock(&home)?;
+    let mut out = Progress::new(io::stdout());
+    let recorded = recorded(&home)?;
+    if recorded.is_empty() {
+        out.line(format_args!("No project has a Saqta installation"));
+    }
+    remove_each(&home, &recorded, &mut out)
+}
+
+fn recorded(home: &Path) -> Result<Vec<(&'static Registry, String)>> {
+    let mut found = Vec::new();
+    for registry in ALL {
+        let rows = read(home, registry)?;
+        found.extend(rows.into_iter().map(|row| (registry, row.project)));
+    }
+    Ok(found)
+}
+
+/// Remove each installation, and go on past one that must be refused.
+fn remove_each(home: &Path, recorded: &[(&Registry, String)], out: &mut Out) -> Result<i32> {
+    let mut refused = 0;
+    for (registry, key) in recorded {
+        if let Err(e) = (registry.remove)(home, key, out) {
+            refused += 1;
+            out.line(format_args!("Refused {key} ({}): {e:#}", registry.agent));
+        }
+    }
+    if refused > 0 {
+        bail!(
+            "{refused} of {} installations refused; their settings are unchanged",
+            recorded.len()
+        );
+    }
+    Ok(0)
+}
 
 pub fn read(home: &Path, registry: &Registry) -> Result<Vec<Install>> {
     Ok(journal::read_json_optional(&home.join(registry.file))?.unwrap_or_default())
@@ -118,22 +196,80 @@ pub fn git(project: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .arg("-C")
         .arg(project)
         .args(args)
-        .output()?;
+        .env("LC_ALL", "C")
+        .output()
+        .context("can't run git")?;
     if !o.status.success() {
-        bail!("PROJECT must be inside a git repository");
+        let error = String::from_utf8_lossy(&o.stderr);
+        if error.contains("not a git repository") {
+            return Err(NotARepository(journal::display(project)).into());
+        }
+        let first = error.lines().next().unwrap_or("it gave no reason");
+        bail!(
+            "git can't read {}: {}",
+            journal::display(project),
+            first.trim_start_matches("fatal: ")
+        );
     }
     Ok(o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout).to_vec())
 }
 
+#[derive(Debug)]
+struct NotARepository(String);
+impl std::fmt::Display for NotARepository {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} isn't in a git repository", self.0)
+    }
+}
+impl std::error::Error for NotARepository {}
+
+/// PROJECT as a canonical path, or the current directory.
+fn folder(project: Option<&PathBuf>) -> Result<PathBuf> {
+    match project {
+        Some(p) => fs::canonicalize(p).with_context(|| journal::display(p)),
+        None => Ok(std::env::current_dir()?),
+    }
+}
+
 /// The canonical git root of PROJECT, or of the current directory.
 pub fn root(project: Option<&PathBuf>) -> Result<PathBuf> {
-    let cwd = std::env::current_dir()?;
-    let dir = project.map_or(cwd.as_path(), PathBuf::as_path);
+    toplevel(&folder(project)?)
+}
+fn toplevel(folder: &Path) -> Result<PathBuf> {
     let p = PathBuf::from(std::ffi::OsString::from_vec(git(
-        dir,
+        folder,
         &["rev-parse", "--show-toplevel"],
     )?));
     Ok(fs::canonicalize(p)?)
+}
+
+/// The git root that init may set up. The filesystem comes first: on /mnt/c,
+/// git's own refusal would hide the real reason.
+fn protectable(project: Option<&PathBuf>) -> Result<PathBuf> {
+    let folder = folder(project)?;
+    refuse_other_filesystem(&folder)?;
+    let root = toplevel(&folder).map_err(|e| {
+        if e.is::<NotARepository>() {
+            anyhow::anyhow!("{e}. Run git init there first, then saqta init again.")
+        } else {
+            e
+        }
+    })?;
+    refuse_other_filesystem(&root)?;
+    refuse_saqta_repository(&root)?;
+    Ok(root)
+}
+
+fn refuse_other_filesystem(project: &Path) -> Result<()> {
+    if !paths::beside_store(project)? {
+        bail!(
+            "{} is on another filesystem than Saqta's store, {}. {}",
+            journal::display(project),
+            journal::display(&paths::home_location()?),
+            paths::OTHER_FILESYSTEM
+        );
+    }
+    Ok(())
 }
 
 pub fn refuse_saqta_repository(project: &Path) -> Result<()> {
@@ -272,20 +408,24 @@ pub fn commit(
     Ok(())
 }
 
-/// Undo one project's recorded changes. `owned` removes Saqta's part from a file
-/// that changed after install (None deletes the file), or fails when ownership
-/// is ambiguous. Every file is checked before any file changes.
-pub fn uninstall(
-    home: &Path,
-    registry: &Registry,
-    rows: &mut Vec<Install>,
+/// What uninstalling one project will write: each settings file with the bytes
+/// it gets, or None to delete it. Nothing has changed yet.
+pub struct Removal {
+    index: usize,
+    restored: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+/// Plan undoing one project's recorded changes. `owned` removes Saqta's part
+/// from a file that changed after install (None deletes the file), or fails
+/// when ownership is ambiguous. So every file is checked before any changes.
+/// None when the project has no installation.
+pub fn plan_removal(
+    rows: &[Install],
     key: &str,
-    out: &mut Out,
     owned: impl Fn(&Change, &[u8], &str) -> Result<Option<Vec<u8>>>,
-) -> Result<bool> {
+) -> Result<Option<Removal>> {
     let Some(index) = rows.iter().position(|r| r.project == key) else {
-        out.line(format_args!("No Saqta installation in {key}"));
-        return Ok(false);
+        return Ok(None);
     };
     let row = &rows[index];
     let mut restored = Vec::new();
@@ -299,7 +439,18 @@ pub fn uninstall(
         };
         restored.push((p, bytes));
     }
-    for (p, bytes) in restored {
+    Ok(Some(Removal { index, restored }))
+}
+
+/// Carry out a planned removal and drop its receipt.
+pub fn remove(
+    home: &Path,
+    registry: &Registry,
+    rows: &mut Vec<Install>,
+    plan: Removal,
+    out: &mut Out,
+) -> Result<()> {
+    for (p, bytes) in plan.restored {
         if let Some(b) = bytes {
             fs::write(&p, b)?;
         } else {
@@ -310,10 +461,18 @@ pub fn uninstall(
             journal::display(&p)
         ));
     }
-    rows.remove(index);
+    let row = rows.remove(plan.index);
     save(home, registry, rows)?;
-    out.line(format_args!("Removed project {key}"));
-    Ok(true)
+    out.line(format_args!(
+        "Removed project {} ({})",
+        row.project, registry.agent
+    ));
+    Ok(())
+}
+
+/// Say that a project has nothing to remove.
+pub fn nothing_installed(key: &str, out: &mut Out) {
+    out.line(format_args!("No Saqta installation in {key}"));
 }
 
 /// Undo the exact changed span when surrounding bytes have been edited. Returns

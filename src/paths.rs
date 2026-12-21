@@ -3,7 +3,10 @@ use std::{
     ffi::OsStr,
     fs::DirBuilder,
     io,
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt},
+    },
     path::{Path, PathBuf},
 };
 pub fn home() -> io::Result<PathBuf> {
@@ -26,6 +29,29 @@ pub fn home_location() -> io::Result<PathBuf> {
             .join(".local/share/saqta")
     };
     std::path::absolute(p)
+}
+
+/// Why init refuses a project on another filesystem than the store, and what
+/// to do. Doctor says the same.
+pub const OTHER_FILESYSTEM: &str = "Undo across filesystems isn't safe yet: a file with two names can end up only in the store (planned for a later version). Keep projects under ~ (in WSL, not under /mnt/c).";
+
+/// Whether `project` is on the store's filesystem. The store may not exist
+/// yet: then the nearest folder above it decides.
+pub fn beside_store(project: &Path) -> io::Result<bool> {
+    #[cfg(debug_assertions)]
+    if env::var_os("SAQTA_TEST_OTHER_FILESYSTEM").is_some_and(|p| project.starts_with(p)) {
+        return Ok(false);
+    }
+    let store = home_location()?;
+    let mut error = None;
+    for place in store.ancestors() {
+        match std::fs::metadata(place) {
+            Ok(m) => return Ok(m.dev() == std::fs::metadata(project)?.dev()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => error = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error.unwrap_or_else(|| io::Error::other("no store path")))
 }
 
 pub fn user_home() -> Option<PathBuf> {

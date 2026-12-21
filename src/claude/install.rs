@@ -1,10 +1,8 @@
-//! `saqta init --claude` and `saqta uninstall --claude`, status and doctor checks.
+//! Setting up Claude Code in a project, removing it, status and doctor checks.
 use crate::{
     hook,
-    install::{self, CLAUDE, Change, Install, Out},
-    journal,
-    output::Progress,
-    paths,
+    install::{self, CLAUDE, Change, Install, Out, Removal},
+    journal, paths,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -44,8 +42,6 @@ fn groups(binary: &str) -> Vec<(&'static str, Value)> {
     .map(|event| (event, json!({"hooks":[entry.clone()]})));
     with_matcher.into_iter().chain(without).collect()
 }
-
-pub const REINSTALL: &str = "run saqta uninstall --claude, then saqta init --claude";
 
 fn utf8<'a>(p: &'a Path, what: &str) -> Result<&'a str> {
     p.to_str().with_context(|| {
@@ -179,7 +175,7 @@ fn refuse_foreign_prefix(project: &Path, script: &str) -> Result<()> {
             && other.as_str() != Some(script)
         {
             bail!(
-                "{} already sets {PREFIX} to {other}. Saqta never chains shell prefixes. Remove that setting, then run saqta init --claude again",
+                "{} already sets {PREFIX} to {other}. Saqta never chains shell prefixes. Remove that setting, then run saqta init again",
                 journal::display(&file)
             );
         }
@@ -230,57 +226,71 @@ fn settings_edit(
     Ok(out)
 }
 
-pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
-    let project = install::root(project)?;
-    let home = paths::home()?;
-    let _lock = install::lock(&home)?;
-    let mut rows = install::read(&home, &CLAUDE)?;
-    let key = journal::display(&project);
-    let mut out = Progress::new(io::stdout());
-    if remove {
-        let script = script_path(&home);
-        let script_text = utf8(&script, "SAQTA_HOME")?.to_owned();
-        let removed = install::uninstall(
-            &home,
-            &CLAUDE,
-            &mut rows,
-            &key,
-            &mut out,
-            |c, current, binary| remove_owned(c, current, binary, &script_text),
-        )?;
-        if removed && rows.is_empty() {
-            match fs::remove_file(&script) {
-                Ok(()) => out.line(format_args!("Removed {}", journal::display(&script))),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+/// Uninstall Claude Code from the project recorded as `key`. The last one also
+/// takes the shared prefix script.
+pub fn remove(home: &Path, key: &str, out: &mut Out) -> Result<()> {
+    let mut rows = install::read(home, &CLAUDE)?;
+    let Some(plan) = plan_removal(home, &rows, key)? else {
+        install::nothing_installed(key, out);
+        return Ok(());
+    };
+    install::remove(home, &CLAUDE, &mut rows, plan, out)?;
+    if rows.is_empty() {
+        let script = script_path(home);
+        match fs::remove_file(&script) {
+            Ok(()) => out.line(format_args!("Removed {}", journal::display(&script))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        return Ok(0);
     }
-    install::refuse_saqta_repository(&project)?;
+    Ok(())
+}
+
+fn plan_removal(home: &Path, rows: &[Install], key: &str) -> Result<Option<Removal>> {
+    let script = script_path(home);
+    let script = utf8(&script, "SAQTA_HOME")?;
+    install::plan_removal(rows, key, |c, current, binary| {
+        remove_owned(c, current, binary, script)
+    })
+}
+
+/// Set up Claude Code, or repair a setup that isn't what this Saqta writes.
+/// Settings are never upgraded in place: uninstall's exact-byte guarantee
+/// depends on the recorded bytes, so a repair removes and installs again.
+pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
+    let key = journal::display(project);
+    let mut rows = install::read(home, &CLAUDE)?;
     let binary = std::env::current_exe()?;
     let binary_text = utf8(&binary, "the saqta binary path")?.to_owned();
-    let script_text = utf8(&script_path(&home), "SAQTA_HOME")?.to_owned();
+    let script_text = utf8(&script_path(home), "SAQTA_HOME")?.to_owned();
     let claude = project.join(".claude");
     let settings = project.join(SETTINGS);
+    let configured = rows.iter().any(|r| r.project == key);
+    // Every refusal, uninstall's first, comes before a repair removes anything.
+    let repair = if configured && outdated(home, project, &binary)? {
+        plan_removal(home, &rows, &key)?
+    } else {
+        None
+    };
     install::refuse_symlinks(&[&claude, &settings], "Claude Code")?;
-    refuse_foreign_prefix(&project, &script_text)?;
-    let rules = deny_rules(&fs::canonicalize(&home)?)?;
-    let (script, written) = write_script(&home, &binary)?;
+    refuse_foreign_prefix(project, &script_text)?;
+    let rules = deny_rules(&fs::canonicalize(home)?)?;
+    let reinstall = !configured || repair.is_some();
+    if let Some(plan) = repair {
+        out.line(format_args!(
+            "Repairing {key}: its Claude Code settings are from another saqta binary or an older version"
+        ));
+        // The prefix script stays: a running Claude Code uses it meanwhile.
+        install::remove(home, &CLAUDE, &mut rows, plan, out)?;
+    }
+    let (script, written) = write_script(home, &binary)?;
     if written {
         out.line(format_args!("Wrote {}", journal::display(&script)));
     }
-    if rows.iter().any(|r| r.project == key) {
+    if !reinstall {
         out.line(format_args!("Already configured {key}"));
-        // Settings are never upgraded in place: uninstall's exact-byte
-        // guarantee depends on the recorded bytes.
-        if check(&home, &project).is_ok_and(|c| c.hooks < c.hooks_expected) {
-            out.line(format_args!(
-                "Its Claude Code hooks are from an older Saqta. Run saqta uninstall --claude, then saqta init --claude."
-            ));
-        }
-        next_steps(&mut out);
-        return Ok(0);
+        next_steps(out);
+        return Ok(());
     }
     fs::create_dir_all(&claude)?;
     let mut changes = Vec::new();
@@ -291,10 +301,10 @@ pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
         &script_text,
         &rules,
     )?;
-    install::record(settings, after, &mut changes, &mut out)?;
-    install::exclude(&project, &[SETTINGS], &mut changes, &mut out)?;
+    install::record(settings, after, &mut changes, out)?;
+    install::exclude(project, &[SETTINGS], &mut changes, out)?;
     install::commit(
-        &home,
+        home,
         &CLAUDE,
         &mut rows,
         Install {
@@ -302,11 +312,23 @@ pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
             changes,
             command: binary_text,
         },
-        &mut out,
+        out,
     )?;
     out.line(format_args!("Recorded project {key}"));
-    next_steps(&mut out);
-    Ok(0)
+    next_steps(out);
+    Ok(())
+}
+
+/// Whether a configured project needs a repair: its hooks, prefix or deny
+/// rules aren't the ones this binary writes, or the shared script runs another
+/// binary. A script that is only missing is simply written again.
+fn outdated(home: &Path, project: &Path, binary: &Path) -> Result<bool> {
+    let c = check(home, project)?;
+    let elsewhere = fs::read(script_path(home))
+        .ok()
+        .and_then(|b| script_binary(&b))
+        .is_some_and(|b| b != binary);
+    Ok(elsewhere || !c.settings_ok())
 }
 
 fn next_steps(out: &mut Out) {
@@ -314,7 +336,7 @@ fn next_steps(out: &mut Out) {
         "Restart Claude Code in this project, then ask Claude to run `saqta doctor`."
     ));
     out.line(format_args!(
-        "Saqta protects no other project until you run saqta init --claude there."
+        "Saqta protects no other project until you run saqta init there."
     ));
 }
 
@@ -438,6 +460,11 @@ pub struct Check {
     pub rules: usize,
     pub rules_expected: usize,
 }
+impl Check {
+    fn settings_ok(&self) -> bool {
+        self.prefix_ok && self.hooks == self.hooks_expected && self.rules == self.rules_expected
+    }
+}
 
 pub fn check(home: &Path, project: &Path) -> Result<Check> {
     let binary = std::env::current_exe()?;
@@ -557,8 +584,7 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
             add(
                 "Claude Code",
                 "warn",
-                "this project has no Saqta installation; a person can run saqta init --claude"
-                    .into(),
+                "this project has no Saqta installation; a person can run saqta init".into(),
             );
         }
         return;
@@ -574,11 +600,11 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
                         journal::display(&script_path(&home))
                     )
                 } else {
-                    "the shell prefix script is missing or runs another binary; run saqta init --claude".into()
+                    "the shell prefix script is missing or runs another binary; run saqta init"
+                        .into()
                 },
             );
-            let settings_ok =
-                c.prefix_ok && c.hooks == c.hooks_expected && c.rules == c.rules_expected;
+            let settings_ok = c.settings_ok();
             add(
                 "Claude Code settings",
                 if settings_ok { "ok" } else { "fail" },
@@ -589,11 +615,7 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
                     c.hooks_expected,
                     c.rules,
                     c.rules_expected,
-                    if c.hooks < c.hooks_expected {
-                        format!("; {REINSTALL}")
-                    } else {
-                        String::new()
-                    }
+                    if settings_ok { "" } else { "; run saqta init" }
                 ),
             );
         }
