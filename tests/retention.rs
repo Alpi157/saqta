@@ -449,7 +449,10 @@ fn agent_command_collects_an_old_command_without_cli_use() {
         start.elapsed()
     ));
     wait_until(Duration::from_secs(20), || !home(&s).join("cmd/1").exists());
-    assert!(home(&s).join("last-gc").exists());
+    // The collector records the collection just after its last deletion.
+    wait_until(Duration::from_secs(20), || {
+        home(&s).join("last-gc").exists()
+    });
     // The day is reserved: the next command starts no second collection.
     let stamp = fs::read(home(&s).join("gc-attempt")).unwrap();
     assert_success(&script(&s, &p, "true"));
