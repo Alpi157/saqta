@@ -333,6 +333,8 @@ fn another_saqta_first_on_path_is_named() {
         "{text}"
     );
     assert!(!text.contains("isn't on"), "{text}");
+    // Doctor sees the same from the inside.
+    assert!(text.contains("warn: PATH: saqta runs "), "{text}");
 
     // Ours first, or a link to ours: nothing to say.
     let links = m.s.dir.join("links");

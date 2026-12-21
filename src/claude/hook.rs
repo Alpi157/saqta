@@ -323,6 +323,33 @@ fn background(tool_input: &Value) -> bool {
     tool_input["run_in_background"] == true
 }
 
+/// How hook.log records a Bash call that ran without its marker being claimed.
+/// `unclaimed` counts these lines, so every version writes the same words.
+const UNCLAIMED_LOG: &str = "claude hook: unclaimed marker";
+
+/// How many Bash calls ran without Saqta seeing them as Claude's command, in
+/// all and since `since_ns`. hook.log is the record: nothing else is kept.
+pub fn unclaimed(home: &Path, since_ns: u64) -> (u64, u64) {
+    let (mut all, mut recent) = (0, 0);
+    let Ok(file) = std::fs::File::open(home.join("logs/hook.log")) else {
+        return (0, 0);
+    };
+    let lines = std::io::BufRead::split(std::io::BufReader::new(file), b'\n');
+    for line in lines.map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        let Some((time, reason)) = line.split_once(' ') else {
+            continue;
+        };
+        if let Ok(time) = time.parse::<u64>()
+            && reason.starts_with(UNCLAIMED_LOG)
+        {
+            all += 1;
+            recent += u64::from(time >= since_ns);
+        }
+    }
+    (all, recent)
+}
+
 /// A foreground call ran. A marker still pending means no prefix claimed it:
 /// remove it and warn.
 fn finished(v: &Value) -> Result<Option<Value>> {
@@ -330,10 +357,7 @@ fn finished(v: &Value) -> Result<Option<Value>> {
     remove_markers(v, claimed_root, &ids)?;
     let unclaimed = remove_markers(v, pending_root, &ids)?;
     for path in &unclaimed {
-        log(&format!(
-            "claude hook: unclaimed marker {}",
-            journal::display(path)
-        ));
+        log(&format!("{UNCLAIMED_LOG} {}", journal::display(path)));
     }
     Ok((!unclaimed.is_empty()).then(|| json!({ "systemMessage": UNCLAIMED })))
 }

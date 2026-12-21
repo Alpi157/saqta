@@ -331,6 +331,17 @@ fn probe(entry: &Path) -> Result<Found, Reason> {
     })
 }
 
+/// The first line `program --version` prints, or why there is none. It never
+/// waits longer than the limit.
+pub fn version_line(program: &Path) -> Result<String, Reason> {
+    ask(
+        program,
+        &["--version"],
+        Instant::now() + PROBE_LIMIT,
+        |_, line| Ok(String::from_utf8_lossy(line).into_owned()),
+    )
+}
+
 /// Start a git, give it one path to read, and pass its first line of output
 /// to `look` while the process still exists. The path is in the pipe before
 /// the process starts: Saqta itself holds the reading end then, so a program
@@ -450,13 +461,8 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
         );
         return;
     };
-    let version = ask(
-        &binary,
-        &["--version"],
-        Instant::now() + PROBE_LIMIT,
-        |_, line| Ok(String::from_utf8_lossy(line).into_owned()),
-    )
-    .unwrap_or_else(|reason| format!("version unknown: {reason}"));
+    let version =
+        version_line(&binary).unwrap_or_else(|reason| format!("version unknown: {reason}"));
     let mut advice = format!("trusts {} ({version})", journal::display(&binary));
     if let Some(entry) = trust.entry.filter(|entry| *entry != binary) {
         advice.push_str(&format!(", which {} runs,", journal::display(&entry)));

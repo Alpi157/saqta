@@ -54,6 +54,16 @@ pub fn beside_store(project: &Path) -> io::Result<bool> {
     Err(error.unwrap_or_else(|| io::Error::other("no store path")))
 }
 
+/// The program a shell would run for `name`: the first one on PATH.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|folder| folder.join(name))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
 pub fn user_home() -> Option<PathBuf> {
     std::path::absolute(env::var_os("HOME")?).ok()
 }
