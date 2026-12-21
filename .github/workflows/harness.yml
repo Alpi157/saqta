@@ -33,8 +33,8 @@ jobs:
       PROPTEST_MAX_SHRINK_ITERS: '20000'
     steps:
       - uses: actions/checkout@v4
-      - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal
+      - name: Install the pinned Rust
+        run: scripts/install-toolchain.sh
       - name: Choose the seed
         env:
           EVENT: ${{ github.event_name }}
