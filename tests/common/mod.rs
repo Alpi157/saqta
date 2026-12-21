@@ -83,6 +83,8 @@ impl Sandbox {
             "SAQTA_TEST_ABORT_CLOSE",
             "SAQTA_TEST_STOP_UNDO",
             "SAQTA_TEST_ABORT_UNDO_FINALIZE",
+            "SAQTA_TEST_ABORT_UNDO_MARKED",
+            "SAQTA_TEST_ABORT_GC",
             "SAQTA_TEST_TEMP_ROOT",
             "SAQTA_TEST_SNAPSHOT_FAIL",
             "SAQTA_TEST_EFFECT_WRITE_FAIL",

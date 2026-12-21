@@ -21,6 +21,7 @@ mod restore;
 mod rotation;
 mod rules;
 mod sessions;
+mod stats;
 mod supervisor;
 mod sys;
 
@@ -227,6 +228,16 @@ fn main() {
         )
         .subcommand(clap::Command::new("status"))
         .subcommand(
+            clap::Command::new("stats")
+                .about("Print counts for a feedback form: no paths, names or command text")
+                .arg(
+                    clap::Arg::new("json")
+                        .long("json")
+                        .help("Print the same counts as JSON")
+                        .action(clap::ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
             clap::Command::new("gc")
                 .about("Collect expired retained content")
                 .arg(
@@ -322,6 +333,7 @@ fn main() {
         }
         Some(("uninstall", m)) if m.get_flag("all") => install::uninstall_all(),
         Some(("uninstall", m)) => install::uninstall_project(agent(m), m.get_one("project")),
+        Some(("stats", m)) => stats::run(m.get_flag("json")),
         Some(("doctor", m)) => doctor::run(m.get_flag("json")),
         Some(("exec", m)) => exec::run(m),
         Some(("log", m)) => journal::log(

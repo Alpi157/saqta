@@ -142,6 +142,9 @@ pub fn prepare(home: &Path) -> io::Result<()> {
     if fresh {
         json_write(&home.join("gc-attempt"), &now())?;
         crate::sessions::start_complete(home)?;
+        // Without it, stats says that its counts start late. A count is never
+        // a reason to leave a command unprotected.
+        let _ = crate::stats::ledger::begin(home);
     }
     private_file(&home.join("next-id"))?;
     Ok(())

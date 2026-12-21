@@ -125,11 +125,7 @@ pub fn run(json_output: bool) -> Result<i32> {
         ),
     );
     let cwd = std::env::current_dir()?;
-    if fs::read_to_string("/proc/version")
-        .unwrap_or_default()
-        .to_lowercase()
-        .contains("microsoft")
-    {
+    if wsl() {
         add(
             "WSL",
             if cwd.starts_with("/mnt") {
@@ -281,8 +277,7 @@ fn claude_code(add: &mut dyn FnMut(&str, &str, String)) {
     let Ok(home) = paths::home() else {
         return;
     };
-    let week = crate::journal::now().saturating_sub(UNCLAIMED_DAYS * 86_400_000_000_000);
-    let (_, recent) = crate::claude::hook::unclaimed(&home, week);
+    let (_, recent) = unclaimed(&home);
     if recent > 0 {
         add(
             "Claude Code commands",
@@ -293,7 +288,20 @@ fn claude_code(add: &mut dyn FnMut(&str, &str, String)) {
         );
     }
 }
-const UNCLAIMED_DAYS: u64 = 7;
+pub const UNCLAIMED_DAYS: u64 = 7;
+
+/// Claude Code commands Saqta didn't recognize: in all, and lately.
+pub fn unclaimed(home: &Path) -> (u64, u64) {
+    let since = crate::journal::now().saturating_sub(UNCLAIMED_DAYS * 86_400_000_000_000);
+    crate::claude::hook::unclaimed(home, since)
+}
+
+pub fn wsl() -> bool {
+    fs::read_to_string("/proc/version")
+        .unwrap_or_default()
+        .to_lowercase()
+        .contains("microsoft")
+}
 
 fn inside_sandbox() -> bool {
     let pid1 = fs::read("/proc/1/comm").unwrap_or_default();
