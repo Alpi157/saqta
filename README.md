@@ -2,6 +2,19 @@
 
 Saqta is an undo layer for AI coding agents on Linux and WSL2. Saqta preserves files before deletion, replacement and in-place writes, records creations, and restores a command's effects in reverse order.
 
+## Install (alpha)
+
+For Claude Code on WSL2 or Linux, with Ubuntu 22.04 or newer on x86_64:
+
+```sh
+curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.1/install.sh | sh
+```
+
+Then run `saqta init` in each project you want protected. Start with the
+[quick start](docs/quick-start.md).
+
+## From source
+
 ```sh
 cargo build --release --locked
 saqta doctor
@@ -20,7 +33,7 @@ reason and next action on stderr. Use `saqta status` to find open holds and
 is itself undoable. `saqta dismiss ID`, also from a separate terminal, closes a
 hold and keeps your files as they are. See [rules and configuration](docs/rules.md).
 
-For Claude Code, run `saqta init --claude` in the project from your own terminal
+For Claude Code, run `saqta init` in the project from your own terminal
 and restart Claude Code. See [Claude Code](docs/claude-code.md) and [Codex](docs/codex.md).
 
 Undo runs in your own terminal. It refuses while a command's background tree is running, after a previous undo, or when a touched path has changed since the command. `saqta undo 1 --force` restores despite newer paths and keeps displaced entries under the printed undo folder with a recovery map. When a folder above a path it must make again is gone or is now a file, plain undo refuses; `--force` moves the file aside like any newer version and makes the folder. If the folder a command renamed is no longer at its new name, `--force` makes the old folder again, empty, and restores the paths below it. A file the command only grew keeps no copy. If a later command changed it, undo it first; if it was replaced outside Saqta, `--force` leaves it as it is, says so, and undoes the rest. `--dry-run` lists conflicts and the proposed changes. A refreshed `.git/index` or `.git/worktrees/*/index` never blocks undo: Saqta keeps the newer index and restores the matching pre-command index. Existing M2 journals need no migration. `log` shows local time and duration; `log` and `show` also accept `--json` with raw nanoseconds.
@@ -52,7 +65,7 @@ commands it kept.
 
 The default store is `$XDG_DATA_HOME/saqta` or `$HOME/.local/share/saqta`. `SAQTA_HOME` overrides it. `SAQTA_MAX_COPY` limits individual copies in bytes, defaulting to 256 MiB. Hard-linked captures have no size limit. The journal reports uncaptured changes that could need undo as `not protected`. Saqta skips kernel and volatile filesystems, including tmpfs. When system `/tmp` is on a disk filesystem, its files are captured and classified as regenerable. A tmpfs `/tmp` is skipped like any other tmpfs. Append opens are captured too.
 
-Two hard links modified in place may return as separate files. Capture does not promise power-loss durability or protect against hostile filesystem races. Status: pre-alpha. Don't rely on it yet.
+Two hard links modified in place may return as separate files. Capture does not promise power-loss durability or protect against hostile filesystem races. Status: alpha. Keep your usual backups.
 
 Rename-over capture can exceed the 25 µs added-cost target, especially when the
 command and supervisor share two SMT threads of one core. On the Ryzen 9 9900X

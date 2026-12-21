@@ -1037,6 +1037,65 @@ fn uninstall_keeps_new_foreign_hook_bytes() {
     assert!(fragment.contains("preserve"));
 }
 
+/// The person wrote these files again without Saqta's entries: not a byte
+/// changes. A file that can't be parsed is refused, and named.
+#[test]
+fn uninstall_leaves_files_without_saqtas_entries_alone() {
+    let (s, p) = capture_fixture("own-files");
+    let mut g = s.command("git");
+    g.args(["--no-optional-locks", "init", "-q"]).arg(&p);
+    assert_success(&run(g));
+    let (hooks, config) = (p.join(".codex/hooks.json"), p.join(".codex/config.toml"));
+    for (h, c) in [
+        ("", ""),
+        ("{}", "model = 'x' # mine\n"),
+        (
+            "{ \"hooks\": {\"PreToolUse\":[ ]} }",
+            "[sandbox_workspace_write]\nwritable_roots = [ '/somewhere' ]\n",
+        ),
+    ] {
+        assert_success(&init(&s, &p, false));
+        fs::write(&hooks, h).unwrap();
+        fs::write(&config, c).unwrap();
+        let o = init(&s, &p, true);
+        assert_success(&o);
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        for f in [&hooks, &config] {
+            let line = format!(
+                "{} holds nothing of Saqta's, so it stays as it is",
+                f.display()
+            );
+            assert!(said.lines().any(|l| l == line), "{said}");
+        }
+        assert_eq!(fs::read_to_string(&hooks).unwrap(), h);
+        assert_eq!(fs::read_to_string(&config).unwrap(), c);
+        fs::remove_file(&hooks).unwrap();
+        fs::remove_file(&config).unwrap();
+    }
+    assert_success(&init(&s, &p, false));
+    for (f, reason) in [
+        (&hooks, "expected ident at line 1 column 2"),
+        (&config, "TOML parse error at line 1, column 4"),
+    ] {
+        let kept = fs::read(f).unwrap();
+        fs::write(f, "no such format").unwrap();
+        let before = tree_hash(&p);
+        let o = init(&s, &p, true);
+        assert_eq!(o.status.code(), Some(125));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            format!(
+                "saqta: {}: {reason}. Fix that file by hand, then run this command again.\n",
+                f.display()
+            )
+        );
+        assert_tree(&before, &p);
+        fs::write(f, kept).unwrap();
+    }
+    assert_success(&init(&s, &p, true));
+    assert!(!hooks.exists() && !config.exists());
+}
+
 #[test]
 fn doctor_inside_systemd_named_namespace_checks_actual_capture() {
     let s = Sandbox::new("doctor-systemd");

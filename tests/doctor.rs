@@ -166,7 +166,10 @@ fn cli_help_describes_commands_and_arguments() {
     command.arg("--version");
     let o = run(command);
     assert_success(&o);
-    assert_eq!(o.stdout, b"saqta 0.1.0\n");
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!("saqta {}\n", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -194,4 +197,163 @@ fn supervised_doctor_reports_info_without_store_write_attempts() {
             .iter()
             .any(|e| e["op"] == "blocked")
     );
+}
+
+fn check<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    value["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+}
+fn program(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+/// Doctor's text output and exit code, with `folders` as the whole PATH.
+fn doctor_text(s: &Sandbox, folders: &[&Path]) -> (Option<i32>, String) {
+    let mut c = s.saqta(&["doctor"]);
+    c.env("PATH", std::env::join_paths(folders).unwrap());
+    let o = run(c);
+    (
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn doctor_starts_with_the_version() {
+    let s = Sandbox::new("doctor-version");
+    let (code, text) = doctor_text(&s, &[Path::new("/usr/bin")]);
+    assert_eq!(code, Some(0), "{text}");
+    let first = format!("ok: Saqta: version {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(text.lines().next(), Some(first.as_str()));
+    assert_eq!(doctor(&s)["checks"][0]["name"], "Saqta");
+}
+
+#[test]
+fn doctor_warns_when_path_finds_another_saqta() {
+    let s = Sandbox::new("doctor-path");
+    let ours = Path::new(BIN).parent().unwrap();
+    let other = s.dir.join("cargo-bin");
+    program(&other.join("saqta"), "#!/bin/sh\necho 'saqta 0.0.1'\n");
+    // A folder and a file that can't run are no saqta.
+    let odd = s.dir.join("odd");
+    fs::create_dir_all(odd.join("saqta")).unwrap();
+    let line = |folders: &[&Path]| {
+        let (code, text) = doctor_text(&s, folders);
+        assert_eq!(code, Some(0), "{text}");
+        text.lines()
+            .find(|l| l.contains(": PATH: "))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        line(&[&other, ours]),
+        format!(
+            "warn: PATH: saqta runs {}, not this binary, {BIN}; remove the one you don't use, or put this one's folder first on your PATH",
+            other.join("saqta").display()
+        )
+    );
+    assert_eq!(
+        line(&[&odd, ours, &other]),
+        "ok: PATH: saqta runs this binary"
+    );
+    // A link to this binary is this binary.
+    let links = s.dir.join("links");
+    fs::create_dir(&links).unwrap();
+    std::os::unix::fs::symlink(BIN, links.join("saqta")).unwrap();
+    assert_eq!(line(&[&links, &other]), "ok: PATH: saqta runs this binary");
+    assert_eq!(
+        line(&[&odd]),
+        format!("info: PATH: no saqta on this PATH; this binary is {BIN}")
+    );
+}
+
+/// The version is shown, never judged. A claude that doesn't answer costs a
+/// bounded wait, and a missing one nothing.
+#[test]
+fn doctor_shows_the_claude_code_version() {
+    let s = Sandbox::new("doctor-claude");
+    let bin = s.dir.join("claude-bin");
+    let claude = |text: &str| {
+        program(&bin.join("claude"), text);
+        let started = std::time::Instant::now();
+        let (code, text) = doctor_text(&s, &[&bin, Path::new("/usr/bin"), Path::new("/bin")]);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        text.lines()
+            .find(|l| l.contains(": claude: "))
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        claude("#!/bin/sh\n[ \"$1\" = --version ] && echo '99.0.0 (Claude Code)'\n").as_deref(),
+        Some("ok: claude: 99.0.0 (Claude Code)")
+    );
+    assert_eq!(
+        claude("#!/bin/sh\nexit 3\n").as_deref(),
+        Some("warn: claude: version unknown: it doesn't answer")
+    );
+    let slow = format!("#!/bin/sh\nexec sleep 61 # {}\n", s.tag);
+    assert_eq!(
+        claude(&slow).as_deref(),
+        Some("warn: claude: version unknown: it doesn't answer in time")
+    );
+    fs::remove_file(bin.join("claude")).unwrap();
+    let (_, text) = doctor_text(&s, &[&bin]);
+    assert!(!text.contains(": claude: "), "{text}");
+}
+
+/// Only the last week counts, and nothing in the line says what or where.
+#[test]
+fn doctor_counts_unrecognized_claude_commands_without_paths() {
+    let s = Sandbox::new("doctor-unclaimed");
+    let logs = Path::new(&s.env[OsStr::new("SAQTA_HOME")]).join("logs");
+    fs::create_dir(&logs).unwrap();
+    let day = 86_400_000_000_000u64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let line = |age: u64, reason: &str| format!("{} {reason}\n", now - age);
+    let marker = "claude hook: unclaimed marker /secret-place/claude/pending/x.json";
+    let old = [
+        line(8 * day, marker),
+        line(day, "claude hook: input larger than 64 MiB; not read"),
+        "not a log line\n\u{fffd}\n".into(),
+    ]
+    .concat();
+    fs::write(logs.join("hook.log"), &old).unwrap();
+    assert!(check(&doctor(&s), "Claude Code commands").is_none());
+    let recent = [old, line(6 * day, marker), line(0, marker)].concat();
+    fs::write(logs.join("hook.log"), recent).unwrap();
+    let value = doctor(&s);
+    let found = check(&value, "Claude Code commands").unwrap();
+    assert_eq!(found["status"], "warn");
+    assert_eq!(
+        found["advice"],
+        "Saqta didn't recognize 2 of Claude's commands in the last 7 days. Claude Code may now run commands in a way this Saqta doesn't know: update Saqta, or report it with the output of saqta stats"
+    );
+}
+
+#[test]
+fn doctor_fails_on_another_filesystem_than_the_store() {
+    let s = Sandbox::new("doctor-filesystem");
+    let supervised: &[&str] = &["exec", "--", BIN, "doctor"];
+    for args in [&["doctor"][..], supervised] {
+        let mut c = s.saqta(args);
+        c.env("SAQTA_TEST_OTHER_FILESYSTEM", &s.dir);
+        let o = run(c);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let line = text.lines().find(|l| l.contains(": SAQTA_HOME: ")).unwrap();
+        assert!(line.starts_with("fail: "), "{line}");
+        assert!(
+            line.contains("; same filesystem: false") && line.ends_with(
+                ". Undo across filesystems isn't safe yet: a file with two names can end up only in the store (planned for a later version). Keep projects under ~ (in WSL, not under /mnt/c)."
+            ),
+            "{line}"
+        );
+    }
 }

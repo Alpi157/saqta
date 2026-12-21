@@ -1,18 +1,12 @@
 //! Project-local Codex installation and inspection.
 use crate::{
     hook,
-    install::{self, CODEX, Change, Install},
-    journal,
-    output::Progress,
-    paths,
+    install::{self, CODEX, Change, Install, Out, Part},
+    journal, paths,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-};
+use std::{fs, os::unix::ffi::OsStrExt, path::Path};
 
 fn command() -> Result<String> {
     Ok(format!(
@@ -82,29 +76,27 @@ fn config_edit(bytes: &[u8], home: &Path, remove: bool) -> Result<Vec<u8>> {
     }
     Ok(doc.to_string().into_bytes())
 }
-pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
-    let project = install::root(project)?;
-    let home = paths::home()?;
-    let _lock = install::lock(&home)?;
-    let mut rows = install::read(&home, &CODEX)?;
-    let key = journal::display(&project);
-    let mut out = Progress::new(std::io::stdout());
-    if remove {
-        install::uninstall(
-            &home,
-            &CODEX,
-            &mut rows,
-            &key,
-            &mut out,
-            |c, current, cmd| remove_owned(c, current, cmd, &home).map(Some),
-        )?;
-        return Ok(0);
+/// Uninstall Codex from the project recorded as `key`.
+pub fn remove(home: &Path, key: &str, out: &mut Out) -> Result<()> {
+    let mut rows = install::read(home, &CODEX)?;
+    let plan = install::plan_removal(&rows, key, |c, current, cmd| {
+        remove_owned(c, current, cmd, home)
+    })?;
+    match plan {
+        Some(plan) => install::remove(home, &CODEX, &mut rows, plan, out),
+        None => {
+            install::nothing_installed(key, out);
+            Ok(())
+        }
     }
-    install::refuse_saqta_repository(&project)?;
+}
+pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
+    let mut rows = install::read(home, &CODEX)?;
+    let key = journal::display(project);
     if rows.iter().any(|r| r.project == key) {
         out.line(format_args!("Already configured {}", key));
-        next_steps(&mut out);
-        return Ok(0);
+        next_steps(out);
+        return Ok(());
     }
     let cmd = command()?;
     let codex = project.join(".codex");
@@ -117,22 +109,22 @@ pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
         hooks.clone(),
         hooks_edit(&install::read_or_empty(&hooks)?, &cmd, false)?,
         &mut changes,
-        &mut out,
+        out,
     )?;
     install::record(
         config.clone(),
-        config_edit(&install::read_or_empty(&config)?, &home, false)?,
+        config_edit(&install::read_or_empty(&config)?, home, false)?,
         &mut changes,
-        &mut out,
+        out,
     )?;
     install::exclude(
-        &project,
+        project,
         &[".codex/hooks.json", ".codex/config.toml"],
         &mut changes,
-        &mut out,
+        out,
     )?;
     install::commit(
-        &home,
+        home,
         &CODEX,
         &mut rows,
         Install {
@@ -140,13 +132,13 @@ pub fn configure(project: Option<&PathBuf>, remove: bool) -> Result<i32> {
             changes,
             command: cmd,
         },
-        &mut out,
+        out,
     )?;
     out.line(format_args!("Recorded project {}", key));
-    next_steps(&mut out);
-    Ok(0)
+    next_steps(out);
+    Ok(())
 }
-fn next_steps(out: &mut Progress<std::io::Stdout>) {
+fn next_steps(out: &mut Out) {
     out.line(format_args!("Open Codex in this project, type /hooks, and trust the three saqta hooks. Then run `saqta doctor` through Codex to check that protection works inside the sandbox."));
 }
 pub fn status() -> Result<i32> {
@@ -187,21 +179,44 @@ pub fn status() -> Result<i32> {
     journal::log(5, false)
 }
 
-// Undo the exact changed span when surrounding bytes have been edited. Refuse an
-// ambiguous match rather than discard newer settings. JSON removal is structural.
-fn remove_owned(c: &Change, current: &[u8], cmd: &str, home: &Path) -> Result<Vec<u8>> {
+// Undo the exact changed span when surrounding bytes have been edited. Without
+// one such span, take out the entries themselves. A file that holds none stays.
+fn remove_owned(c: &Change, current: &[u8], cmd: &str, home: &Path) -> Result<Part> {
+    let hooks = c.path.ends_with("hooks.json");
+    if !hooks && !c.path.ends_with("config.toml") {
+        return install::remove_lines(c, current);
+    }
     if let Some(out) = install::remove_span(c, current) {
-        return Ok(out);
+        return Ok(Part::Restore(out));
     }
-    let old = c.before.as_deref().unwrap_or_default();
-    if c.path.ends_with("hooks.json") {
-        return remove_hooks(current, cmd, old);
-    }
-    if c.path.ends_with("config.toml") {
-        // toml_edit retains user comments and formatting for the other values.
-        return config_edit(current, home, true);
-    }
-    Err(install::ambiguous(&c.path))
+    let left = if hooks {
+        remove_hooks(current, cmd, c.before.as_deref().unwrap_or_default())
+    } else {
+        remove_root(current, home)
+    };
+    let left = left.map_err(|e| {
+        // A TOML error goes on for lines, with a picture of the place.
+        let reason = e.to_string();
+        let reason = reason.lines().next().unwrap_or("it can't be parsed");
+        install::fix_by_hand(format_args!("{}: {reason}", c.path))
+    })?;
+    Ok(if left == current {
+        Part::Clean
+    } else {
+        Part::Restore(left)
+    })
+}
+fn remove_root(bytes: &[u8], home: &Path) -> Result<Vec<u8>> {
+    // toml_edit retains user comments and formatting for the other values.
+    let left = config_edit(bytes, home, true)?;
+    let doc = std::str::from_utf8(bytes)?.parse::<toml_edit::DocumentMut>()?;
+    let there = doc
+        .get("sandbox_workspace_write")
+        .and_then(|t| t.get("writable_roots"))
+        .and_then(toml_edit::Item::as_array)
+        .is_some_and(|roots| roots.iter().any(|r| r.as_str() == home.to_str()));
+    // Without our root, the edit would still add an empty list.
+    Ok(if there { left } else { bytes.to_vec() })
 }
 fn json_end(bytes: &[u8], start: usize) -> Result<usize> {
     let mut stream =
@@ -238,6 +253,9 @@ fn members(bytes: &[u8], start: usize) -> Result<Vec<(String, usize, usize)>> {
     Ok(result)
 }
 fn remove_hooks(bytes: &[u8], cmd: &str, original: &[u8]) -> Result<Vec<u8>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
     let _: Value = serde_json::from_slice(bytes)?;
     let before: Value = if original.is_empty() {
         json!({})
@@ -247,11 +265,12 @@ fn remove_hooks(bytes: &[u8], cmd: &str, original: &[u8]) -> Result<Vec<u8>> {
     let mut out = bytes.to_vec();
     loop {
         let bytes = &out;
-        let hooks = members(bytes, skip(bytes, 0))?
+        let Some((_, hooks, _)) = members(bytes, skip(bytes, 0))?
             .into_iter()
             .find(|(k, _, _)| k == "hooks")
-            .context("missing hooks")?
-            .1;
+        else {
+            break;
+        };
         let mut remove = None;
         'events: for (event, start, _) in members(bytes, hooks)? {
             if !matches!(event.as_str(), "PreToolUse" | "PostToolUse") {

@@ -5,6 +5,7 @@ use crate::{
     paths,
     restore::dependencies::{self, Keep},
     rules::Policy,
+    stats::ledger,
     sys,
 };
 use anyhow::{Result, bail};
@@ -51,13 +52,17 @@ pub fn quantity(s: &str, age: bool) -> Result<u64> {
     n.checked_mul(factor)
         .ok_or_else(|| anyhow::anyhow!("quantity is too large"))
 }
+/// What the store takes. `saqta stats` asks while gc may be deleting, so
+/// anything that goes away at any point of the walk counts as nothing.
 pub fn store_size(home: &Path) -> io::Result<u64> {
     fn walk(p: &Path, seen: &mut HashSet<(u64, u64)>) -> io::Result<u64> {
-        let m = match fs::symlink_metadata(p) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
+        match measure(p, seen) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            size => size,
+        }
+    }
+    fn measure(p: &Path, seen: &mut HashSet<(u64, u64)>) -> io::Result<u64> {
+        let m = fs::symlink_metadata(p)?;
         if m.is_dir() {
             let mut size = 0u64;
             for e in fs::read_dir(p)? {
@@ -307,6 +312,67 @@ fn remove_tombstones(home: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// Fault injection: a collection that is killed at a step of deleting whole
+/// commands.
+fn abort_for_test(_step: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SAQTA_TEST_ABORT_GC").is_some_and(|s| s == _step) {
+        sys::exit(86);
+    }
+}
+/// What a collection tells `saqta stats` (decision 0056). It never decides
+/// what goes: a command whose counts can't be read or saved is deleted all the
+/// same, and its counts are lost.
+#[derive(Default)]
+struct Counts {
+    /// Commands whose counts couldn't be read, and why the first couldn't.
+    unread: BTreeSet<u64>,
+    reason: Option<String>,
+    /// Counts the ledger couldn't take yet.
+    unsaved: ledger::Leaving,
+}
+impl Counts {
+    /// Make the commands' counts durable before anything of theirs goes.
+    fn save(&mut self, home: &Path, commands: &[&Candidate]) {
+        for c in commands {
+            let id = c.meta.id;
+            let command = ledger::Command::read(home, id)
+                .and_then(|c| c.ok_or_else(|| anyhow::anyhow!("its meta is gone")));
+            if let Err(e) = &command {
+                self.unread.insert(id);
+                self.reason
+                    .get_or_insert_with(|| format!("command {id}: {e:#}"));
+            }
+            self.unsaved.insert(id, command.ok());
+        }
+        abort_for_test("counting");
+        if ledger::leave(home, &self.unsaved).is_ok() {
+            self.unsaved.clear();
+        }
+        abort_for_test("counted");
+    }
+    /// After the last deletion: tidy the ledger. Until then, and if that
+    /// fails, what it holds is counted all the same. Returns one line when
+    /// counts are lost.
+    fn settle(mut self, home: &Path) -> Option<String> {
+        abort_for_test("deleted");
+        if let Err(e) = ledger::settle(home, &self.unsaved) {
+            self.unread.extend(self.unsaved.keys());
+            self.reason
+                .get_or_insert_with(|| format!("can't write stats.json: {e}"));
+        }
+        // One that couldn't be deleted can still be counted later.
+        let gone = |id: &&u64| !home.join("cmd").join(id.to_string()).exists();
+        let lost = self.unread.iter().filter(gone).count();
+        (lost > 0).then(|| {
+            format!(
+                "the counts of {lost} collected command{} are lost to saqta stats: {}",
+                if lost == 1 { "" } else { "s" },
+                self.reason.unwrap_or_default()
+            )
+        })
+    }
+}
 fn collect_whole(home: &Path, c: &Candidate, dry: bool, kind: &'static str) -> Result<Collection> {
     let mut paths = whole_paths(home, c)?;
     paths.sort_by_key(|p| p == &c.folder);
@@ -324,6 +390,9 @@ fn collect_whole(home: &Path, c: &Candidate, dry: bool, kind: &'static str) -> R
         bytes += path_size(&p)?;
         if dry || !p.exists() {
             continue;
+        }
+        if p == c.folder {
+            abort_for_test("half");
         }
         if p == hold {
             remove_hold(home, c.meta.id)?;
@@ -542,25 +611,30 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         .iter()
         .map(|item| (item.id, item.bytes))
         .collect();
-    let mut removed = BTreeSet::new();
-    for c in &eligible {
-        if old(c) && (!held_back(c) || group_ages_out) {
-            let mut item = match collect_whole(home, c, dry, "age") {
-                Ok(item) => item,
-                Err(e) => {
-                    errors.push(format!("command {}: {e:#}", c.meta.id));
-                    removed.insert(c.meta.id);
-                    continue;
-                }
-            };
-            if dry {
-                item.bytes = item
-                    .bytes
-                    .saturating_sub(*content_bytes.get(&c.meta.id).unwrap_or(&0));
+    let aged = eligible.iter().copied();
+    let aged: Vec<_> = aged
+        .filter(|c| old(c) && (!held_back(c) || group_ages_out))
+        .collect();
+    // Tried once: the size pass below doesn't try them again.
+    let removed: BTreeSet<_> = aged.iter().map(|c| c.meta.id).collect();
+    let mut counts = Counts::default();
+    if !dry {
+        counts.save(home, &aged);
+    }
+    for c in aged {
+        let mut item = match collect_whole(home, c, dry, "age") {
+            Ok(item) => item,
+            Err(e) => {
+                errors.push(format!("command {}: {e:#}", c.meta.id));
+                continue;
             }
-            collections.push(item);
-            removed.insert(c.meta.id);
+        };
+        if dry {
+            item.bytes = item
+                .bytes
+                .saturating_sub(*content_bytes.get(&c.meta.id).unwrap_or(&0));
         }
+        collections.push(item);
     }
     let mut after = if dry {
         before.saturating_sub(collections.iter().map(|c| c.bytes).sum())
@@ -573,6 +647,9 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         }
         if removed.contains(&c.meta.id) || held_back(c) {
             continue;
+        }
+        if !dry {
+            counts.save(home, &[c]);
         }
         let mut item = match collect_whole(home, c, dry, "size") {
             Ok(item) => item,
@@ -592,6 +669,9 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
             store_size(home)?
         };
         collections.push(item);
+    }
+    if !dry {
+        errors.extend(counts.settle(home));
     }
     drop(locks);
     Ok(Report {
@@ -831,7 +911,7 @@ fn finish(home: &Path, result: Result<Report>) -> Option<Report> {
                     let _ = fs::remove_file(home.join("last-gc-error"));
                 }
             }
-            let _ = journal::json_write(&home.join("last-gc"), &journal::now());
+            let _ = journal::json_write(&home.join(LAST), &journal::now());
             Some(report)
         }
         Err(e) => {
@@ -840,6 +920,8 @@ fn finish(home: &Path, result: Result<Report>) -> Option<Report> {
         }
     }
 }
+/// When the last collection finished.
+pub const LAST: &str = "last-gc";
 /// A whole-store deferral, kept for `status` until a real collection.
 const DEFERRED: &str = "last-gc-deferred";
 /// The last gc's errors. `last-gc-error` keeps its old meaning: the kept
@@ -876,7 +958,7 @@ fn rotate(home: &Path) {
     }
 }
 pub fn status(home: &Path) -> Result<()> {
-    let last = journal::read_json_optional::<u64>(&home.join("last-gc"))?
+    let last = journal::read_json_optional::<u64>(&home.join(LAST))?
         .map(sys::local_time)
         .transpose()?
         .unwrap_or_else(|| "never".into());

@@ -391,3 +391,26 @@ fn fail_open_fallback_starts_commands_with_default_sigpipe() {
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(stderr.starts_with("[saqta] not protected: "), "{stderr}");
 }
+
+/// Each record names the Saqta that ran it. One from an older Saqta has no
+/// version, and show says nothing about it.
+#[test]
+fn show_names_the_version_that_ran_a_command() {
+    let (s, p) = capture_fixture("exec-version");
+    assert_success(&script(&s, &p, "true"));
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(shown(&s, 1)["meta"]["saqta_version"], version);
+    let text = |s: &Sandbox| {
+        let o = run(s.saqta(&["show", "1"]));
+        assert_success(&o);
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let line = format!("ran under saqta {version}");
+    assert!(text(&s).lines().any(|l| l == line), "{}", text(&s));
+    let meta = std::path::Path::new(&s.env[OsStr::new("SAQTA_HOME")]).join("cmd/1/meta");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("saqta_version");
+    fs::write(&meta, old.to_string()).unwrap();
+    assert!(shown(&s, 1)["meta"].get("saqta_version").is_none());
+    assert!(!text(&s).contains("ran under saqta"));
+}

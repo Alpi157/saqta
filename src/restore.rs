@@ -1898,7 +1898,38 @@ fn restore_effects(
     Ok(())
 }
 
+#[derive(Debug)]
+struct AlreadyUndone(u64);
+impl std::fmt::Display for AlreadyUndone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "command {} already undone", self.0)
+    }
+}
+impl std::error::Error for AlreadyUndone {}
+
 pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> Result<i32> {
+    // An undo that fails before it changes a file was refused. Stats counts
+    // those, and the command's folder counts the ones that finish.
+    let mut refusable = !dry_run;
+    let result = undo(id, dry_run, force, verbose, resume, &mut refusable);
+    if refusable
+        // A repeat: there is nothing left to undo.
+        && result.as_ref().is_err_and(|e| !e.is::<AlreadyUndone>())
+        && let Ok(home) = paths::home_location()
+    {
+        crate::stats::ledger::undo_refused(&home, id);
+    }
+    result
+}
+
+fn undo(
+    id: u64,
+    dry_run: bool,
+    force: bool,
+    verbose: bool,
+    resume: bool,
+    refusable: &mut bool,
+) -> Result<i32> {
     // Fault-injection handshake: stop before undo can change anything. A parent
     // can observe T in /proc without racing a fast one-file resume.
     #[cfg(debug_assertions)]
@@ -1907,6 +1938,8 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
     }
     let mut output = Progress::new(io::stdout());
     if std::env::var_os("SAQTA_SUPERVISED").is_some() {
+        // Nothing in the store can be written from here.
+        *refusable = false;
         bail!("run undo in your own terminal");
     }
     let home = paths::home()?;
@@ -1937,7 +1970,7 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
         bail!("command {id}'s tree is still running");
     }
     if r.undone && !resume {
-        bail!("command {id} already undone");
+        return Err(AlreadyUndone(id).into());
     }
     let folder = home.join("cmd").join(id.to_string());
     let release_from = folder.join("release-from");
@@ -1954,13 +1987,16 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
     sys::flock_exclusive(lock.as_raw_fd(), true).context("another undo is in progress")?;
     if folder.join("undone").exists() {
         if resume && folder.join("undo-in-progress").exists() {
+            crate::stats::ledger::note_undo(&folder, force, true);
             fs::remove_file(folder.join("undo-in-progress"))?;
             output.line(format_args!("finished undoing command {id}"));
             return Ok(0);
         }
-        bail!("command {id} already undone");
+        return Err(AlreadyUndone(id).into());
     }
     if resume && crate::hold::pending(&home, id) {
+        // This finishes an automatic restore. It isn't an undo.
+        *refusable = false;
         crate::hold::resume(&home, r, force)?;
         if !folder.join("end").exists() {
             journal::Journal::reopen(home.clone(), id)?.end(77 << 8)?;
@@ -1995,7 +2031,7 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
         .join("q/main")
         .join(format!("undo-{id}-{}", r.meta.start_ns));
     let qpath = home.join("q/main").join(id.to_string());
-    apply(
+    let (result, began) = apply_tracked(
         r,
         Apply {
             home: &home,
@@ -2011,7 +2047,9 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
             automatic: false,
             seal: None,
         },
-    )
+    );
+    *refusable &= !began;
+    result
 }
 
 pub struct Apply<'a> {
@@ -2069,7 +2107,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             let _ = fs::remove_file(folder.join("undo-in-progress"));
             return Ok(0);
         }
-        bail!("command {id} already undone");
+        return Err(AlreadyUndone(id).into());
     }
     // Only a failed effect or outcome write makes the log incomplete.
     // Saqta's other failures are warnings and never refuse (decision 0050).
@@ -2553,6 +2591,9 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     if resuming {
         undo.checked = Some(undo.recovery.cursor);
     }
+    if !automatic {
+        crate::stats::ledger::note_undo(folder, force, resuming);
+    }
     if !resuming {
         undo.save_state()?;
         journal::synced_json_write(
@@ -2620,6 +2661,11 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             sys::exit(86);
         }
         journal::mark_undone(folder)?;
+        #[cfg(debug_assertions)]
+        if !automatic && std::env::var_os("SAQTA_TEST_ABORT_UNDO_MARKED").is_some_and(|s| s == "1")
+        {
+            sys::exit(86);
+        }
         fs::remove_file(folder.join("undo-in-progress"))?;
         Ok(())
     });

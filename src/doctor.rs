@@ -8,12 +8,14 @@ use std::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
     },
+    path::Path,
 };
 pub fn run(json_output: bool) -> Result<i32> {
     let mut checks = Vec::<Value>::new();
     let mut add = |name: &str, status: &str, advice: String| {
         checks.push(json!({"name":name,"status":status,"advice":advice}));
     };
+    add("Saqta", "ok", format!("version {}", crate::VERSION));
     let release = fs::read_to_string("/proc/sys/kernel/osrelease")?;
     let mut parts = release
         .trim()
@@ -123,11 +125,7 @@ pub fn run(json_output: bool) -> Result<i32> {
         ),
     );
     let cwd = std::env::current_dir()?;
-    if fs::read_to_string("/proc/version")
-        .unwrap_or_default()
-        .to_lowercase()
-        .contains("microsoft")
-    {
+    if wsl() {
         add(
             "WSL",
             if cwd.starts_with("/mnt") {
@@ -147,7 +145,7 @@ pub fn run(json_output: bool) -> Result<i32> {
         Ok(home) => {
             let (kind, free) = sys::filesystem(&CString::new(home.as_os_str().as_bytes())?)?;
             let metadata = fs::metadata(&home)?;
-            let same = metadata.dev() == fs::metadata(&cwd)?.dev();
+            let same = paths::beside_store(&cwd)?;
             let shared = metadata.permissions().mode() & 0o066 != 0;
             let writable = if supervised {
                 None
@@ -166,9 +164,11 @@ pub fn run(json_output: bool) -> Result<i32> {
             }
             add(
                 "SAQTA_HOME",
-                if supervised {
+                if !same {
+                    "fail"
+                } else if supervised {
                     "info"
-                } else if !can_write || !same || shared {
+                } else if !can_write || shared {
                     "warn"
                 } else {
                     "ok"
@@ -183,15 +183,15 @@ pub fn run(json_output: bool) -> Result<i32> {
                     } else {
                         ""
                     },
-                    if same {
-                        ""
-                    } else {
-                        "; deletes there will be copied instead of hard-linked"
-                    },
                     if can_write {
                         ""
                     } else {
                         "; cannot write run files"
+                    },
+                    if same {
+                        String::new()
+                    } else {
+                        format!(". {}", paths::OTHER_FILESYSTEM)
                     }
                 ),
             );
@@ -202,7 +202,9 @@ pub fn run(json_output: bool) -> Result<i32> {
             format!("cannot create home: {e}; commands can still run"),
         ),
     }
+    path(&mut add);
     crate::git::doctor(&mut add);
+    claude_code(&mut add);
     if inside_sandbox() {
         match capture_probe() {
             Ok(()) => add("inside Codex sandbox", "ok", "capture works".into()),
@@ -233,6 +235,72 @@ pub fn run(json_output: bool) -> Result<i32> {
         println!("note: {note}");
     }
     Ok(if failed { 1 } else { 0 })
+}
+
+/// Whether typing `saqta` runs this binary.
+fn path(add: &mut dyn FnMut(&str, &str, String)) {
+    let display = crate::journal::display;
+    let Ok(this) = std::env::current_exe() else {
+        return;
+    };
+    let file = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    match paths::on_path("saqta") {
+        Some(first) if file(&first) == file(&this) => {
+            add("PATH", "ok", "saqta runs this binary".into());
+        }
+        Some(first) => add(
+            "PATH",
+            "warn",
+            format!(
+                "saqta runs {}, not this binary, {}; remove the one you don't use, or put this one's folder first on your PATH",
+                display(&first),
+                display(&this)
+            ),
+        ),
+        None => add(
+            "PATH",
+            "info",
+            format!("no saqta on this PATH; this binary is {}", display(&this)),
+        ),
+    }
+}
+
+/// Claude Code's version, and whether it lately ran commands in a way Saqta
+/// doesn't know. A version alone is never a problem: it changes every week.
+fn claude_code(add: &mut dyn FnMut(&str, &str, String)) {
+    if let Some(claude) = paths::on_path("claude") {
+        match crate::git::version_line(&claude) {
+            Ok(version) => add("claude", "ok", version),
+            Err(reason) => add("claude", "warn", format!("version unknown: {reason}")),
+        }
+    }
+    let Ok(home) = paths::home() else {
+        return;
+    };
+    let (_, recent) = unclaimed(&home);
+    if recent > 0 {
+        add(
+            "Claude Code commands",
+            "warn",
+            format!(
+                "Saqta didn't recognize {recent} of Claude's commands in the last {UNCLAIMED_DAYS} days. Claude Code may now run commands in a way this Saqta doesn't know: update Saqta, or report it with the output of saqta stats"
+            ),
+        );
+    }
+}
+pub const UNCLAIMED_DAYS: u64 = 7;
+
+/// Claude Code commands Saqta didn't recognize: in all, and lately.
+pub fn unclaimed(home: &Path) -> (u64, u64) {
+    let since = crate::journal::now().saturating_sub(UNCLAIMED_DAYS * 86_400_000_000_000);
+    crate::claude::hook::unclaimed(home, since)
+}
+
+pub fn wsl() -> bool {
+    fs::read_to_string("/proc/version")
+        .unwrap_or_default()
+        .to_lowercase()
+        .contains("microsoft")
 }
 
 fn inside_sandbox() -> bool {

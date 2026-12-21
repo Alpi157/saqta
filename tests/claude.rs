@@ -562,11 +562,10 @@ fn init_refuses_saqta_repo() {
     );
     assert_eq!(fs::read(&settings).ok(), before);
     assert!(!c.script().exists());
-    // Exactly one of --codex and --claude.
+    // --codex and --claude exclude each other. Without either, init means
+    // Claude Code (tests/setup.rs).
     let both = c.saqta(&["init", "--codex", "--claude"]);
     assert_eq!(both.status.code(), Some(2));
-    let neither = c.saqta(&["init"]);
-    assert_eq!(neither.status.code(), Some(2));
 }
 
 #[test]
@@ -658,7 +657,11 @@ fn uninstall_refuses_ambiguity() {
     let registry = fs::read(c.home.join("claude-installs.json")).unwrap();
     let o = c.uninstall();
     assert!(!o.status.success());
-    assert!(stderr(&o).contains("changed ambiguously"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).ends_with("Fix that file by hand, then run this command again.\n"),
+        "{}",
+        stderr(&o)
+    );
     assert_eq!(fs::read(c.settings()).unwrap(), bytes);
     assert_eq!(
         fs::read(c.project.join(".git/info/exclude")).unwrap(),
@@ -2111,18 +2114,13 @@ fn uninstall_removes_an_m7a_install() {
 }
 
 #[test]
-fn init_on_old_install_advises_reinstall() {
-    const ADVICE: &str = "Its Claude Code hooks are from an older Saqta. Run saqta uninstall --claude, then saqta init --claude.";
+fn init_repairs_an_old_install() {
     let c = setup("claude-old-install");
+    fs::create_dir(c.project.join(".claude")).unwrap();
+    let original = b"{ \"model\" : \"x\" }\n";
+    fs::write(c.settings(), original).unwrap();
     make_m7a_install(&c);
     let settings = fs::read(c.settings()).unwrap();
-    let o = c.init();
-    assert_success(&o);
-    let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.contains("Already configured"), "{out}");
-    assert!(out.lines().any(|l| l == ADVICE), "{out}");
-    // Never upgraded in place.
-    assert_eq!(fs::read(c.settings()).unwrap(), settings);
     let status = String::from_utf8_lossy(&c.saqta(&["status"]).stdout).into_owned();
     assert!(status.contains("hooks 2/10"), "{status}");
     let doctor: Value = serde_json::from_slice(&c.saqta(&["doctor", "--json"]).stdout).unwrap();
@@ -2138,14 +2136,30 @@ fn init_on_old_install_advises_reinstall() {
         check["advice"]
             .as_str()
             .unwrap()
-            .ends_with("exec-form hooks 2/10; deny rules 9/9; run saqta uninstall --claude, then saqta init --claude"),
+            .ends_with("exec-form hooks 2/10; deny rules 9/9; run saqta init"),
         "{check}"
     );
-    // After reinstalling, init says nothing more.
-    assert_success(&c.uninstall());
-    assert_success(&c.init());
+    // Status and doctor change nothing. Init removes the old setup, then
+    // installs this one.
+    assert_eq!(fs::read(c.settings()).unwrap(), settings);
     let o = c.init();
-    assert!(!String::from_utf8_lossy(&o.stdout).contains(ADVICE));
+    assert_success(&o);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let repairing = format!(
+        "Repairing {}: its Claude Code settings are from another saqta binary or an older version",
+        c.project.display()
+    );
+    assert!(out.lines().any(|l| l == repairing), "{out}");
+    assert!(out.contains("Restart Claude Code in this project"), "{out}");
+    let status = String::from_utf8_lossy(&c.saqta(&["status"]).stdout).into_owned();
+    assert!(status.contains("hooks 10/10"), "{status}");
+    // A second init finds nothing to repair.
+    let again = String::from_utf8_lossy(&c.init().stdout).into_owned();
+    assert!(again.contains("Already configured"), "{again}");
+    assert!(!again.contains("Repairing"), "{again}");
+    // Uninstall still returns the exact bytes from before the old install.
+    assert_success(&c.uninstall());
+    assert_eq!(fs::read(c.settings()).unwrap(), original);
 }
 
 // A subagent's rejected call is recorded in its own transcript. Its marker must

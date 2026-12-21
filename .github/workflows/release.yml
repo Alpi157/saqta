@@ -1,0 +1,102 @@
+name: Release
+# A pushed tag v* publishes a release (decision 0055). Pull requests that touch
+# the release, and manual runs, are dry runs: they do everything except
+# publishing and attesting, and keep the same files as a workflow artifact.
+# The steps are in scripts/release.sh, so they also run outside CI.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release.sh
+      - scripts/install.sh
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    # glibc 2.35, so the binary runs on Ubuntu 22.04 and newer.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Refuse a tag that must not be published
+        if: github.event_name == 'push'
+        run: scripts/release.sh check-tag "$GITHUB_REF_NAME"
+      - name: Install the pinned Rust
+        run: scripts/install-toolchain.sh
+      # No build cache: what is published comes from this commit alone.
+      - name: Run the full test suite
+        run: |
+          mkdir -p target/ci-logs
+          cargo test --locked --no-fail-fast 2>&1 | tee target/ci-logs/full.log
+      - run: cargo build --release --locked
+      - run: scripts/release.sh check-glibc target/release/saqta
+      - run: scripts/release.sh package target/release/saqta target/release-files
+      - name: Smoke-test the release files
+        run: |
+          mkdir -p target/ci-logs
+          scripts/release.sh smoke target/release-files 2>&1 | tee target/ci-logs/smoke.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: target/release-files/
+          if-no-files-found: error
+      - name: Summarize test failures
+        if: failure()
+        run: scripts/ci-failure-summary.sh target/ci-logs >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep test evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence-release-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            target/ci-logs/
+            tests/harness.proptest-regressions
+            target/saqta-tests/**/logs/
+            target/saqta-tests/harness-*/
+  attest:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release-files
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release-files/saqta-*-x86_64-linux-gnu
+  publish:
+    if: github.event_name == 'push'
+    needs: [build, attest]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release-files
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release.sh publish "$GITHUB_REF_NAME" release-files

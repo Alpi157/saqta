@@ -83,6 +83,8 @@ impl Sandbox {
             "SAQTA_TEST_ABORT_CLOSE",
             "SAQTA_TEST_STOP_UNDO",
             "SAQTA_TEST_ABORT_UNDO_FINALIZE",
+            "SAQTA_TEST_ABORT_UNDO_MARKED",
+            "SAQTA_TEST_ABORT_GC",
             "SAQTA_TEST_TEMP_ROOT",
             "SAQTA_TEST_SNAPSHOT_FAIL",
             "SAQTA_TEST_EFFECT_WRITE_FAIL",
@@ -91,6 +93,7 @@ impl Sandbox {
             "SAQTA_TEST_ABORT_BEFORE_SIZES",
             "SAQTA_TEST_BOOT_ID",
             "SAQTA_TEST_HIDE_SYSTEM_GIT",
+            "SAQTA_TEST_OTHER_FILESYSTEM",
         ] {
             env.remove(OsStr::new(key));
         }
@@ -174,6 +177,32 @@ impl Sandbox {
             .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
             .collect()
     }
+    /// Wait until no saqta of this sandbox runs. That includes a background
+    /// collector, and the wrapper: it starts the collector after its run
+    /// marker is gone, and before it exits itself.
+    pub fn wait_for_saqta(&self, limit: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + limit;
+        let mut quiet = false;
+        loop {
+            let running: Vec<String> = fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|e| saqta_in(e.ok()?.file_name().to_str()?.parse().ok()?, &self.dir))
+                .collect();
+            // Twice: one look can pass the place of a new collector just
+            // before its wrapper starts it and exits.
+            if running.is_empty() && quiet {
+                return Ok(());
+            }
+            quiet = running.is_empty();
+            if !quiet && Instant::now() >= deadline {
+                return Err(format!(
+                    "saqta still runs {limit:?} after the test in {}, which stays: {running:?}",
+                    self.dir.display()
+                ));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     pub fn wait_file(&self, file: &str) {
         wait_until(Duration::from_secs(3), || {
             self.dir.join(file).metadata().is_ok_and(|m| m.len() > 0)
@@ -207,11 +236,59 @@ pub fn verify_build(output: &Output, expected: &Path) -> Result<(), String> {
 }
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if !thread::panicking() {
-            wait_until(Duration::from_secs(3), || self.run_markers().is_empty());
-            fs::remove_dir_all(&self.dir).unwrap();
+        if thread::panicking() {
+            return;
+        }
+        wait_until(Duration::from_secs(3), || self.run_markers().is_empty());
+        // Some tests delay their collector by seconds.
+        if let Err(running) = self.wait_for_saqta(Duration::from_secs(30)) {
+            panic!("{running}");
+        }
+        if let Err(e) = fs::remove_dir_all(&self.dir) {
+            panic!(
+                "can't delete the sandbox {}: {e}; left: {:?}",
+                self.dir.display(),
+                files_under(&self.dir)
+            );
         }
     }
+}
+
+/// The command line of `pid` when it is a saqta of the sandbox at `dir`. Every
+/// process a test starts has the sandbox's paths in its environment, and a
+/// background collector inherits them.
+fn saqta_in(pid: i32, dir: &Path) -> Option<String> {
+    let read = |file: &str| fs::read(format!("/proc/{pid}/{file}")).ok();
+    // The name stays with a fork, and with a copy of the binary elsewhere.
+    if !read("comm")?.starts_with(b"saqta") {
+        return None;
+    }
+    let environment = read("environ")?;
+    let dir = bytes(dir);
+    if environment.is_empty() {
+        // One that is just starting has none yet. A zombie never will.
+        let stat = read("stat")?;
+        let state = stat.iter().rposition(|&b| b == b')')? + 2;
+        if stat.get(state) == Some(&b'Z') {
+            return None;
+        }
+    } else if !environment.windows(dir.len()).any(|b| b == dir) {
+        return None;
+    }
+    let command = String::from_utf8_lossy(&read("cmdline")?).replace('\0', " ");
+    Some(format!("{pid} {}", command.trim_end()))
+}
+/// What is left in a folder that can't be deleted, however it changes.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![dir.to_owned()];
+    let mut next = 0;
+    while let Some(p) = found.get(next) {
+        let entries = fs::read_dir(p).into_iter().flatten().flatten();
+        let entries: Vec<_> = entries.map(|e| e.path()).collect();
+        found.extend(entries);
+        next += 1;
+    }
+    found.split_off(1)
 }
 
 pub fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {

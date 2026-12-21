@@ -449,7 +449,10 @@ fn agent_command_collects_an_old_command_without_cli_use() {
         start.elapsed()
     ));
     wait_until(Duration::from_secs(20), || !home(&s).join("cmd/1").exists());
-    assert!(home(&s).join("last-gc").exists());
+    // The collector records the collection just after its last deletion.
+    wait_until(Duration::from_secs(20), || {
+        home(&s).join("last-gc").exists()
+    });
     // The day is reserved: the next command starts no second collection.
     let stamp = fs::read(home(&s).join("gc-attempt")).unwrap();
     assert_success(&script(&s, &p, "true"));
@@ -477,6 +480,33 @@ fn collector_survives_sigterm_to_the_command_group() {
         .status();
     assert!(home(&s).join("cmd/1").exists(), "collector waits first");
     wait_until(Duration::from_secs(20), || !home(&s).join("cmd/1").exists());
+    // It goes on writing after that deletion.
+    s.wait_for_saqta(Duration::from_secs(20)).unwrap();
+    assert!(home(&s).join("last-gc").exists(), "it finished its work");
+}
+
+/// A sandbox is deleted only when its background collector is done, also when
+/// that starts late. Otherwise the two race, or the collector makes the
+/// deleted folder again.
+#[test]
+fn a_sandbox_waits_for_its_background_collector() {
+    let (mut s, p) = old_command("gc-outlives-command");
+    let dir = s.dir.clone();
+    s.env.insert("SAQTA_TEST_GC_DELAY_MS".into(), "1000".into());
+    assert_success(&script(&s, &p, "true"));
+    assert_eq!(s.run_markers(), [0; 0]);
+    // The bound names what still runs.
+    let error = s.wait_for_saqta(Duration::ZERO).unwrap_err();
+    assert!(error.contains(" gc --auto --daily\"]"), "{error}");
+    assert!(error.contains(dir.to_str().unwrap()), "{error}");
+    assert!(home(&s).join("cmd/1").exists(), "it hasn't begun");
+    // Another sandbox isn't held up.
+    let other = Sandbox::new("gc-elsewhere");
+    other.wait_for_saqta(Duration::ZERO).unwrap();
+    drop(s);
+    assert!(!dir.exists());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!dir.exists(), "nothing made it again");
 }
 /// A collector never runs inside a supervised process.
 #[test]

@@ -21,8 +21,23 @@ mod restore;
 mod rotation;
 mod rules;
 mod sessions;
+mod stats;
 mod supervisor;
 mod sys;
+
+/// This build's version, from Cargo.toml.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The integration that --claude or --codex names.
+fn agent(m: &clap::ArgMatches) -> Option<&'static install::Registry> {
+    if m.get_flag("claude") {
+        Some(&install::CLAUDE)
+    } else if m.get_flag("codex") {
+        Some(&install::CODEX)
+    } else {
+        None
+    }
+}
 
 fn main() {
     #[cfg(debug_assertions)]
@@ -77,7 +92,7 @@ fn main() {
     }
     let cli = clap::Command::new("saqta")
         .about("Run coding agent commands under a seccomp supervisor")
-        .version(env!("CARGO_PKG_VERSION"))
+        .version(VERSION)
         .subcommand_required(true)
         .subcommand(
             clap::Command::new("doctor")
@@ -213,6 +228,16 @@ fn main() {
         )
         .subcommand(clap::Command::new("status"))
         .subcommand(
+            clap::Command::new("stats")
+                .about("Print counts for a feedback form: no paths, names or command text")
+                .arg(
+                    clap::Arg::new("json")
+                        .long("json")
+                        .help("Print the same counts as JSON")
+                        .action(clap::ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
             clap::Command::new("gc")
                 .about("Collect expired retained content")
                 .arg(
@@ -249,37 +274,48 @@ fn main() {
                         .action(clap::ArgAction::SetTrue),
                 ),
         );
-    let cli = ["init", "uninstall"].into_iter().fold(cli, |cli, name| {
-        cli.subcommand(
-            clap::Command::new(name)
-                .about(if name == "init" {
-                    "Protect one project's agent commands"
-                } else {
-                    "Remove Saqta from one project"
-                })
-                .arg(
-                    clap::Arg::new("codex")
-                        .long("codex")
-                        .help("Codex project hooks")
-                        .action(clap::ArgAction::SetTrue),
-                )
-                .arg(
-                    clap::Arg::new("claude")
-                        .long("claude")
-                        .help("Claude Code shell prefix and hooks")
-                        .action(clap::ArgAction::SetTrue),
-                )
-                .group(
-                    clap::ArgGroup::new("agent")
-                        .args(["codex", "claude"])
-                        .required(true)
-                        .multiple(false),
-                )
-                .arg(
-                    clap::Arg::new("project").value_parser(clap::value_parser!(std::path::PathBuf)),
-                ),
-        )
-    });
+    let agents = |command: clap::Command, claude: &'static str, codex: &'static str| {
+        command
+            .arg(
+                clap::Arg::new("claude")
+                    .long("claude")
+                    .help(claude)
+                    .action(clap::ArgAction::SetTrue)
+                    .conflicts_with("codex"),
+            )
+            .arg(
+                clap::Arg::new("codex")
+                    .long("codex")
+                    .help(codex)
+                    .action(clap::ArgAction::SetTrue),
+            )
+            .arg(
+                clap::Arg::new("project")
+                    .help("A folder in the project's git repository (default: the current one)")
+                    .value_parser(clap::value_parser!(std::path::PathBuf)),
+            )
+    };
+    let cli = cli
+        .subcommand(agents(
+            clap::Command::new("init").about("Protect one project's agent commands"),
+            "Set up Claude Code (the default)",
+            "Set up Codex",
+        ))
+        .subcommand(
+            agents(
+                clap::Command::new("uninstall")
+                    .about("Remove Saqta from one project, or from every project"),
+                "Remove only the Claude Code setup",
+                "Remove only the Codex setup",
+            )
+            .arg(
+                clap::Arg::new("all")
+                    .long("all")
+                    .help("Remove Saqta from every project it was set up in")
+                    .action(clap::ArgAction::SetTrue)
+                    .conflicts_with_all(["claude", "codex", "project"]),
+            ),
+        );
     let m = cli.get_matches();
     let result = match m.subcommand() {
         Some(("status", _)) => codex::status(),
@@ -292,16 +328,12 @@ fn main() {
                 .map_or("5GB", String::as_str),
             m.get_flag("json"),
         ),
-        Some((name @ ("init" | "uninstall"), m)) if m.get_flag("claude") => {
-            claude::install::configure(
-                m.get_one::<std::path::PathBuf>("project"),
-                name == "uninstall",
-            )
+        Some(("init", m)) => {
+            install::init(agent(m).unwrap_or(&install::CLAUDE), m.get_one("project"))
         }
-        Some((name @ ("init" | "uninstall"), m)) => codex::configure(
-            m.get_one::<std::path::PathBuf>("project"),
-            name == "uninstall",
-        ),
+        Some(("uninstall", m)) if m.get_flag("all") => install::uninstall_all(),
+        Some(("uninstall", m)) => install::uninstall_project(agent(m), m.get_one("project")),
+        Some(("stats", m)) => stats::run(m.get_flag("json")),
         Some(("doctor", m)) => doctor::run(m.get_flag("json")),
         Some(("exec", m)) => exec::run(m),
         Some(("log", m)) => journal::log(

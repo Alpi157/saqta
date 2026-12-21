@@ -3,7 +3,9 @@
 Run `saqta init --codex` in your project's git repository, outside Codex.
 You can also pass the project directory explicitly. Saqta uses the canonical
 git root. It refuses its own repository because its tests run supervisors and
-the kernel allows one seccomp listener per process chain.
+the kernel allows one seccomp listener per process chain. It also refuses a
+folder outside a git repository, and a project on another filesystem than the
+store, for the reasons in [Claude Code](claude-code.md).
 
 Init adds three project hooks in `.codex/hooks.json`: Bash before execution,
 apply_patch before execution, and apply_patch after execution. Each points at
@@ -73,10 +75,23 @@ that the captured pre-image matches the sample bytes. It reports
 
 # Uninstall
 
-Run `saqta uninstall --codex [PROJECT]` outside Codex. Unchanged installation
-files return to their exact original bytes. Files created by init are removed.
-Later unrelated edits are retained where ownership can be proved. An ambiguous
-edit causes refusal before settings are changed. Keep both versions and review
-the named file, rather than discarding newer settings. Backups remain available.
-The project leaves the protected-project list. Journals and kept file versions
-remain available for undo.
+Run `saqta uninstall --codex [PROJECT]` outside Codex. Without `--codex` it
+removes the project's Claude Code installation too, and `saqta uninstall --all`
+removes every recorded project's. Unchanged installation files return to their
+exact original bytes. Files created by init are removed. After later edits only
+Saqta's own entries are removed. Uninstall refuses before it changes anything
+when it can't read a file, or when one of Saqta's lines is in
+`.git/info/exclude` more than once. The message names the file and says what to
+correct by hand. Backups remain available. The project leaves the
+protected-project list. Journals and kept file versions remain available for
+undo.
+
+Uninstall forgets a project whose folder you deleted, and writes nothing there.
+A settings file you deleted isn't made again; the rest is cleaned up. A file
+that holds nothing of Saqta's, as in a fresh clone, stays as it is.
+
+`saqta init --codex` doesn't repair a recorded project. If you deleted its Codex
+files or cloned it again, run `saqta uninstall --codex` there, then init. Before
+you move a project, uninstall Codex there and init at the new place: in a moved
+or copied project Saqta doesn't recognize its own Codex entries, and uninstall
+leaves them.
