@@ -328,15 +328,34 @@ fn same_session_uses_file_identity_and_missing_session_does_not_share() {
     assert_eq!(fs::read_to_string(p.join(".env.user")).unwrap(), "two\n");
 }
 
+/// A path as a message shows it.
+fn message_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let mut shown: String = path.chars().take(77).collect();
+    if shown.len() < path.len() {
+        shown.push_str("...");
+    }
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-".contains(&b);
+    if shown.bytes().all(plain) {
+        shown
+    } else {
+        format!("'{shown}'")
+    }
+}
+
 #[test]
 fn repository_database_and_irreplaceable_home_have_distinct_messages() {
-    let (s, p) = fixture("rules-database");
+    // A short name, so that the message has room for the whole project path.
+    let (s, p) = fixture("r5");
     repo(&s, &p);
     fs::write(p.join(".git/description"), "description").unwrap();
     let o = script(&s, &p, "rm .git/description");
     assert_eq!(
         err(&o),
-        "[saqta 1] Restored 1 repository database file that a non-git process discarded:\n  .git/description\n  Use git to change the repository database.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+        format!(
+            "[saqta 1] Restored 1 repository database file that a non-git process discarded:\n  .git/description\n  Use git to change the repository database. If you used git, ask the user to run saqta doctor in {} in a separate terminal.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n",
+            message_path(&p)
+        )
     );
     held(&o, "[saqta 1] Restored 1 repository database file");
     assert!(p.join(".git/description").exists());
@@ -347,12 +366,7 @@ fn repository_database_and_irreplaceable_home_have_distinct_messages() {
     fs::write(docs.join("my draft"), "draft").unwrap();
     let o = script(&s, &p, "rm -- \"$HOME/Documents/my draft\"");
     held(&o, "[saqta 1] Restored 1 file in irreplaceable folders");
-    let shown_path = docs.join("my draft").to_string_lossy().into_owned();
-    let shown_path = if shown_path.chars().count() > 77 {
-        format!("{}...", shown_path.chars().take(77).collect::<String>())
-    } else {
-        format!("'{shown_path}'")
-    };
+    let shown_path = message_path(&docs.join("my draft"));
     assert_eq!(
         err(&o),
         format!(

@@ -372,7 +372,7 @@ impl Rule {
         if count > 3 {
             listed.push_str(&format!(" (+{} more)", count - 3));
         }
-        let advice = match self {
+        let advice: &str = match self {
             Self::R1 if mostly_dirty => "\n  To set changes aside, use: git stash -u",
             Self::R1 => "\n  Review the command and narrow the paths it changes.",
             Self::R2 => {
@@ -380,7 +380,12 @@ impl Rule {
             }
             Self::R3 => "\n  Move the files aside or ask the user before discarding them.",
             Self::R4 => "\n  Ask the user before replacing or deleting these files.",
-            Self::R5 => "\n  Use git to change the repository database.",
+            // Git itself lands here when Saqta doesn't trust it (decision 0054).
+            // Doctor answers for the folder it runs in, so name the folder.
+            Self::R5 => &format!(
+                "\n  Use git to change the repository database. If you used git, ask the user to run saqta doctor in {} in a separate terminal.",
+                message_path(project)
+            ),
             Self::R6 => "\n  Ask the user before changing files in these folders.",
         };
         // R1 stops the command, so only the other rules let it run to the end.

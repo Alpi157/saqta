@@ -1,6 +1,11 @@
 mod common;
 use common::*;
-use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+    path::Path,
+};
 
 fn doctor(s: &Sandbox) -> serde_json::Value {
     let mut command = s.command(BIN);
@@ -29,6 +34,19 @@ fn doctor_json_reports_functional_probe_and_setuid_note() {
             .any(|c| c["name"] == "functional probe" && c["status"] == "ok")
     );
     assert!(obj["note"].as_str().unwrap().contains("no_new_privs"));
+}
+/// `saqta doctor | head -1`: like other tools, doctor ends without a word
+/// when its reader is gone.
+#[test]
+fn doctor_is_silent_when_its_reader_is_gone() {
+    let s = Sandbox::new("doctor_is_silent_when_its_reader_is_gone");
+    for args in [&["doctor"][..], &["doctor", "--json"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let o = s.saqta(args).stdout(writer).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{args:?}");
+        assert_eq!(o.status.signal(), Some(libc::SIGPIPE), "{args:?}");
+    }
 }
 #[test]
 fn doctor_shows_filesystem_name_and_free_gib() {
