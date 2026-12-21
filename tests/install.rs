@@ -600,3 +600,16 @@ fn only_a_matching_tag_on_main_is_published() {
     assert!(!publish(&merged).status.success());
     assert!(!calls.exists());
 }
+
+/// People copy the install line from the docs, and it names a version.
+#[test]
+fn the_docs_install_this_version() {
+    let line = format!(
+        "curl -fsSL https://github.com/Alpi157/saqta/releases/download/v{}/install.sh | sh",
+        env!("CARGO_PKG_VERSION")
+    );
+    for doc in ["README.md", "docs/quick-start.md"] {
+        let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(doc)).unwrap();
+        assert!(text.lines().any(|l| l == line), "{doc} needs: {line}");
+    }
+}

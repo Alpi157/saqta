@@ -1,9 +1,17 @@
 # Protect a Claude Code project
 
-Run `saqta init --claude` in your project's git repository, in your own
-terminal. You can also pass the project directory explicitly. Saqta uses the
-canonical git root. It refuses its own repository because its tests run
-supervisors and the kernel allows one seccomp listener per process chain.
+New to Saqta on WSL2? Start with the [quick start](quick-start.md).
+
+Run `saqta init` in your project's git repository, in your own terminal.
+`saqta init --claude` does the same. You can also pass the project directory
+explicitly. Saqta uses the canonical git root. It refuses, and changes nothing:
+
+- a folder that isn't in a git repository. Run `git init` there first.
+- a project on another filesystem than the store (`SAQTA_HOME`). In WSL that
+  includes everything under `/mnt/c`. Undo across filesystems isn't safe yet: a
+  file with two names can end up only in the store. Keep projects under `~`.
+- its own repository, because its tests run supervisors and the kernel allows
+  one seccomp listener per process chain.
 
 Init writes `$SAQTA_HOME/bin/claude-shell`, a small script that runs the binary
 you used for init. It then adds three things to `.claude/settings.local.json`:
@@ -28,10 +36,11 @@ Restart Claude Code in the project, then ask Claude to run `saqta doctor`.
 It should report `this command runs under the shell prefix and a supervisor`.
 `saqta status` lists Claude Code installations next to Codex ones.
 
-A project set up by an older Saqta has fewer hooks. `saqta doctor` and
-`saqta init --claude` then say so. Run `saqta uninstall --claude`, then
-`saqta init --claude`. Saqta never upgrades the settings in place, because
-uninstall restores the exact bytes it recorded.
+Run `saqta init` again after you move the binary, install it elsewhere, or
+upgrade to a Saqta with other hooks. `saqta doctor` says when that is needed.
+Init then repairs the project: it uninstalls and installs again, so a later
+uninstall still restores the exact bytes from before Saqta. If uninstall would
+refuse, init refuses with the same reason and changes nothing.
 
 # What is protected
 
@@ -118,18 +127,22 @@ can no longer run.
 
 # Uninstall
 
-Run `saqta uninstall --claude [PROJECT]` in your own terminal. An unchanged
-settings file returns to its exact original bytes, and a file init created is
-removed. After later edits, for example permissions Claude Code added, Saqta
-removes only its own entries. If it can't prove what is its own, it refuses
-before changing anything. The script goes when no project uses it.
+Run `saqta uninstall [PROJECT]` in your own terminal. It removes every Saqta
+installation recorded for the project, Claude Code's and Codex's. `--claude` or
+`--codex` removes only that one. `saqta uninstall --all` does it for every
+recorded project. It names each project, goes on past one it must refuse, and
+exits with an error if it refused any.
+
+An unchanged settings file returns to its exact original bytes, and a file init
+created is removed. After later edits, for example permissions Claude Code
+added, Saqta removes only its own entries. If it can't prove what is its own,
+it refuses before changing anything. The script goes when no project uses it.
 
 # Limits
 
 Moving the saqta binary makes the script print one warning and run commands
-unprotected. Running init again only rewrites the script and says "Already
-configured", so the hooks keep the old path. Run `saqta uninstall --claude`,
-then `saqta init --claude`. If a hook can't write its marker, an agent
+unprotected, and the hooks stop working. Run `saqta init` in each project with
+the binary at its new place. If a hook can't write its marker, an agent
 command is treated as yours. MCP stdio servers started through the prefix would
 run supervised as your commands for their whole life. `/exit` with background
 jobs is unmeasured. A plugin hook runs outside Saqta. Run `saqta release` or

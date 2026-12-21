@@ -3,7 +3,9 @@
 Run `saqta init --codex` in your project's git repository, outside Codex.
 You can also pass the project directory explicitly. Saqta uses the canonical
 git root. It refuses its own repository because its tests run supervisors and
-the kernel allows one seccomp listener per process chain.
+the kernel allows one seccomp listener per process chain. It also refuses a
+folder outside a git repository, and a project on another filesystem than the
+store, for the reasons in [Claude Code](claude-code.md).
 
 Init adds three project hooks in `.codex/hooks.json`: Bash before execution,
 apply_patch before execution, and apply_patch after execution. Each points at
@@ -73,10 +75,12 @@ that the captured pre-image matches the sample bytes. It reports
 
 # Uninstall
 
-Run `saqta uninstall --codex [PROJECT]` outside Codex. Unchanged installation
-files return to their exact original bytes. Files created by init are removed.
-Later unrelated edits are retained where ownership can be proved. An ambiguous
-edit causes refusal before settings are changed. Keep both versions and review
-the named file, rather than discarding newer settings. Backups remain available.
-The project leaves the protected-project list. Journals and kept file versions
-remain available for undo.
+Run `saqta uninstall --codex [PROJECT]` outside Codex. Without `--codex` it
+removes the project's Claude Code installation too, and `saqta uninstall --all`
+removes every recorded project's. Unchanged installation files return to their
+exact original bytes. Files created by init are removed. Later unrelated edits
+are retained where ownership can be proved. An ambiguous edit causes refusal
+before settings are changed. Keep both versions and review the named file,
+rather than discarding newer settings. Backups remain available. The project
+leaves the protected-project list. Journals and kept file versions remain
+available for undo.
