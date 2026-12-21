@@ -3,6 +3,7 @@ mod context;
 mod procfs;
 use crate::{
     classify::{self, GitDeletion, Indexes},
+    git,
     journal::{self, Detail, Effect, Journal, State},
     liveness,
     rules::{Breaker, Policy},
@@ -1080,7 +1081,7 @@ impl Capture {
                 if e.op == "create"
                     && e.path.ends_with(".lock")
                     && classify::git_database(&journal::path(&e.path)?)
-                    && classify::git_process(n.pid)
+                    && git::process(n.pid)
                 {
                     git_lock = Some(index);
                 }
@@ -1110,7 +1111,7 @@ impl Capture {
                         .is_some_and(|st| self.original_links.contains_key(&(st.dev, st.ino)));
                 let database = classify::git_database(&path);
                 if database {
-                    e.note.git = classify::git_process(n.pid);
+                    e.note.git = git::process(n.pid);
                 }
                 let Some(before) = e.note.before.as_ref().filter(|s| !s.directory()) else {
                     continue;
@@ -1148,9 +1149,7 @@ impl Capture {
                 }
                 match git {
                     Some((_, _, true)) => {}
-                    Some((root, tracked, false))
-                        if tracked || (deleted && classify::git_process(n.pid)) =>
-                    {
+                    Some((root, tracked, false)) if tracked || (deleted && git::process(n.pid)) => {
                         if !e.quarantine.is_empty()
                             && matches!(before.mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK)
                         {

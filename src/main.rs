@@ -6,6 +6,7 @@ mod doctor;
 mod exec;
 mod filter;
 mod gc;
+mod git;
 #[cfg(debug_assertions)]
 mod harness;
 mod hold;

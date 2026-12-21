@@ -35,27 +35,6 @@ fn repository(path: &Path, policy: &Policy) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
-fn git_binary() -> Option<&'static Path> {
-    [Path::new("/usr/bin/git"), Path::new("/bin/git")]
-        .into_iter()
-        .find(|p| p.is_file())
-}
-
-pub fn git_process(pid: u32) -> bool {
-    let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    let Some(actual) = identity(&PathBuf::from(format!("/proc/{pid}/exe"))) else {
-        return false;
-    };
-    [
-        "/usr/bin/git",
-        "/bin/git",
-        "/usr/lib/git-core/git",
-        "/usr/libexec/git-core/git",
-    ]
-    .iter()
-    .any(|p| identity(Path::new(p)) == Some(actual))
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Birth {
     dev: u64,
@@ -571,7 +550,8 @@ impl GitView {
 }
 
 fn git(root: &Path, folder: &Path, args: &[&str], input: &[u8]) -> Result<(i32, Vec<u8>)> {
-    let binary = git_binary().ok_or_else(|| io::Error::other("system git is unavailable"))?;
+    let binary =
+        crate::git::binary().ok_or_else(|| io::Error::other("system git is unavailable"))?;
     let scratch = folder.join("git-query");
     let mut data = journal::private_file(&scratch)?;
     data.set_len(0)?;

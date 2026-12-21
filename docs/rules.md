@@ -26,6 +26,11 @@ If R1 interrupts Git, Saqta moves surviving locks it observed that command
 create into recovery storage. This lets the next Git command acquire its
 own lock.
 
+Git is the system's git, or the first acceptable `git` on your own PATH, for
+example from Homebrew, asdf or mise (decision 0054). `saqta doctor` names it, or
+says why Saqta trusts none. One inside the project, or one that the agent's
+command picks, doesn't count.
+
 The supervisor loads a repository's initial index when it first needs it.
 Matching size and mtime prove a clean indexed version. During the command,
 uncertain deletions are checked in batches against Git as they approach a

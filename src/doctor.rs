@@ -202,6 +202,7 @@ pub fn run(json_output: bool) -> Result<i32> {
             format!("cannot create home: {e}; commands can still run"),
         ),
     }
+    crate::git::doctor(&mut add);
     if inside_sandbox() {
         match capture_probe() {
             Ok(()) => add("inside Codex sandbox", "ok", "capture works".into()),
