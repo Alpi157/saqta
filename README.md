@@ -35,7 +35,7 @@ still needs manual inspection of its recovery map.
 `saqta gc --dry-run` previews retention. `saqta gc --older-than 7d --max-size 5GB`
 collects regenerable content after one day, then old commands, then oldest
 commands until under the size limit. It protects the newest three commands,
-running or incomplete commands, and interrupted undos. `--json` gives the plan
+commands that may still run, and interrupted undos. `--json` gives the plan
 and byte totals. Durations accept s, m, h, d and w; sizes accept decimal KB, MB
 and GB or binary KiB, MiB and GiB. Store size counts logical bytes in retained
 commands and versions, once per inode. Protected entries can exceed the limit.

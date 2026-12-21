@@ -154,12 +154,18 @@ fn candidates(home: &Path, damaged: &mut Vec<Damaged>) -> Result<Vec<Candidate>>
     rows.sort_by_key(|c| c.meta.id);
     Ok(rows)
 }
+impl Candidate {
+    /// Finished, or without `end` and provably over (decision 0053).
+    fn ended(&self) -> bool {
+        self.folder.join("end").exists() || journal::over(&self.folder, &self.meta)
+    }
+}
 fn protected(home: &Path, c: &Candidate, newest: &BTreeSet<u64>) -> bool {
     newest.contains(&c.meta.id)
         || crate::hold::keeps_command(home, c.meta.id)
         || c.folder.join("undo-in-progress").exists()
         || journal::running(home, &c.meta)
-        || !c.folder.join("end").exists()
+        || !c.ended()
 }
 fn qpath(home: &Path, id: u64) -> PathBuf {
     home.join("q/main").join(id.to_string())
@@ -168,7 +174,7 @@ pub fn expired(folder: &Path) -> Result<BTreeSet<String>> {
     Ok(journal::read_json_optional(&folder.join("expired.json"))?.unwrap_or_default())
 }
 fn collect_content(home: &Path, c: &Candidate, dry: bool) -> Result<Collection> {
-    let effects = journal::read_effects(&c.folder)?;
+    let effects = journal::settled_effects(&c.folder)?;
     let (policy, _) = Policy::load(&journal::path(&c.meta.cwd)?);
     let mut groups: BTreeMap<String, Vec<&journal::Effect>> = BTreeMap::new();
     for e in effects.iter().filter(|e| !e.quarantine.is_empty()) {
@@ -305,11 +311,12 @@ fn collect_whole(home: &Path, c: &Candidate, dry: bool, kind: &'static str) -> R
     let mut paths = whole_paths(home, c)?;
     paths.sort_by_key(|p| p == &c.folder);
     if !dry {
-        let names: BTreeSet<_> = journal::read_effects(&c.folder)?
+        let names: BTreeSet<_> = journal::settled_effects(&c.folder)?
             .into_iter()
             .filter_map(|e| (!e.quarantine.is_empty()).then_some(e.quarantine))
             .collect();
         journal::synced_json_write(&c.folder.join("expired.json"), &names)?;
+        journal::drop_stale_marker(home, &c.meta);
     }
     let hold = crate::hold::directory(home, c.meta.id);
     let mut bytes = 0;
@@ -359,7 +366,7 @@ fn validate_preimages(home: &Path, rows: &[Candidate], damaged: &mut Vec<Damaged
     let mut owners: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
     let mut stale_inodes = BTreeSet::new();
     for c in rows {
-        if !c.folder.join("end").exists()
+        if !c.ended()
             || c.folder.join("undone").exists()
             || c.folder.join("undo-in-progress").exists()
         {
@@ -388,7 +395,7 @@ fn validate_command(
 ) -> Result<()> {
     let expired = expired(&c.folder)?;
     let restored = crate::hold::restored_sequences(home, c.meta.id)?;
-    for e in journal::read_effects(&c.folder)? {
+    for e in journal::settled_effects(&c.folder)? {
         if e.quarantine.is_empty() || expired.contains(&e.quarantine) || restored.contains(&e.seq) {
             continue;
         }

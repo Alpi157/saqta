@@ -57,7 +57,7 @@ pub(super) struct TaskContext {
     pub(super) pid: u32,
     stat: File,
     pub(super) pidfd: Option<OwnedFd>,
-    start: u64,
+    pub(super) start: u64,
     pub(super) mem: Option<File>,
     pub(super) root: Option<ResolutionRoot>,
     pub(super) cwd: Option<Base>,

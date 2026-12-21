@@ -189,6 +189,9 @@ mod tests {
             tool_use_id: None,
             agent_id: None,
             cwd_file: None,
+            place: None,
+            supervisor_start: None,
+            child_start: None,
         }
     }
 

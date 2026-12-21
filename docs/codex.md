@@ -37,7 +37,8 @@ Errors leave the tool unchanged and go to `$SAQTA_HOME/logs/hook.log`.
 The patch hook copies existing named files and records new names before
 apply_patch runs. It saves post-state after the matching tool call. Missing
 post events leave incomplete commands, just as an interrupted supervised command
-does. Use `saqta log`, `saqta show ID` and `saqta undo ID` outside the supervised
+does. gc keeps such a patch until the next boot, because Codex may still apply it.
+Use `saqta log`, `saqta show ID` and `saqta undo ID` outside the supervised
 shell to review and restore. M2's conflict checks and copy size limit still apply.
 The patch hook denies a patch that touches the store, Saqta's config, or the
 agent settings of a protected project or your home directory

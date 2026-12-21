@@ -1932,11 +1932,7 @@ pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> 
         }
     }
     if journal::running(&home, &r.meta)
-        || (r.status == "incomplete"
-            && (journal::process_live(r.meta.child)
-                || r.effects
-                    .iter()
-                    .any(|e| journal::process_live(e.pid as i32))))
+        || (r.status == "incomplete" && r.life == crate::liveness::Life::MayRun)
     {
         bail!("command {id}'s tree is still running");
     }
