@@ -480,6 +480,10 @@ fn collector_survives_sigterm_to_the_command_group() {
         .status();
     assert!(home(&s).join("cmd/1").exists(), "collector waits first");
     wait_until(Duration::from_secs(20), || !home(&s).join("cmd/1").exists());
+    // It goes on writing after that deletion, and holds its lock to the end.
+    let lock = fs::File::open(home(&s).join("gc.lock")).unwrap();
+    wait_until(Duration::from_secs(20), || lock.try_lock().is_ok());
+    assert!(home(&s).join("last-gc").exists(), "it finished its work");
 }
 /// A collector never runs inside a supervised process.
 #[test]
