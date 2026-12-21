@@ -54,7 +54,7 @@ package() {
 }
 
 smoke() {
-  local folder binary scratch version
+  local folder binary scratch version id
   folder=$(cd "$1" && pwd)
   version=$(version)
   binary=$folder/$(name)
@@ -74,7 +74,10 @@ smoke() {
   cp file ../expected
   clean "$binary" exec -c 'echo after > file; echo new > other'
   [[ $(cat file) == after && -e other ]] || fail 'saqta exec did not run the command'
-  clean "$binary" undo 1
+  # Not always command 1: in a container, doctor records one of its own.
+  id=$(clean "$binary" log -n 1 --json | sed -n 's/^ *"id": \([0-9]*\),*$/\1/p')
+  [[ -n $id ]] || fail 'saqta log --json names no command'
+  clean "$binary" undo "$id"
   cmp file ../expected || fail 'saqta undo did not bring the file back'
   [[ ! -e other ]] || fail 'saqta undo left the new file'
   echo "== install.sh"

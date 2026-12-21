@@ -10,7 +10,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Output, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn home(s: &Sandbox) -> PathBuf {
@@ -94,6 +94,20 @@ fn recorded_pids(s: &Sandbox) -> Vec<i32> {
     );
     pids.into_iter().collect()
 }
+/// Every start time command 1 recorded: supervisor, child and effects.
+fn recorded_starts(s: &Sandbox) -> Vec<u64> {
+    let child = fs::read(folder(s, 1).join("child-start")).unwrap();
+    let mut starts = vec![
+        meta(s)["supervisor_start"].as_u64().unwrap(),
+        serde_json::from_slice(&child).unwrap(),
+    ];
+    let log = fs::read_to_string(folder(s, 1).join("effects.log")).unwrap();
+    starts.extend(log.lines().map(|l| {
+        let note: Value = serde_json::from_str(l.split('\t').nth(8).unwrap()).unwrap();
+        note["pid_start"].as_u64().unwrap()
+    }));
+    starts
+}
 fn meta(s: &Sandbox) -> Value {
     serde_json::from_slice(&fs::read(folder(s, 1).join("meta")).unwrap()).unwrap()
 }
@@ -133,6 +147,22 @@ struct Stranger(Child);
 impl Stranger {
     fn new(s: &Sandbox) -> Self {
         Self(s.command("sleep").arg("60").spawn().unwrap())
+    }
+    /// One that started at a later clock tick than every process command 1
+    /// recorded. Start times count ticks of 10 ms, and Saqta rightly takes an
+    /// equal one for the recorded process.
+    fn later(s: &Sandbox) -> Self {
+        let recorded = recorded_starts(s).into_iter().max().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stranger = Self::new(s);
+            if start_time(stranger.pid()) > recorded {
+                return stranger;
+            }
+            drop(stranger);
+            assert!(Instant::now() < deadline, "no later tick than {recorded}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     fn pid(&self) -> i32 {
         self.0.id() as i32
@@ -277,7 +307,7 @@ fn an_earlier_boot_ends_a_command_whose_pids_are_taken() {
 fn a_reused_pid_is_not_the_recorded_process() {
     let (s, p) = capture_fixture("live-reuse");
     dead(&s, &p);
-    let stranger = Stranger::new(&s);
+    let stranger = Stranger::later(&s);
     stranger.takes_pids(&s, false);
     pad(&s, &p);
     assert_eq!(shown(&s, 1)["status"], "incomplete");
@@ -321,7 +351,7 @@ fn a_reused_pid_does_not_block_a_finished_command() {
     let (s, p) = capture_fixture("live-finished");
     fs::write(p.join("old"), b"before").unwrap();
     assert_success(&script(&s, &p, "rm old"));
-    let stranger = Stranger::new(&s);
+    let stranger = Stranger::later(&s);
     stranger.takes_pids(&s, false);
     pad(&s, &p);
     assert_success(&undo(&s, 1));

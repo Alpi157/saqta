@@ -279,6 +279,8 @@ fn an_upgrade_replaces_the_binary_in_one_step() {
     wait_until(std::time::Duration::from_secs(10), || {
         m.home().join("started").exists()
     });
+    // In a container, the installer's doctor recorded a command first.
+    let id = last_id(&m.s);
 
     m.fake_release("9.9.9", &fake_saqta("9.9.9"));
     let o = run(m.command(&["v9.9.9"]));
@@ -301,7 +303,7 @@ fn an_upgrade_replaces_the_binary_in_one_step() {
     fs::write(m.home().join("go"), "").unwrap();
     assert_success(&running.output());
     assert!(!project.join("file").exists());
-    assert_success(&undo(&m.s, 1));
+    assert_success(&undo(&m.s, id));
     assert_eq!(
         fs::read_to_string(project.join("file")).unwrap(),
         "before\n"
