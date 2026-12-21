@@ -307,7 +307,12 @@ fn probe(entry: &Path) -> Result<Found, Reason> {
         if !matches!(line.len(), 40 | 64) || !line.iter().all(u8::is_ascii_hexdigit) {
             return Err("it doesn't answer like git".into());
         }
-        fs::read_link(format!("/proc/{}/exe", child.id())).map_err(|e| e.to_string())
+        fs::read_link(format!("/proc/{}/exe", child.id())).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "it ended before Saqta could see which program it runs".into()
+            }
+            _ => e.to_string(),
+        })
     })?;
     if binary.file_name().is_none_or(|name| name != "git") {
         return Err(format!(
@@ -327,7 +332,9 @@ fn probe(entry: &Path) -> Result<Found, Reason> {
 }
 
 /// Start a git, give it one path to read, and pass its first line of output
-/// to `look` while the process still exists.
+/// to `look` while the process still exists. The path is in the pipe before
+/// the process starts: Saqta itself holds the reading end then, so a program
+/// that exits or closes its input early can't raise SIGPIPE here.
 fn ask<T>(
     git: &Path,
     args: &[&str],
@@ -340,22 +347,22 @@ fn ask<T>(
             command.env_remove(key);
         }
     }
+    let no_start = |e: std::io::Error| format!("it doesn't start: {e}");
+    let (input, mut more) = std::io::pipe().map_err(no_start)?;
+    more.write_all(b"/dev/null\n").map_err(no_start)?;
     let mut child = command
         .args(args)
         .current_dir("/")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("it doesn't start: {e}"))?;
-    let mut stdin = child.stdin.take();
-    if let Some(stdin) = &mut stdin {
-        let _ = stdin.write_all(b"/dev/null\n");
-    }
+        .map_err(no_start)?;
     let answer = first_line(&mut child, deadline).and_then(|line| look(&child, &line));
-    drop(stdin);
+    // Until here git waits for another path.
+    drop(more);
     finish(child, deadline);
     answer
 }
@@ -404,7 +411,8 @@ fn finish(mut child: Child, deadline: Instant) {
     let _ = child.wait();
 }
 
-/// `saqta doctor`: which git Saqta trusts and its version, or why none. Asks
+/// `saqta doctor`: which git Saqta trusts and its version, or why none. The
+/// answer holds for the project doctor runs in, so it names that folder. Asks
 /// afresh, so it also corrects an answer that a version manager outdated.
 pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
     if crate::exec::is_supervised() {
@@ -421,6 +429,7 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
     };
     let (policy, _) = crate::rules::Policy::load(&cwd);
     let trust = search(&home, &policy.project, true);
+    let folder = journal::display(&policy.project);
     let refused = trust
         .refused
         .iter()
@@ -437,7 +446,7 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
         add(
             "git",
             "warn",
-            format!("Saqta trusts no git, so {effect}: {reason}"),
+            format!("Saqta trusts no git for commands in {folder}, so {effect}: {reason}"),
         );
         return;
     };
@@ -450,8 +459,9 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
     .unwrap_or_else(|reason| format!("version unknown: {reason}"));
     let mut advice = format!("trusts {} ({version})", journal::display(&binary));
     if let Some(entry) = trust.entry.filter(|entry| *entry != binary) {
-        advice.push_str(&format!(", which {} runs", journal::display(&entry)));
+        advice.push_str(&format!(", which {} runs,", journal::display(&entry)));
     }
+    advice.push_str(&format!(" for commands in {folder}"));
     if refused.is_empty() {
         add("git", "ok", advice);
     } else {

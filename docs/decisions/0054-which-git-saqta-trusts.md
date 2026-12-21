@@ -22,4 +22,5 @@ Saqta knew git only at `/usr/bin/git` and three other fixed paths. With Homebrew
 - A fake `git` in the project, or one chosen inside the agent's command, is never trusted.
 - An agent that plants a fake `git` in a PATH folder outside the project is out of scope. Saqta is an undo layer, not a sandbox. That agent has the person's rights, and undo still has the copies.
 - After a version change behind an unchanged shim, run `saqta doctor`.
+- `saqta doctor` answers for the folder it runs in.
 - Outside a repository, the current folder counts as the project. In `~`, a git under `~` isn't trusted.

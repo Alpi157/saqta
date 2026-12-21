@@ -5,7 +5,10 @@ use common::*;
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        process::ExitStatusExt,
+    },
     path::{Path, PathBuf},
     process::Output,
     time::Instant,
@@ -82,6 +85,7 @@ fn doctor(s: &Sandbox, p: &Path) -> (String, String) {
     let mut c = s.saqta(&["doctor", "--json"]);
     c.current_dir(p);
     let o = run(c);
+    assert_eq!(o.status.signal(), None, "doctor was killed: {}", err(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let checks = v["checks"].as_array().unwrap();
     let check = checks
@@ -92,6 +96,57 @@ fn doctor(s: &Sandbox, p: &Path) -> (String, String) {
         check["status"].as_str().unwrap().into(),
         check["advice"].as_str().unwrap().into(),
     )
+}
+
+/// Make every write to a pipe wait, except to standard output and error, so
+/// that a program Saqta just started has exited by then. The library leaves
+/// a file behind when it held a write back. False when it can't be built.
+fn delay_pipe_writes(s: &mut Sandbox) -> bool {
+    let source = s.dir.join("late.c");
+    let library = s.dir.join("late.so");
+    fs::write(
+        &source,
+        r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+ssize_t write(int fd, const void *bytes, size_t count) {
+    struct stat st;
+    if (fd > 2 && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)) {
+        close(open(getenv("LATE_WRITES"), O_CREAT | O_CLOEXEC, 0600));
+        usleep(300000);
+    }
+    return syscall(SYS_write, fd, bytes, count);
+}
+"#,
+    )
+    .unwrap();
+    let mut cc = s.command("cc");
+    cc.args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&source);
+    match cc.output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            note(format!("SKIP: cc can't build the library: {}", err(&o)));
+            return false;
+        }
+        Err(e) => {
+            note(format!("SKIP: cc is missing: {e}"));
+            return false;
+        }
+    }
+    let held_back = s.dir.join("late-writes").into_os_string();
+    s.env.insert("LATE_WRITES".into(), held_back);
+    s.env.insert("LD_PRELOAD".into(), library.into_os_string());
+    true
+}
+/// Whether a write was held back since the last call.
+fn held_back(s: &Sandbox) -> bool {
+    fs::remove_file(s.dir.join("late-writes")).is_ok()
 }
 
 /// F4: git's own database writes are git's, wherever git is installed.
@@ -247,10 +302,18 @@ fn doctor_names_the_trusted_git() {
     let version = git(&s, &p, &["--version"]);
     let version = version.trim();
     let (status, advice) = doctor(&s, &p);
+    let here = p.display();
     assert_eq!(status, "ok", "{advice}");
+    assert_eq!(
+        advice,
+        format!("trusts /usr/bin/git ({version}) for commands in {here}")
+    );
+    let mut c = s.saqta(&["doctor"]);
+    c.current_dir(&p);
+    let text = String::from_utf8(run(c).stdout).unwrap();
     assert!(
-        advice.starts_with(&format!("trusts /usr/bin/git ({version})")),
-        "{advice}"
+        text.lines().any(|l| l == format!("ok: git: {advice}")),
+        "{text}"
     );
 
     let real = install(&user_home(&s).join("git/bin"));
@@ -262,7 +325,7 @@ fn doctor_names_the_trusted_git() {
     assert_eq!(
         advice,
         format!(
-            "trusts {} ({version}), which {} runs",
+            "trusts {} ({version}), which {} runs, for commands in {here}",
             real.display(),
             entry.display()
         )
@@ -271,10 +334,51 @@ fn doctor_names_the_trusted_git() {
     mode(&real, 0o775);
     let (status, advice) = doctor(&s, &p);
     assert_eq!(status, "warn", "{advice}");
-    assert!(advice.starts_with("trusts /usr/bin/git"), "{advice}");
-    assert!(
-        advice.contains(&format!("(fix: chmod go-w {})", real.display())),
-        "{advice}"
+    assert_eq!(
+        advice,
+        format!(
+            "trusts /usr/bin/git ({version}) for commands in {here}, but not {}: group or others can change it (fix: chmod go-w {}). The rules can hold what that git does",
+            entry.display(),
+            real.display()
+        )
+    );
+}
+
+/// Doctor answers for the project it runs in: a git inside one project is
+/// refused there and trusted for another.
+#[test]
+fn doctor_names_the_folder_it_answers_for() {
+    let (mut s, p) = fixture("git-doctor-folder");
+    let version = git(&s, &p, &["--version"]);
+    let version = version.trim();
+    let bin = p.join("node_modules/.bin");
+    let inside = install(&bin);
+    first_on_path(&mut s, &bin);
+    let deeper = p.join("src");
+    fs::create_dir(&deeper).unwrap();
+    let (inside, here) = (inside.display(), p.display());
+    for folder in [&p, &deeper] {
+        let (status, advice) = doctor(&s, folder);
+        assert_eq!(status, "warn", "{advice}");
+        assert_eq!(
+            advice,
+            format!(
+                "trusts /usr/bin/git ({version}) for commands in {here}, but not {inside}: it is inside the project {here}. The rules can hold what that git does"
+            )
+        );
+    }
+
+    let other = user_home(&s).join("other");
+    fs::create_dir(&other).unwrap();
+    git(&s, &other, &["init", "-q"]);
+    let (status, advice) = doctor(&s, &other);
+    assert_eq!(status, "ok", "{advice}");
+    assert_eq!(
+        advice,
+        format!(
+            "trusts {inside} ({version}) for commands in {}",
+            other.display()
+        )
     );
 }
 #[test]
@@ -286,6 +390,99 @@ fn doctor_says_when_it_trusts_no_git() {
     s.env.insert("PATH".into(), "/nonexistent".into());
     let (status, advice) = doctor(&s, &p);
     assert_eq!(status, "warn", "{advice}");
-    assert!(advice.contains("trusts no git"), "{advice}");
-    assert!(advice.contains("none on your PATH"), "{advice}");
+    assert_eq!(
+        advice,
+        format!(
+            "Saqta trusts no git for commands in {}, so the rules can't tell which files git still has: there is none on your PATH",
+            p.display()
+        )
+    );
+}
+
+/// `git --version` and `--exec-path` exit without reading their input. That
+/// must not kill doctor, whose SIGPIPE has its default action.
+#[test]
+fn doctor_survives_a_git_that_exits_before_the_write() {
+    let (mut s, p) = fixture("git-exits-early");
+    let version = git(&s, &p, &["--version"]);
+    let version = version.trim();
+    if !delay_pipe_writes(&mut s) {
+        return;
+    }
+    let (status, advice) = doctor(&s, &p);
+    assert!(held_back(&s));
+    assert_eq!(status, "ok", "{advice}");
+    let here = p.display();
+    assert_eq!(
+        advice,
+        format!("trusts /usr/bin/git ({version}) for commands in {here}")
+    );
+
+    let bin = user_home(&s).join("git/bin");
+    let copy = install(&bin);
+    first_on_path(&mut s, &bin);
+    let (status, advice) = doctor(&s, &p);
+    assert!(held_back(&s));
+    assert_eq!(status, "ok", "{advice}");
+    assert_eq!(
+        advice,
+        format!(
+            "trusts {} ({version}) for commands in {here}",
+            copy.display()
+        )
+    );
+}
+
+/// A git on PATH that never reads the question is refused, with the reason,
+/// and the system's git stays in charge.
+#[test]
+fn doctor_explains_a_git_that_never_reads() {
+    let (mut s, p) = fixture("git-never-reads");
+    let version = git(&s, &p, &["--version"]);
+    let version = version.trim();
+    if !delay_pipe_writes(&mut s) {
+        return;
+    }
+    let bin = user_home(&s).join("shims");
+    first_on_path(&mut s, &bin);
+    for (text, reason) in [
+        ("exit 0", "it doesn't answer"),
+        ("exec <&-; sleep 1", "it doesn't answer"),
+        // The answer comes once the program itself has ended.
+        (
+            "(while [ -e /proc/$$/exe ]; do sleep 0.01; done; printf '%040d\\n' 0) &",
+            "it ended before Saqta could see which program it runs",
+        ),
+    ] {
+        let entry = shim(&bin, text);
+        let (status, advice) = doctor(&s, &p);
+        assert!(held_back(&s), "{text}");
+        assert_eq!(status, "warn", "{text}: {advice}");
+        assert_eq!(
+            advice,
+            format!(
+                "trusts /usr/bin/git ({version}) for commands in {}, but not {}: {reason}. The rules can hold what that git does",
+                p.display(),
+                entry.display()
+            ),
+            "{text}"
+        );
+    }
+}
+
+/// Guard: the supervisor asks the same questions before a command.
+#[test]
+fn a_command_survives_a_git_that_never_reads() {
+    let (mut s, p) = fixture("git-supervisor-asks");
+    if !delay_pipe_writes(&mut s) {
+        return;
+    }
+    let bin = user_home(&s).join("shims");
+    shim(&bin, "exit 0");
+    first_on_path(&mut s, &bin);
+    stays(&s, &p, &commit(&s, &p, "/usr/bin/git"));
+    assert!(held_back(&s));
+    let store = PathBuf::from(&s.env[OsStr::new("SAQTA_HOME")]);
+    let known = fs::read_to_string(store.join("git-trust.json")).unwrap();
+    assert!(known.contains("it doesn't answer"), "{known}");
 }
