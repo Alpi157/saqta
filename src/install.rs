@@ -70,7 +70,7 @@ pub fn init(registry: &Registry, project: Option<&PathBuf>) -> Result<i32> {
 
 /// `saqta uninstall` for one project: `registry`, or all that are recorded.
 pub fn uninstall_project(registry: Option<&Registry>, project: Option<&PathBuf>) -> Result<i32> {
-    let key = journal::display(&root(project)?);
+    let key = recorded_key(project)?;
     let home = paths::home()?;
     let _lock = lock(&home)?;
     let mut out = Progress::new(io::stdout());
@@ -97,6 +97,38 @@ pub fn uninstall_all() -> Result<i32> {
         out.line(format_args!("No project has a Saqta installation"));
     }
     remove_each(&home, &recorded, &mut out)
+}
+
+/// The key of the project that uninstall means: its git root, as init recorded
+/// it. A folder that is gone, or no longer in a repository, has none, so there
+/// PROJECT itself must be a recorded project.
+fn recorded_key(project: Option<&PathBuf>) -> Result<String> {
+    let error = match root(project) {
+        Ok(root) => return Ok(journal::display(&root)),
+        Err(e) => e,
+    };
+    let names = match project {
+        Some(p) if missing(p) => names_of_missing(p)?,
+        _ if error.is::<NotARepository>() => vec![folder(project)?],
+        _ => return Err(error),
+    };
+    let names: Vec<_> = names.iter().map(|p| journal::display(p)).collect();
+    let recorded = recorded(&paths::home_location()?)?;
+    let mut keys = recorded.into_iter().map(|(_, key)| key);
+    keys.find(|key| names.contains(key)).ok_or(error)
+}
+
+/// What a path that doesn't exist may have been recorded as: its own text, and
+/// its place in the folder that held it.
+fn names_of_missing(p: &Path) -> io::Result<Vec<PathBuf>> {
+    // components() drops a slash at the end.
+    let mut names = vec![std::path::absolute(p)?.components().collect::<PathBuf>()];
+    if let (Some(parent), Some(name)) = (names[0].parent(), names[0].file_name())
+        && let Ok(parent) = fs::canonicalize(parent)
+    {
+        names.push(parent.join(name));
+    }
+    Ok(names)
 }
 
 fn recorded(home: &Path) -> Result<Vec<(&'static Registry, String)>> {
@@ -408,11 +440,37 @@ pub fn commit(
     Ok(())
 }
 
-/// What uninstalling one project will write: each settings file with the bytes
-/// it gets, or None to delete it. Nothing has changed yet.
+/// What uninstalling one project will do. Nothing has changed yet.
 pub struct Removal {
     index: usize,
-    restored: Vec<(PathBuf, Option<Vec<u8>>)>,
+    /// None when the project's folder is gone: only the receipt is left.
+    files: Option<Vec<(PathBuf, Part)>>,
+}
+/// What becomes of one settings file.
+enum Part {
+    Restore(Vec<u8>),
+    Delete,
+    /// The person deleted the file, and Saqta's part with it.
+    Gone,
+}
+impl Removal {
+    /// For a repair: a settings file that is gone stays a refusal, because
+    /// installing again would bring back what the person deleted.
+    pub fn refuse_gone(self) -> Result<Self> {
+        for (p, part) in self.files.iter().flatten() {
+            if matches!(part, Part::Gone) {
+                read_recorded(p)?;
+            }
+        }
+        Ok(self)
+    }
+}
+
+fn read_recorded(p: &Path) -> Result<Vec<u8>> {
+    fs::read(p).with_context(|| format!("read {}", journal::display(p)))
+}
+fn missing(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 /// Plan undoing one project's recorded changes. `owned` removes Saqta's part
@@ -428,18 +486,28 @@ pub fn plan_removal(
         return Ok(None);
     };
     let row = &rows[index];
-    let mut restored = Vec::new();
+    if missing(&journal::path(&row.project)?) {
+        return Ok(Some(Removal { index, files: None }));
+    }
+    let mut files = Vec::new();
     for c in &row.changes {
         let p = journal::path(&c.path)?;
-        let current = fs::read(&p).with_context(|| format!("read {}", c.path))?;
+        if missing(&p) {
+            files.push((p, Part::Gone));
+            continue;
+        }
+        let current = read_recorded(&p)?;
         let bytes = if current == c.after {
             c.before.clone()
         } else {
             owned(c, &current, &row.command)?
         };
-        restored.push((p, bytes));
+        files.push((p, bytes.map_or(Part::Delete, Part::Restore)));
     }
-    Ok(Some(Removal { index, restored }))
+    Ok(Some(Removal {
+        index,
+        files: Some(files),
+    }))
 }
 
 /// Carry out a planned removal and drop its receipt.
@@ -450,24 +518,44 @@ pub fn remove(
     plan: Removal,
     out: &mut Out,
 ) -> Result<()> {
-    for (p, bytes) in plan.restored {
-        if let Some(b) = bytes {
-            fs::write(&p, b)?;
-        } else {
-            fs::remove_file(&p)?;
+    for (p, part) in plan.files.iter().flatten() {
+        match part {
+            Part::Restore(bytes) => overwrite(p, bytes)?,
+            Part::Delete => fs::remove_file(p)?,
+            Part::Gone => {
+                out.line(format_args!(
+                    "{} no longer exists, and Saqta's part went with it",
+                    journal::display(p)
+                ));
+                continue;
+            }
         }
         out.line(format_args!(
             "Removed Saqta changes from {}",
-            journal::display(&p)
+            journal::display(p)
         ));
     }
     let row = rows.remove(plan.index);
     save(home, registry, rows)?;
-    out.line(format_args!(
-        "Removed project {} ({})",
-        row.project, registry.agent
-    ));
+    let (project, agent) = (row.project, registry.agent);
+    if plan.files.is_some() {
+        out.line(format_args!("Removed project {project} ({agent})"));
+    } else {
+        out.line(format_args!(
+            "Forgot project {project} ({agent}): its folder no longer exists"
+        ));
+    }
     Ok(())
+}
+
+/// Never makes the file: one the person deleted stays deleted.
+fn overwrite(p: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(p)
+        .with_context(|| format!("write {}", journal::display(p)))?;
+    Ok(file.write_all(bytes)?)
 }
 
 /// Say that a project has nothing to remove.

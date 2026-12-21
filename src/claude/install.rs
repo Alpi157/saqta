@@ -269,6 +269,8 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
     // Every refusal, uninstall's first, comes before a repair removes anything.
     let repair = if configured && outdated(home, project, &binary)? {
         plan_removal(home, &rows, &key)?
+            .map(Removal::refuse_gone)
+            .transpose()?
     } else {
         None
     };

@@ -84,3 +84,6 @@ before settings are changed. Keep both versions and review the named file,
 rather than discarding newer settings. Backups remain available. The project
 leaves the protected-project list. Journals and kept file versions remain
 available for undo.
+
+Uninstall forgets a project whose folder you deleted, and writes nothing there.
+A settings file you deleted isn't made again; the rest is cleaned up.

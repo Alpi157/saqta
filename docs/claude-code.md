@@ -133,6 +133,12 @@ installation recorded for the project, Claude Code's and Codex's. `--claude` or
 recorded project. It names each project, goes on past one it must refuse, and
 exits with an error if it refused any.
 
+A project you deleted is no obstacle: uninstall forgets it and writes nothing.
+`saqta uninstall PATH` works for a deleted folder too, and for one that is no
+longer a git repository. If you deleted only a settings file, Saqta's part went
+with it: uninstall doesn't make the file again, and cleans up the rest. Init
+still refuses such a project until you run `saqta uninstall` there.
+
 An unchanged settings file returns to its exact original bytes, and a file init
 created is removed. After later edits, for example permissions Claude Code
 added, Saqta removes only its own entries. If it can't prove what is its own,

@@ -61,7 +61,11 @@ impl Setup {
         let folder = self.s.dir.join(folder);
         fs::create_dir_all(&folder).unwrap();
         let p = folder.join("saqta");
-        fs::copy(BIN, &p).unwrap();
+        // cp, not fs::copy: a child that another test starts meanwhile would
+        // hold this process's open copy, and running it fails as "busy".
+        let mut cp = self.s.command("cp");
+        cp.arg(BIN).arg(&p);
+        assert_success(&run(cp));
         p
     }
 }
@@ -225,6 +229,175 @@ fn uninstall_all_continues_past_a_refusal() {
 /// The binary moved: hooks and script name a path that is gone. init repairs
 /// both, keeps a person's later edits, and uninstall still returns the bytes
 /// from before the first install.
+/// A person deletes test projects. `--all` forgets them and goes on, and the
+/// shared script goes with the last one.
+#[test]
+fn uninstall_all_forgets_a_deleted_project() {
+    let t = Setup::new("setup-deleted-project");
+    let [first, deleted, last] = ["first", "deleted", "last"].map(|n| t.project(n));
+    for p in [&first, &deleted, &last] {
+        assert_success(&t.saqta(p, &["init"]));
+    }
+    assert_success(&t.saqta(&deleted, &["init", "--codex"]));
+    fs::remove_dir_all(&deleted).unwrap();
+
+    let o = t.saqta(&t.user, &["uninstall", "--all"]);
+    assert_success(&o);
+    for agent in ["Claude Code", "Codex"] {
+        let line = format!(
+            "Forgot project {} ({agent}): its folder no longer exists",
+            deleted.display()
+        );
+        assert_eq!(out(&o).lines().filter(|l| *l == line).count(), 1, "{line}");
+    }
+    for p in [&first, &last] {
+        let line = format!("Removed project {} (Claude Code)", p.display());
+        assert!(out(&o).lines().any(|l| l == line), "{}", out(&o));
+        assert!(!settings(p).exists());
+    }
+    assert!(!deleted.exists(), "uninstall writes nothing there");
+    assert_eq!(t.recorded("claude-installs.json"), [""; 0]);
+    assert_eq!(t.recorded("codex-installs.json"), [""; 0]);
+    assert_eq!(fs::read(t.home.join("projects")).unwrap(), b"");
+    assert!(!t.script().exists());
+
+    // The deleted one alone: the script goes with it too.
+    let only = t.project("only");
+    assert_success(&t.saqta(&only, &["init"]));
+    fs::remove_dir_all(&only).unwrap();
+    let o = t.saqta(&t.user, &["uninstall", "--all"]);
+    assert_success(&o);
+    assert_eq!(
+        out(&o),
+        format!(
+            "Forgot project {} (Claude Code): its folder no longer exists\nRemoved {}\n",
+            only.display(),
+            t.script().display()
+        )
+    );
+}
+
+/// The person deleted the settings file, and Saqta's part with it. The rest of
+/// the project is cleaned up, and the file isn't made again.
+#[test]
+fn uninstall_leaves_a_deleted_settings_file_deleted() {
+    for original in [None, Some(b"{ \"model\" : \"x\" }\n")] {
+        let t = Setup::new("setup-deleted-settings");
+        let p = t.project("project");
+        let exclude = fs::read(p.join(".git/info/exclude")).unwrap();
+        if let Some(bytes) = original {
+            fs::create_dir(p.join(".claude")).unwrap();
+            fs::write(settings(&p), bytes).unwrap();
+        }
+        assert_success(&t.saqta(&p, &["init"]));
+        fs::remove_file(settings(&p)).unwrap();
+        let o = t.saqta(&p, &["uninstall"]);
+        assert_success(&o);
+        assert_eq!(
+            out(&o),
+            format!(
+                "{} no longer exists, and Saqta's part went with it\n\
+                 Removed Saqta changes from {}\n\
+                 Removed project {} (Claude Code)\n\
+                 Removed {}\n",
+                settings(&p).display(),
+                p.join(".git/info/exclude").display(),
+                p.display(),
+                t.script().display()
+            )
+        );
+        assert!(!settings(&p).exists());
+        assert_eq!(fs::read(p.join(".git/info/exclude")).unwrap(), exclude);
+        assert_eq!(t.recorded("claude-installs.json"), [""; 0]);
+    }
+    // A link whose target is missing isn't a deleted file: refused as before.
+    let t = Setup::new("setup-dangling-settings");
+    let p = t.project("project");
+    assert_success(&t.saqta(&p, &["init"]));
+    fs::remove_file(settings(&p)).unwrap();
+    std::os::unix::fs::symlink("elsewhere", settings(&p)).unwrap();
+    let (project, home) = (tree_hash(&p), tree_hash(&t.home));
+    let o = t.saqta(&p, &["uninstall", "--claude"]);
+    assert_eq!(o.status.code(), Some(125));
+    assert!(err(&o).contains("No such file"), "{}", err(&o));
+    assert_tree(&project, &p);
+    assert_tree(&home, &t.home);
+}
+
+/// `saqta uninstall PATH` where PATH has no git root: a deleted folder, named
+/// in each way a person may type it.
+#[test]
+fn uninstall_by_path_forgets_a_deleted_folder() {
+    let t = Setup::new("setup-uninstall-path");
+    let elsewhere = t.project("elsewhere");
+    let link = t.s.dir.join("link");
+    std::os::unix::fs::symlink(&t.user, &link).unwrap();
+    let full = t.user.join("shop");
+    let parent = t.user.join("work/shop");
+    for (p, name, args) in [
+        (&full, full.clone(), &["uninstall"][..]),
+        (&full, PathBuf::from("../shop/"), &["uninstall", "--claude"]),
+        (&full, link.join("shop"), &["uninstall"]),
+        // Its parent folder is gone as well.
+        (&parent, parent.clone(), &["uninstall"]),
+    ] {
+        let project = t.project(p.strip_prefix(&t.user).unwrap().to_str().unwrap());
+        assert_success(&t.saqta(&project, &["init"]));
+        fs::remove_dir_all(if p == &parent { p.parent().unwrap() } else { p }).unwrap();
+        let args = [args, &[name.to_str().unwrap()]].concat();
+        let o = t.saqta(&elsewhere, &args);
+        assert_success(&o);
+        let line = format!(
+            "Forgot project {} (Claude Code): its folder no longer exists",
+            p.display()
+        );
+        assert!(out(&o).lines().any(|l| l == line), "{args:?}: {}", out(&o));
+        assert!(!p.exists());
+        assert_eq!(t.recorded("claude-installs.json"), [""; 0]);
+        // Nothing recorded there: refused, as for any path that isn't there.
+        let o = t.saqta(&elsewhere, &args);
+        assert_eq!(o.status.code(), Some(125));
+        assert!(err(&o).contains("No such file"), "{}", err(&o));
+    }
+}
+
+/// The folder is there, but no longer a repository.
+#[test]
+fn uninstall_works_in_a_folder_without_git() {
+    let t = Setup::new("setup-uninstall-no-git");
+    for by_path in [true, false] {
+        let p = t.project("project");
+        assert_success(&t.saqta(&p, &["init"]));
+        fs::remove_dir_all(p.join(".git")).unwrap();
+        // A folder in it was never recorded.
+        fs::create_dir_all(p.join("src")).unwrap();
+        let o = t.saqta(&p.join("src"), &["uninstall"]);
+        assert_eq!(o.status.code(), Some(125));
+        assert_eq!(
+            err(&o),
+            format!(
+                "saqta: {} isn't in a git repository\n",
+                p.join("src").display()
+            )
+        );
+        let o = if by_path {
+            t.saqta(&t.user, &["uninstall", p.to_str().unwrap()])
+        } else {
+            t.saqta(&p, &["uninstall"])
+        };
+        assert_success(&o);
+        let gone = format!(
+            "{} no longer exists, and Saqta's part went with it",
+            p.join(".git/info/exclude").display()
+        );
+        assert!(out(&o).lines().any(|l| l == gone), "{}", out(&o));
+        assert!(!settings(&p).exists());
+        assert!(!p.join(".git").exists());
+        assert_eq!(t.recorded("claude-installs.json"), [""; 0]);
+        assert!(!t.script().exists());
+    }
+}
+
 #[test]
 fn init_repairs_a_setup_whose_binary_moved() {
     let t = Setup::new("setup-moved");
