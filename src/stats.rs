@@ -106,6 +106,7 @@ impl Report {
                 "by_saqta_version": t.versions,
                 "version_not_recorded": self.without_version(),
                 "damaged_records": c.damaged,
+                "collected_without_counts": c.uncounted,
             },
             "holds": {
                 "by_rule": RULES
@@ -176,6 +177,12 @@ impl Report {
         }
         if c.damaged > 0 {
             lines.push(format!("  damaged records, not counted: {}", c.damaged));
+        }
+        if c.uncounted > 0 {
+            lines.push(format!(
+                "  collected by gc, but not counted: {}",
+                c.uncounted
+            ));
         }
         let rules = RULES.map(|rule| (format!("{rule:?}"), self.rule(rule)));
         let states = STATES.map(|(state, name)| (name.to_owned(), self.holds(state)));

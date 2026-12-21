@@ -1898,13 +1898,23 @@ fn restore_effects(
     Ok(())
 }
 
+#[derive(Debug)]
+struct AlreadyUndone(u64);
+impl std::fmt::Display for AlreadyUndone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "command {} already undone", self.0)
+    }
+}
+impl std::error::Error for AlreadyUndone {}
+
 pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> Result<i32> {
     // An undo that fails before it changes a file was refused. Stats counts
     // those, and the command's folder counts the ones that finish.
     let mut refusable = !dry_run;
     let result = undo(id, dry_run, force, verbose, resume, &mut refusable);
     if refusable
-        && result.is_err()
+        // A repeat: there is nothing left to undo.
+        && result.as_ref().is_err_and(|e| !e.is::<AlreadyUndone>())
         && let Ok(home) = paths::home_location()
     {
         crate::stats::ledger::undo_refused(&home, id);
@@ -1960,7 +1970,7 @@ fn undo(
         bail!("command {id}'s tree is still running");
     }
     if r.undone && !resume {
-        bail!("command {id} already undone");
+        return Err(AlreadyUndone(id).into());
     }
     let folder = home.join("cmd").join(id.to_string());
     let release_from = folder.join("release-from");
@@ -1982,7 +1992,7 @@ fn undo(
             output.line(format_args!("finished undoing command {id}"));
             return Ok(0);
         }
-        bail!("command {id} already undone");
+        return Err(AlreadyUndone(id).into());
     }
     if resume && crate::hold::pending(&home, id) {
         // This finishes an automatic restore. It isn't an undo.
@@ -2097,7 +2107,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             let _ = fs::remove_file(folder.join("undo-in-progress"));
             return Ok(0);
         }
-        bail!("command {id} already undone");
+        return Err(AlreadyUndone(id).into());
     }
     // Only a failed effect or outcome write makes the log incomplete.
     // Saqta's other failures are warnings and never refuse (decision 0050).

@@ -182,7 +182,7 @@ impl Store {
         );
         assert_success(&o);
         // Undos: refused (7 needs --force), finished with --force, finished,
-        // resumed after a kill, refused again (already undone).
+        // resumed after a kill. Undoing 4 again is a repeat, not a refusal.
         assert!(!t.saqta(&["undo", "7"], &[]).status.success());
         t.ok(&["undo", "7", "--force"]);
         t.ok(&["undo", "5"]);
@@ -234,6 +234,7 @@ impl Store {
                 "by_saqta_version": {VERSION: 10},
                 "version_not_recorded": 1,
                 "damaged_records": 0,
+                "collected_without_counts": 0,
             },
             "holds": {
                 "by_rule": {"R1": 0, "R2": 0, "R3": 0, "R4": 0, "R5": 0, "R6": 0},
@@ -245,7 +246,7 @@ impl Store {
                 "finished": 3,
                 "finished_with_force": 1,
                 "finished_resumed": 1,
-                "refused": 2,
+                "refused": 1,
             },
             "gaps": {
                 "commands_with_not_protected_entries": 1,
@@ -311,7 +312,7 @@ fn every_count() {
         "holds: 3".into(),
         "  by outcome: released 1, dismissed 1, still open 1".into(),
         "undos finished: 3 (with --force: 1, resumed: 1)".into(),
-        "undos refused: 2".into(),
+        "undos refused: 1".into(),
         "  commands with \"not protected\" entries: 1".into(),
         "  Claude Code commands Saqta didn't recognize: 2 (last 7 days: 1)".into(),
         "  commands with a Saqta error after they ran: 1".into(),
@@ -513,6 +514,30 @@ fn an_interrupted_undo_is_counted_once() {
     assert_eq!(undos(&t), [4, 2, 3, 2]);
 }
 
+/// There is nothing left to undo: that is a repeat, not a refusal.
+#[test]
+fn undoing_twice_is_no_refusal() {
+    let t = Store::new("stats-undo-twice");
+    fs::write(t.project.join("file"), "old\n").unwrap();
+    t.exec("rm file");
+    t.ok(&["undo", "1"]);
+    for args in [
+        &["undo", "1"][..],
+        &["undo", "1", "--force"],
+        &["undo", "1", "--resume"],
+    ] {
+        let o = t.saqta(args, &[]);
+        assert_eq!(o.status.code(), Some(125), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            "saqta: command 1 already undone\n"
+        );
+    }
+    let undos = &t.counts()["undos"];
+    assert_eq!(undos["finished"], 1);
+    assert_eq!(undos["refused"], 0);
+}
+
 #[test]
 fn an_interrupted_release_is_counted_once() {
     let t = Store::new("stats-release-killed");
@@ -648,9 +673,10 @@ fn a_damaged_ledger_is_kept_and_counting_starts_again() {
     assert_eq!(fs::read_to_string(kept.path()).unwrap(), "{\"gone\":");
 }
 
-/// When the counts can't be saved, gc keeps the commands and says why.
+/// gc comes first: when the counts can't be saved, the commands go all the
+/// same, and gc says once that their counts are lost.
 #[test]
-fn gc_keeps_what_it_cannot_count() {
+fn gc_deletes_what_it_cannot_count() {
     let t = Store::new("stats-unwritable");
     t.exec("true");
     t.exec("true");
@@ -661,14 +687,128 @@ fn gc_keeps_what_it_cannot_count() {
     let errors: Vec<_> = text.lines().filter(|l| l.starts_with("error: ")).collect();
     assert_eq!(errors.len(), 1, "{text}");
     assert!(
-        errors[0].starts_with("error: cannot save the counts for saqta stats: "),
+        errors[0]
+            .starts_with("error: the counts of 2 collected commands are lost to saqta stats: "),
         "{text}"
     );
-    assert_eq!(t.folders(), 5);
-    fs::remove_dir(t.home.join("stats.lock")).unwrap();
-    t.ok(&Store::GC);
     assert_eq!(t.folders(), 3);
-    assert_eq!(t.counts()["commands"]["total"], 5);
+    assert_eq!(t.counts()["commands"]["total"], 3);
+    // By size too, each command on its own: still one line.
+    for _ in 0..3 {
+        t.exec("true");
+    }
+    let text = t.ok(&["gc", "--older-than", "9d", "--max-size", "0B"]);
+    let errors: Vec<_> = text.lines().filter(|l| l.starts_with("error: ")).collect();
+    assert_eq!(errors.len(), 1, "{text}");
+    assert!(errors[0].contains(" 3 collected commands "), "{text}");
+    assert_eq!(t.folders(), 3);
+    // Once the ledger can be written, everything counts again.
+    fs::remove_dir(t.home.join("stats.lock")).unwrap();
+    t.pad();
+    let text = t.ok(&Store::GC);
+    assert!(!text.contains("error: "), "{text}");
+    assert_eq!(t.folders(), 3);
+    assert_eq!(t.counts()["commands"]["total"], 6);
+}
+
+/// One command's counts can't be read. gc deletes it all the same, counts the
+/// others, says so once, and stats knows how many are missing, also when gc is
+/// killed at any step.
+#[test]
+fn a_command_whose_counts_cannot_be_read_goes_too() {
+    for step in [
+        None,
+        Some("counting"),
+        Some("counted"),
+        Some("half"),
+        Some("deleted"),
+    ] {
+        let t = Store::new("stats-unreadable");
+        // Undone, so gc itself no longer needs the hold's plan.
+        assert_eq!(t.hold(), 1);
+        t.ok(&["dismiss", "1"]);
+        t.ok(&["undo", "1"]);
+        t.exec("true");
+        t.pad();
+        fs::write(t.home.join("holds/1/plan"), "{broken").unwrap();
+        let commands = |t: &Store| {
+            let v = t.counts()["commands"].clone();
+            ["total", "damaged_records", "collected_without_counts"].map(|k| v[k].as_u64().unwrap())
+        };
+        assert_eq!(commands(&t), [4, 1, 0]);
+        if let Some(step) = step {
+            t.killed(&Store::GC, &[("SAQTA_TEST_ABORT_GC", step)]);
+            // Five commands, each in one place. Killed halfway, the damaged
+            // plan is gone, and the rest of its command can be read again.
+            assert_eq!(commands(&t).iter().sum::<u64>(), 5, "{step}");
+        }
+        let text = t.ok(&Store::GC);
+        let errors: Vec<_> = text.lines().filter(|l| l.starts_with("error: ")).collect();
+        // Killed later than that, gc had read what is left of it.
+        if matches!(step, None | Some("counting" | "counted")) {
+            assert_eq!(errors.len(), 1, "{text}");
+            let line = format!(
+                "error: the counts of 1 collected command are lost to saqta stats: command 1: {}: ",
+                t.home.join("holds/1/plan").display()
+            );
+            assert!(errors[0].starts_with(&line), "{text}");
+        }
+        assert_eq!(t.folders(), 3);
+        assert!(!t.home.join("holds/1").exists());
+        for _ in 0..2 {
+            let [total, damaged, uncounted] = commands(&t);
+            assert_eq!((total + uncounted, damaged), (5, 0), "{step:?}");
+            if step.is_none() {
+                assert_eq!(uncounted, 1);
+                let line = "  collected by gc, but not counted: 1";
+                let text = t.ok(&["stats"]);
+                assert!(text.lines().any(|l| l == line), "{text}");
+            }
+            let text = t.ok(&Store::GC);
+            assert!(!text.contains("error: "), "{text}");
+        }
+        assert_eq!(t.ledger()["leaving"], json!({}));
+    }
+}
+
+/// A nearly full disk: room for gc's own small file, none for the counts. gc
+/// deletes all the same, and that makes room for the counts.
+#[test]
+fn gc_frees_a_nearly_full_disk() {
+    let t = Store::new("stats-full-disk");
+    let small = t.s.dir.join("small");
+    fs::create_dir(&small).unwrap();
+    // A small disk that only this script sees. The counts of 60 commands take
+    // more than one page, and one page is what is free.
+    let script = r#"
+mount -t tmpfs -o size=8m saqta-test "$1" 2>/dev/null || { echo SKIP; exit 0; }
+export SAQTA_HOME="$1/store"
+i=0
+while [ $i -lt 63 ]; do "$2" exec -c true || exit 1; i=$((i+1)); done
+cat /dev/zero > "$1/fill" 2>/dev/null
+truncate -s -4096 "$1/fill" || exit 1
+"$2" gc --older-than 0s || exit 1
+ls "$SAQTA_HOME/cmd" "$SAQTA_HOME"
+"$2" stats
+"#;
+    let mut c = t.s.command("unshare");
+    c.args(["--user", "--map-root-user", "--mount", "sh", "-c", script])
+        .arg("sh")
+        .arg(&small)
+        .arg(BIN)
+        .current_dir(&t.project);
+    let o = run(c);
+    let text = String::from_utf8_lossy(&o.stdout);
+    if text.contains("SKIP") || String::from_utf8_lossy(&o.stderr).starts_with("unshare: ") {
+        println!("SKIP: can't mount a small tmpfs in a user namespace");
+        return;
+    }
+    assert_success(&o);
+    assert_eq!(text.matches(": age (").count(), 60, "{text}");
+    assert!(!text.contains("error: "), "{text}");
+    assert!(!text.contains("stats.new"), "{text}");
+    assert!(text.contains("\n61\n62\n63\n"), "{text}");
+    assert!(text.contains("\ncommands: 63\n"), "{text}");
 }
 
 /// It changes nothing, and works where nothing in the store can be written.

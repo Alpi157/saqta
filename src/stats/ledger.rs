@@ -6,6 +6,9 @@
 //! the folder is gone they move to `gone`, again in one step. So a crash
 //! anywhere leaves each command in its folder, in `leaving`, or in both, and
 //! `Command::join` makes both one.
+//!
+//! gc comes first: a command whose counts can't be read or saved is deleted
+//! all the same, and `uncounted` says how many went that way.
 use crate::{
     hold,
     journal::{self, Meta},
@@ -17,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, BufRead, BufReader},
-    os::fd::AsRawFd,
+    io::{self, BufRead, BufReader, Write},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
     time::Duration,
 };
@@ -236,6 +239,9 @@ impl Totals {
     }
 }
 
+/// Commands gc is about to delete, by id. None: its counts can't be read.
+pub type Leaving = BTreeMap<u64, Option<Command>>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Ledger {
     /// Counting began after gc could already have removed commands: an older
@@ -244,7 +250,10 @@ struct Ledger {
     /// Commands whose folders are gone.
     gone: Totals,
     /// Commands gc counted and may have begun to delete.
-    leaving: BTreeMap<u64, Command>,
+    leaving: Leaving,
+    /// Commands whose folders are gone and whose counts couldn't be read.
+    #[serde(default)]
+    uncounted: u64,
     /// Undos that ended before they changed a file.
     refused: u64,
 }
@@ -259,6 +268,42 @@ impl Ledger {
             late: true,
             ..Self::default()
         }
+    }
+    fn leave(&mut self, commands: &Leaving) {
+        for (id, command) in commands {
+            // An earlier collection may have counted it and stopped.
+            let counted = self.leaving.remove(id).flatten();
+            self.leaving.insert(*id, join(counted, command.clone()));
+        }
+    }
+    fn settle(&mut self, home: &Path) {
+        let Ledger {
+            gone,
+            leaving,
+            uncounted,
+            ..
+        } = self;
+        leaving.retain(|id, command| {
+            let folder = home.join("cmd").join(id.to_string());
+            // Anything but "not there" keeps the entry for the next time.
+            let there = !matches!(
+                fs::symlink_metadata(folder),
+                Err(e) if e.kind() == io::ErrorKind::NotFound
+            );
+            match command {
+                _ if there => {}
+                Some(command) => gone.add(command),
+                None => *uncounted += 1,
+            }
+            there
+        });
+    }
+}
+
+fn join(counted: Option<Command>, command: Option<Command>) -> Option<Command> {
+    match (counted, command) {
+        (Some(counted), Some(command)) => Some(counted.join(command)),
+        (counted, command) => counted.or(command),
     }
 }
 
@@ -301,49 +346,53 @@ fn update(home: &Path, change: impl FnOnce(&mut Ledger)) -> io::Result<()> {
     if old.as_ref() == Some(&ledger) {
         return Ok(());
     }
-    journal::synced_json_write(&file, &ledger)?;
+    replace(home, &ledger)
+}
+
+/// The caller holds the lock, so one temporary name is enough. A failed write
+/// removes it: on a full disk gc needs that room for itself.
+fn replace(home: &Path, ledger: &Ledger) -> io::Result<()> {
+    let bytes = serde_json::to_vec(ledger).map_err(io::Error::other)?;
+    let temporary = home.join("stats.new");
+    let written =
+        write_synced(&temporary, &bytes).and_then(|()| fs::rename(&temporary, home.join(FILE)));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written?;
     // The rename must be on disk before gc deletes what it counts.
     File::open(home)?.sync_all()
 }
+fn write_synced(p: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(p)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
 
 /// gc is about to delete these commands: their counts must be durable first.
-pub fn leave(home: &Path, commands: BTreeMap<u64, Command>) -> io::Result<()> {
+pub fn leave(home: &Path, commands: &Leaving) -> io::Result<()> {
     if commands.is_empty() {
         return Ok(());
     }
-    update(home, |ledger| {
-        for (id, command) in commands {
-            // An earlier collection may have counted it and stopped.
-            let command = match ledger.leaving.remove(&id) {
-                Some(counted) => counted.join(command),
-                None => command,
-            };
-            ledger.leaving.insert(id, command);
-        }
-    })
+    update(home, |ledger| ledger.leave(commands))
 }
 
-/// After a collection: add up the commands whose folders are gone.
-pub fn settle(home: &Path) -> io::Result<()> {
+/// After a collection: add up the commands whose folders are gone. `unsaved`
+/// are those that `leave` couldn't save. Deleting may have made room for them.
+pub fn settle(home: &Path, unsaved: &Leaving) -> io::Result<()> {
     let waiting = Ledger::parse(ledger_bytes(home)?.as_deref())
         .is_some_and(|ledger| !ledger.leaving.is_empty());
-    if !waiting {
+    if !waiting && unsaved.is_empty() {
         return Ok(());
     }
     update(home, |ledger| {
-        let Ledger { gone, leaving, .. } = ledger;
-        leaving.retain(|id, command| {
-            let folder = home.join("cmd").join(id.to_string());
-            // Anything but "not there" keeps the entry for the next time.
-            let there = !matches!(
-                fs::symlink_metadata(folder),
-                Err(e) if e.kind() == io::ErrorKind::NotFound
-            );
-            if !there {
-                gone.add(command);
-            }
-            there
-        });
+        ledger.leave(unsaved);
+        ledger.settle(home);
     })
 }
 
@@ -362,6 +411,8 @@ pub struct Snapshot {
     pub lifetime: bool,
     /// Commands whose record can't be read. gc keeps them.
     pub damaged: u64,
+    /// Commands gc collected without their counts.
+    pub uncounted: u64,
 }
 
 /// Read everything without writing or locking, so it also works inside a
@@ -383,31 +434,35 @@ pub fn snapshot(home: &Path) -> Result<Snapshot> {
         });
         let mut commands = ledger.leaving;
         for (id, command) in live {
-            let command = match commands.remove(&id) {
-                Some(counted) => counted.join(command),
-                None => command,
-            };
-            commands.insert(id, command);
+            let counted = commands.remove(&id).flatten();
+            commands.insert(id, join(counted, Some(command)));
         }
-        let mut totals = ledger.gone;
-        for command in commands.values() {
-            totals.add(command);
+        let (mut totals, mut uncounted) = (ledger.gone, ledger.uncounted);
+        for (id, command) in &commands {
+            match command {
+                Some(command) => totals.add(command),
+                // Still there: it is one of the damaged.
+                None if damaged.contains(id) => {}
+                None => uncounted += 1,
+            }
         }
         return Ok(Snapshot {
             lifetime: !ledger.late,
             totals,
             refused: ledger.refused,
-            damaged,
+            damaged: damaged.len() as u64,
+            uncounted,
         });
     }
     anyhow::bail!("gc is changing the store; try again in a moment")
 }
 
-fn scan(home: &Path) -> Result<(BTreeMap<u64, Command>, u64)> {
-    let (mut found, mut damaged) = (BTreeMap::new(), 0);
+/// The commands that are there, and the ids of those that can't be read.
+fn scan(home: &Path) -> Result<(BTreeMap<u64, Command>, BTreeSet<u64>)> {
+    let (mut found, mut damaged) = (BTreeMap::new(), BTreeSet::new());
     let entries = match fs::read_dir(home.join("cmd")) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((found, 0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((found, damaged)),
         Err(e) => return Err(e.into()),
     };
     for entry in entries {
@@ -419,7 +474,9 @@ fn scan(home: &Path) -> Result<(BTreeMap<u64, Command>, u64)> {
                 found.insert(id, command);
             }
             Ok(None) => {}
-            Err(_) => damaged += 1,
+            Err(_) => {
+                damaged.insert(id);
+            }
         }
     }
     Ok((found, damaged))

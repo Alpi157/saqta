@@ -320,34 +320,58 @@ fn abort_for_test(_step: &str) {
         sys::exit(86);
     }
 }
-/// Make the commands' counts durable before anything of theirs goes (decision
-/// 0056). Returns the commands that may be deleted. One that can't be counted
-/// stays, with its reason in `errors`; when nothing can be, all of them stay.
-fn count<'a>(
-    home: &Path,
-    commands: Vec<&'a Candidate>,
-    dry: bool,
-    errors: &mut Vec<String>,
-) -> io::Result<Vec<&'a Candidate>> {
-    if dry {
-        return Ok(commands);
-    }
-    let mut counts = BTreeMap::new();
-    let mut counted = Vec::new();
-    for c in commands {
-        match ledger::Command::read(home, c.meta.id) {
-            Ok(Some(command)) => {
-                counts.insert(c.meta.id, command);
-                counted.push(c);
+/// What a collection tells `saqta stats` (decision 0056). It never decides
+/// what goes: a command whose counts can't be read or saved is deleted all the
+/// same, and its counts are lost.
+#[derive(Default)]
+struct Counts {
+    /// Commands whose counts couldn't be read, and why the first couldn't.
+    unread: BTreeSet<u64>,
+    reason: Option<String>,
+    /// Counts the ledger couldn't take yet.
+    unsaved: ledger::Leaving,
+}
+impl Counts {
+    /// Make the commands' counts durable before anything of theirs goes.
+    fn save(&mut self, home: &Path, commands: &[&Candidate]) {
+        for c in commands {
+            let id = c.meta.id;
+            let command = ledger::Command::read(home, id)
+                .and_then(|c| c.ok_or_else(|| anyhow::anyhow!("its meta is gone")));
+            if let Err(e) = &command {
+                self.unread.insert(id);
+                self.reason
+                    .get_or_insert_with(|| format!("command {id}: {e:#}"));
             }
-            Ok(None) => {}
-            Err(e) => errors.push(format!("command {}: {e:#}", c.meta.id)),
+            self.unsaved.insert(id, command.ok());
         }
+        abort_for_test("counting");
+        if ledger::leave(home, &self.unsaved).is_ok() {
+            self.unsaved.clear();
+        }
+        abort_for_test("counted");
     }
-    abort_for_test("counting");
-    ledger::leave(home, counts)?;
-    abort_for_test("counted");
-    Ok(counted)
+    /// After the last deletion: tidy the ledger. Until then, and if that
+    /// fails, what it holds is counted all the same. Returns one line when
+    /// counts are lost.
+    fn settle(mut self, home: &Path) -> Option<String> {
+        abort_for_test("deleted");
+        if let Err(e) = ledger::settle(home, &self.unsaved) {
+            self.unread.extend(self.unsaved.keys());
+            self.reason
+                .get_or_insert_with(|| format!("can't write stats.json: {e}"));
+        }
+        // One that couldn't be deleted can still be counted later.
+        let gone = |id: &&u64| !home.join("cmd").join(id.to_string()).exists();
+        let lost = self.unread.iter().filter(gone).count();
+        (lost > 0).then(|| {
+            format!(
+                "the counts of {lost} collected command{} are lost to saqta stats: {}",
+                if lost == 1 { "" } else { "s" },
+                self.reason.unwrap_or_default()
+            )
+        })
+    }
 }
 fn collect_whole(home: &Path, c: &Candidate, dry: bool, kind: &'static str) -> Result<Collection> {
     let mut paths = whole_paths(home, c)?;
@@ -593,11 +617,10 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         .collect();
     // Tried once: the size pass below doesn't try them again.
     let removed: BTreeSet<_> = aged.iter().map(|c| c.meta.id).collect();
-    let mut uncounted = None;
-    let aged = count(home, aged, dry, &mut errors).unwrap_or_else(|e| {
-        uncounted = Some(e);
-        Vec::new()
-    });
+    let mut counts = Counts::default();
+    if !dry {
+        counts.save(home, &aged);
+    }
     for c in aged {
         let mut item = match collect_whole(home, c, dry, "age") {
             Ok(item) => item,
@@ -619,19 +642,14 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         store_size(home)?
     };
     for c in &eligible {
-        if after <= max || uncounted.is_some() {
+        if after <= max {
             break;
         }
         if removed.contains(&c.meta.id) || held_back(c) {
             continue;
         }
-        match count(home, vec![c], dry, &mut errors) {
-            Ok(counted) if counted.is_empty() => continue,
-            Ok(_) => {}
-            Err(e) => {
-                uncounted = Some(e);
-                break;
-            }
+        if !dry {
+            counts.save(home, &[c]);
         }
         let mut item = match collect_whole(home, c, dry, "size") {
             Ok(item) => item,
@@ -652,8 +670,8 @@ fn collect(home: &Path, dry: bool, age: u64, max: u64) -> Result<Report> {
         };
         collections.push(item);
     }
-    if let Some(e) = uncounted {
-        errors.push(format!("cannot save the counts for saqta stats: {e}"));
+    if !dry {
+        errors.extend(counts.settle(home));
     }
     drop(locks);
     Ok(Report {
@@ -697,7 +715,6 @@ pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
         let result = collect(&home, dry, age, max);
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let report = finish(&home, result);
-        settle(&home);
         let _ = crate::sessions::prune(&home);
         rotate(&home);
         match report {
@@ -846,7 +863,6 @@ pub fn auto(daily: bool) -> Result<i32> {
     if daily {
         crate::claude::calls::close_gone(&home, None);
         finish(&home, collect(&home, false, 7 * DAY, 5_000_000_000));
-        settle(&home);
         let _ = crate::sessions::prune(&home);
         rotate(&home);
     }
@@ -858,13 +874,6 @@ pub fn auto(daily: bool) -> Result<i32> {
         rotate(&home);
     }
     Ok(0)
-}
-
-/// Tidy the ledger after a collection. Until then, and if it fails, the
-/// deleted commands are counted all the same: the next collection tries again.
-fn settle(home: &Path) {
-    abort_for_test("deleted");
-    let _ = ledger::settle(home);
 }
 
 /// Record a collection's outcome where `status` reads it.
