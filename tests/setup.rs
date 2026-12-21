@@ -105,6 +105,9 @@ fn exclude(p: &Path) -> PathBuf {
     p.join(".git/info/exclude")
 }
 const LINE: &str = ".claude/settings.local.json";
+/// What --all says when the shared script goes.
+const MOVED: &str =
+    "If you moved or copied a project after setting it up, run saqta uninstall inside it too.";
 /// How many times info/exclude holds Saqta's line.
 fn excluded(p: &Path) -> usize {
     let text = fs::read_to_string(exclude(p)).unwrap();
@@ -324,7 +327,7 @@ fn uninstall_all_forgets_a_deleted_project() {
     assert_eq!(
         out(&o),
         format!(
-            "Forgot project {} (Claude Code): its folder no longer exists\nRemoved {}\n",
+            "Forgot project {} (Claude Code): its folder no longer exists\nRemoved {}\n{MOVED}\n",
             only.display(),
             t.script().display()
         )
@@ -845,6 +848,181 @@ fn a_moved_project_is_recorded_with_what_it_holds() {
         assert!(!t.script().exists());
         fs::remove_dir_all(&moved).unwrap();
     }
+}
+
+/// Moved, and init never ran at the new place: uninstall finds Saqta's entries
+/// without a receipt, also after --all took the script they name.
+#[test]
+fn uninstall_works_in_a_moved_project_without_a_receipt() {
+    let t = Setup::new("setup-moved-uninstall");
+    for (edited, all_first, args) in [
+        (false, false, &["uninstall"][..]),
+        (true, false, &["uninstall", "--claude"]),
+        (false, true, &["uninstall", "--claude"]),
+        (true, true, &["uninstall"]),
+    ] {
+        let p = t.project("project");
+        let template = fs::read(exclude(&p)).unwrap();
+        assert_success(&t.saqta(&p, &["init"]));
+        let own = serde_json::json!({
+            "hooks": {"Stop": [{"hooks": [{"type":"command","command":"echo stop"}]}]},
+            "permissions": {"allow": ["Bash(npm test:*)"], "deny": ["Read(./.env)"]}
+        });
+        if edited {
+            let mut v = read_settings(&p);
+            v["permissions"]["allow"] = own["permissions"]["allow"].clone();
+            let deny = v["permissions"]["deny"].as_array_mut().unwrap();
+            deny.insert(1, "Read(./.env)".into());
+            let stop = v["hooks"]["Stop"].as_array_mut().unwrap();
+            stop.push(own["hooks"]["Stop"][0].clone());
+            fs::write(settings(&p), v.to_string()).unwrap();
+        }
+        let moved = t.user.join("moved");
+        fs::rename(&p, &moved).unwrap();
+        if all_first {
+            let o = t.saqta(&t.user, &["uninstall", "--all"]);
+            assert_success(&o);
+            assert_line(&o, MOVED);
+            assert!(!t.script().exists());
+        }
+
+        let o = t.saqta(&moved, args);
+        assert_success(&o);
+        assert_eq!(
+            out(&o),
+            format!(
+                "Found Saqta's settings in {0} without a receipt, as a moved or copied project has them\n\
+                 Removed Saqta changes from {1}\n\
+                 Removed Saqta changes from {2}\n\
+                 Removed project {0} (Claude Code)\n",
+                moved.display(),
+                settings(&moved).display(),
+                exclude(&moved).display()
+            )
+        );
+        if edited {
+            assert_eq!(read_settings(&moved), own);
+        } else {
+            assert!(!settings(&moved).exists());
+        }
+        assert_eq!(fs::read(exclude(&moved)).unwrap(), template);
+        // The old path is another receipt's, and that one keeps the script.
+        assert_eq!(t.script().exists(), !all_first);
+        assert_eq!(
+            t.recorded("claude-installs.json").len(),
+            usize::from(!all_first)
+        );
+        let again = t.saqta(&moved, args);
+        assert_success(&again);
+        assert_eq!(
+            out(&again),
+            format!("No Saqta installation in {}\n", moved.display())
+        );
+        assert_success(&t.saqta(&t.user, &["uninstall", "--all"]));
+        fs::remove_dir_all(&moved).unwrap();
+    }
+}
+
+#[test]
+fn uninstall_in_a_copy_leaves_the_original_alone() {
+    let t = Setup::new("setup-copy-uninstall");
+    let (p, copy) = (t.project("project"), t.user.join("copy"));
+    assert_success(&t.saqta(&p, &["init"]));
+    let mut cp = t.s.command("cp");
+    cp.arg("-r").arg(&p).arg(&copy);
+    assert_success(&run(cp));
+    // Codex is recorded in the copy, Claude Code isn't: both go.
+    assert_success(&t.saqta(&copy, &["init", "--codex"]));
+    let registry = t.home.join("claude-installs.json");
+    let (receipt, original) = (fs::read(&registry).unwrap(), tree_hash(&p));
+
+    let o = t.saqta(&copy, &["uninstall"]);
+    assert_success(&o);
+    for agent in ["Claude Code", "Codex"] {
+        assert_line(&o, &format!("Removed project {} ({agent})", copy.display()));
+    }
+    assert!(!settings(&copy).exists());
+    assert_eq!(excluded(&copy), 0);
+    assert_eq!(fs::read(&registry).unwrap(), receipt);
+    assert_tree(&original, &p);
+    assert!(t.script().exists());
+    let status = out(&t.saqta(&p, &["status"]));
+    assert!(status.contains("script current; hooks 10/10"), "{status}");
+}
+
+/// Nothing of Saqta's and no receipt. What is there may look related, or not
+/// even be JSON.
+#[test]
+fn uninstall_writes_nothing_in_a_project_without_saqta() {
+    let t = Setup::new("setup-never");
+    let p = t.project("project");
+    fs::create_dir(p.join(".claude")).unwrap();
+    fs::write(exclude(&p), format!("{LINE}\n")).unwrap();
+    for content in [
+        None,
+        Some("{}"),
+        Some(
+            "{ \"permissions\": {\"allow\": [\"Bash(saqta log)\"], \"deny\": [\"Edit(~/.claude/settings.json)\"]} }",
+        ),
+        Some("{\"model\": \"x\"} // mine\n"),
+    ] {
+        if let Some(content) = content {
+            fs::write(settings(&p), content).unwrap();
+        }
+        let before = tree_hash(&p);
+        for args in [&["uninstall"][..], &["uninstall", "--claude"]] {
+            let o = t.saqta(&p, args);
+            assert_success(&o);
+            assert_eq!(
+                out(&o),
+                format!("No Saqta installation in {}\n", p.display())
+            );
+        }
+        assert_tree(&before, &p);
+        assert!(!t.home.join("claude-installs.json").exists());
+    }
+    // This one names Saqta and can't be parsed: whether there is something to
+    // remove can't be told.
+    fs::write(settings(&p), "{\"command\": \"/usr/bin/saqta\"}\n// mine\n").unwrap();
+    let before = tree_hash(&p);
+    let o = t.saqta(&p, &["uninstall", "--claude"]);
+    assert_eq!(o.status.code(), Some(125));
+    assert_eq!(
+        err(&o),
+        format!(
+            "saqta: {}: trailing characters at line 2 column 1. Fix that file by hand, then run this command again.\n",
+            settings(&p).display()
+        )
+    );
+    assert_tree(&before, &p);
+}
+
+#[test]
+fn uninstall_all_mentions_moved_projects_when_the_script_goes() {
+    let t = Setup::new("setup-all-hint");
+    let (p, refusing) = (t.project("project"), t.project("refusing"));
+    let all = || t.saqta(&t.user, &["uninstall", "--all"]);
+    // Nothing recorded, and Codex alone: there is no script to delete.
+    assert!(!out(&all()).contains(MOVED));
+    assert_success(&t.saqta(&p, &["init", "--codex"]));
+    assert!(!out(&all()).contains(MOVED));
+
+    for p in [&p, &refusing] {
+        assert_success(&t.saqta(p, &["init"]));
+    }
+    let bytes = fs::read(settings(&refusing)).unwrap();
+    fs::write(settings(&refusing), [&bytes[..], b"// mine\n"].concat()).unwrap();
+    let o = all();
+    assert_eq!(o.status.code(), Some(125));
+    assert!(t.script().exists());
+    assert!(!out(&o).contains(MOVED), "{}", out(&o));
+
+    fs::write(settings(&refusing), &bytes).unwrap();
+    let o = all();
+    assert_success(&o);
+    assert!(!t.script().exists());
+    assert_eq!(out(&o).lines().last(), Some(MOVED));
+    assert!(!out(&all()).contains(MOVED));
 }
 
 /// Before this, init in a moved project wrote a receipt without changes, or

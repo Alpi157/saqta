@@ -71,9 +71,10 @@ refuses and says what to do.
   that a project's hooks are old, run `saqta init` there again.
 - Feedback: paste the output of `saqta stats` into the form. It has counts only:
   no paths, names or command text.
-- Uninstall: run `saqta uninstall --all`, then delete `~/.local/bin/saqta`. The
-  store, `~/.local/share/saqta`, holds every version you could still undo to.
-  Delete it last, when you need none of them.
+- Uninstall: if you moved or copied a project after setting it up, run
+  `saqta uninstall` inside it first. Then run `saqta uninstall --all`, and
+  delete `~/.local/bin/saqta`. The store, `~/.local/share/saqta`, holds every
+  version you could still undo to. Delete it last, when you need none of them.
 
 ## Optional: check where the binary was built
 

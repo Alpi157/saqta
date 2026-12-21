@@ -81,6 +81,10 @@ pub fn uninstall_project(registry: Option<&Registry>, project: Option<&PathBuf>)
     }
     let mut recorded = recorded(&home)?;
     recorded.retain(|(_, project)| *project == key);
+    // A moved or copied project. When that can't be told, removing says why.
+    if crate::claude::install::holds_unrecorded(&home, &key).unwrap_or(true) {
+        recorded.push((&CLAUDE, key.clone()));
+    }
     if recorded.is_empty() {
         nothing_installed(&key, &mut out);
     }
@@ -88,7 +92,8 @@ pub fn uninstall_project(registry: Option<&Registry>, project: Option<&PathBuf>)
 }
 
 /// `saqta uninstall --all`. It works from the receipts, so a project that is
-/// no longer a git repository is no obstacle.
+/// no longer a git repository is no obstacle. One without a receipt can't be
+/// found, and may still name the shared script.
 pub fn uninstall_all() -> Result<i32> {
     let home = paths::home()?;
     let _lock = lock(&home)?;
@@ -97,7 +102,15 @@ pub fn uninstall_all() -> Result<i32> {
     if recorded.is_empty() {
         out.line(format_args!("No project has a Saqta installation"));
     }
-    remove_each(&home, &recorded, &mut out)
+    let script = crate::claude::install::script_path(&home);
+    let had_script = !missing(&script);
+    let result = remove_each(&home, &recorded, &mut out);
+    if had_script && missing(&script) {
+        out.line(format_args!(
+            "If you moved or copied a project after setting it up, run saqta uninstall inside it too."
+        ));
+    }
+    result
 }
 
 /// The key of the project that uninstall means: its git root, as init recorded
@@ -498,12 +511,13 @@ pub enum Part {
 }
 
 fn read_recorded(p: &Path) -> Result<Vec<u8>> {
-    fs::read(p).map_err(|e| {
-        anyhow::anyhow!(
-            "can't read {}: {e}. Make it a readable file, then run this command again.",
-            journal::display(p)
-        )
-    })
+    fs::read(p).map_err(|e| unreadable(p, &e))
+}
+pub fn unreadable(p: &Path, e: &io::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "can't read {}: {e}. Make it a readable file, then run this command again.",
+        journal::display(p)
+    )
 }
 pub fn missing(p: &Path) -> bool {
     fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)

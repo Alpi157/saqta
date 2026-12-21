@@ -48,9 +48,7 @@ Run it again too after one of these:
   entries only. What else was in it doesn't come back.
 - You deleted the project and cloned it again at the same path.
 - You moved or copied the project. The entries came along, but Saqta knows only
-  the old path. Init records the new one, so `saqta uninstall` works there.
-  Until then, `saqta uninstall --all` doesn't know about it, and could delete
-  the script that its settings still name.
+  the old path. Init records the new one, so `saqta uninstall --all` finds it.
 
 # What is protected
 
@@ -151,9 +149,14 @@ that holds nothing of Saqta's, as in a fresh clone, stays byte for byte as it is
 
 An unchanged settings file returns to its exact original bytes, and a file init
 created is removed. After later edits, for example permissions Claude Code
-added, Saqta removes only its own entries. In a moved or copied project it
-removes them too, but your own settings there may come back reformatted. The
-script goes when no recorded project is left.
+added, Saqta removes only its own entries. The script goes when no recorded
+project is left.
+
+If you moved or copied a project after setting it up, run `saqta uninstall`
+inside it, then `saqta uninstall --all`. `--all` knows only recorded projects,
+and the settings of the others would still name the script it deletes. Saqta
+finds its entries there without a receipt. Your own settings stay, but may come
+back reformatted.
 
 Uninstall refuses before it changes anything when it can't read a settings file,
 or when Saqta's line is in `.git/info/exclude` more than once. The message names

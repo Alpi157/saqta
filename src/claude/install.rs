@@ -226,13 +226,18 @@ fn settings_edit(
     Ok(out)
 }
 
-/// Uninstall Claude Code from the project recorded as `key`. The last one also
-/// takes the shared prefix script.
+/// Uninstall Claude Code from the project `key`: recorded, or one that holds
+/// Saqta's entries without a receipt. The last one also takes the shared
+/// prefix script.
 pub fn remove(home: &Path, key: &str, out: &mut Out) -> Result<()> {
     let mut rows = install::read(home, &CLAUDE)?;
     let binary = rows.iter().find(|r| r.project == key);
     if let Some(binary) = binary.map(|r| r.command.clone()) {
         adopt(home, &journal::path(key)?, &mut rows, &binary)?;
+    } else if adopt_unrecorded(home, key, &mut rows)? {
+        out.line(format_args!(
+            "Found Saqta's settings in {key} without a receipt, as a moved or copied project has them"
+        ));
     }
     let Some(plan) = plan_removal(home, &rows, key)? else {
         install::nothing_installed(key, out);
@@ -436,6 +441,39 @@ fn adopt(home: &Path, project: &Path, rows: &mut Vec<Install>, binary: &str) -> 
     Ok(true)
 }
 
+/// Whether the project holds Saqta's entries but has no receipt. Fails when
+/// that can't be told.
+pub fn holds_unrecorded(home: &Path, key: &str) -> Result<bool> {
+    adopt_unrecorded(home, key, &mut install::read(home, &CLAUDE)?)
+}
+
+/// `adopt` for uninstall, in a project that has no receipt and may never have
+/// had one: settings that can't be parsed matter only when they name Saqta.
+fn adopt_unrecorded(home: &Path, key: &str, rows: &mut Vec<Install>) -> Result<bool> {
+    use io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
+    if rows.iter().any(|r| r.project == key) {
+        return Ok(false);
+    }
+    let project = journal::path(key)?;
+    let settings = project.join(SETTINGS);
+    let bytes = match fs::read(&settings) {
+        Ok(bytes) => bytes,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory | IsADirectory) => return Ok(false),
+        Err(e) => return Err(install::unreadable(&settings, &e)),
+    };
+    let binary = std::env::current_exe()?.to_string_lossy().into_owned();
+    let store = journal::display(home);
+    let named = ["saqta", &binary, &store].iter().any(|name| {
+        bytes
+            .windows(name.len())
+            .any(|bytes| bytes == name.as_bytes())
+    });
+    match adopt(home, &project, rows, &binary) {
+        Err(_) if !named => Ok(false),
+        found => found,
+    }
+}
+
 /// The settings without Saqta's entries, for a file that has no receipt. The
 /// general deny rules could be the person's own. They count as Saqta's only
 /// beside an entry that nobody else writes: the prefix, a hook, or the rule
@@ -444,10 +482,15 @@ fn without_ours(home: &Path, path: &Path, bytes: &[u8], binary: &str) -> Result<
     let mut v = parse(bytes, path).map_err(install::fix_by_hand)?;
     let (home, script) = (fs::canonicalize(home)?, script_path(home));
     let nothing = json!({});
+    // A store that no rule can name has none here.
+    let store: Vec<Value> = absolute_rule(&home, true)
+        .map(Value::from)
+        .into_iter()
+        .collect();
     let mut ours = Ours {
         binary,
         script: utf8(&script, "SAQTA_HOME")?,
-        rules: &[json!(absolute_rule(&home, true)?)],
+        rules: &store,
     };
     if !ours.take_out(&mut v, &nothing, path)? {
         return Ok(Part::Clean);
