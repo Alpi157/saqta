@@ -849,40 +849,69 @@ fn separate_bind_mount_five_thousand_deletes_restore() {
     ));
 }
 
-#[test]
-fn readonly_home_has_one_line_and_runs_command() {
-    let s = Sandbox::new("readonly-home");
+/// Runs `script` under `saqta exec` with the store mounted read-only, and
+/// returns its output with the one line Saqta must print. None when this
+/// machine can't make such a mount.
+fn run_with_readonly_store(name: &str, strict: bool, script: &str) -> Option<(Output, String)> {
+    let s = Sandbox::new(name);
     let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
     if !namespace_available(
         &s,
         MOUNT_NAMESPACE,
         "unprivileged mount namespace for read-only bind",
     ) {
-        return;
+        return None;
     }
     let mut c = s.command("unshare");
-    c.args(["--user","--map-root-user","--mount","/bin/bash","-c",r#"mount --bind "$1" "$1" && mount -o remount,bind,ro "$1" || exit 77; "$2" exec -- /bin/sh -c 'exit 7'"#,"sh"]).arg(&home).arg(BIN);
+    c.args(["--user","--map-root-user","--mount","/bin/bash","-c",r#"mount --bind "$1" "$1" && mount -o remount,bind,ro "$1" || exit 77; "$2" exec -- /bin/sh -c "$3""#,"sh"]).arg(&home).arg(BIN).arg(script);
+    if strict {
+        c.env("SAQTA_STRICT", "1");
+    }
     let o = run(c);
     if o.status.code() == Some(77) {
         note(format!(
             "SKIP: read-only bind mount unavailable: {}",
             String::from_utf8_lossy(&o.stderr)
         ));
-        return;
+        return None;
     }
+    let line = format!(
+        "[saqta] not protected here: {} is read-only (inside Codex, run `saqta init --codex` in this project; elsewhere, make it writable)\n",
+        home.display()
+    );
+    Some((o, line))
+}
+
+#[test]
+fn readonly_home_has_one_line_and_runs_command() {
+    let Some((o, line)) = run_with_readonly_store("readonly-home", false, "echo ran; exit 7")
+    else {
+        return;
+    };
     assert_eq!(
         o.status.code(),
         Some(7),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+    assert_eq!(o.stdout, b"ran\n");
+    assert_eq!(String::from_utf8_lossy(&o.stderr), line);
+}
+
+#[test]
+fn strict_mode_refuses_a_readonly_store() {
+    let Some((o, line)) = run_with_readonly_store("readonly-strict", true, "echo ran; exit 7")
+    else {
+        return;
+    };
     assert_eq!(
-        String::from_utf8_lossy(&o.stderr),
-        format!(
-            "[saqta] not protected here: {} is read-only (inside Codex, run `saqta init --codex` in this project; elsewhere, make it writable)\n",
-            home.display()
-        )
+        o.status.code(),
+        Some(125),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
     );
+    assert!(o.stdout.is_empty(), "the command must not run");
+    assert_eq!(String::from_utf8_lossy(&o.stderr), line);
 }
 #[test]
 fn real_hook_shell_cases() {
