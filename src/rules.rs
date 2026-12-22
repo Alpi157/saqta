@@ -270,6 +270,38 @@ fn wildcard(mut pattern: &[u8], mut value: &[u8]) -> bool {
     pattern.iter().all(|&b| b == b'*')
 }
 
+/// A limit of the circuit breaker (R1), with its configured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Files(usize),
+    Bytes(u64),
+    Irreplaceable(usize),
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let files = |n: usize| if n == 1 { "file" } else { "files" };
+        match *self {
+            Self::Files(n) => write!(f, "{n} {} that git can't bring back", files(n)),
+            Self::Bytes(n) => write!(f, "{} that git can't bring back", round_size(n)),
+            Self::Irreplaceable(n) => write!(f, "{n} {} in personal folders", files(n)),
+        }
+    }
+}
+
+/// `1 GB`, or exact bytes when no decimal unit divides the value.
+fn round_size(bytes: u64) -> String {
+    let units = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1000, "KB")];
+    match units
+        .into_iter()
+        .find(|(unit, _)| bytes >= *unit && bytes.is_multiple_of(*unit))
+    {
+        Some((unit, name)) => format!("{} {name}", bytes / unit),
+        None if bytes == 1 => "1 byte".into(),
+        None => format!("{bytes} bytes"),
+    }
+}
+
 #[derive(Default)]
 pub struct Breaker {
     // Keep file counts by pathname and avoid counting a shared inode's bytes twice.
@@ -278,6 +310,8 @@ pub struct Breaker {
     total: u64,
     irreplaceable: usize,
     dirty: usize,
+    /// The limit that fired first.
+    limit: Option<Limit>,
 }
 
 impl Breaker {
@@ -290,22 +324,35 @@ impl Breaker {
         let counted = self.bytes.entry((state.dev, state.ino)).or_default();
         self.total = self.total.saturating_add(size.saturating_sub(*counted));
         *counted = (*counted).max(size);
+        self.limit = self.limit.or_else(|| self.over(policy, 0, 0, 0));
     }
 
-    pub fn fired(&self, policy: &Policy) -> bool {
-        self.might_fire(policy, 0, 0, 0)
+    pub fn fired(&self) -> bool {
+        self.limit.is_some()
     }
 
-    pub fn might_fire(
+    /// The limit that stopped the command.
+    pub fn limit(&self) -> Option<Limit> {
+        self.limit
+    }
+
+    /// The limit that this much more would go past.
+    pub fn over(
         &self,
         policy: &Policy,
         files: usize,
         bytes: u64,
         irreplaceable: usize,
-    ) -> bool {
-        self.files.len().saturating_add(files) > policy.max_files
-            || self.total.saturating_add(bytes) > policy.max_bytes
-            || self.irreplaceable.saturating_add(irreplaceable) > policy.max_irreplaceable
+    ) -> Option<Limit> {
+        if self.files.len().saturating_add(files) > policy.max_files {
+            Some(Limit::Files(policy.max_files))
+        } else if self.total.saturating_add(bytes) > policy.max_bytes {
+            Some(Limit::Bytes(policy.max_bytes))
+        } else if self.irreplaceable.saturating_add(irreplaceable) > policy.max_irreplaceable {
+            Some(Limit::Irreplaceable(policy.max_irreplaceable))
+        } else {
+            None
+        }
     }
 
     pub fn counted(&self, path: &Path) -> bool {
@@ -334,7 +381,7 @@ impl Rule {
         names: &BTreeSet<PathBuf>,
         project: &Path,
         mixed: bool,
-        mostly_dirty: bool,
+        breaker: &Breaker,
         also: &BTreeSet<String>,
     ) -> String {
         let count = names.len();
@@ -343,9 +390,13 @@ impl Rule {
             format!("Restored {count} {files} that this command discarded:")
         } else {
             match self {
-                Self::R1 => format!(
-                    "Stopped this command and restored {count} {files} after too much data was discarded:"
-                ),
+                Self::R1 => {
+                    let limit = breaker.limit().map_or_else(
+                        || "more than its limits allow".into(),
+                        |limit| format!("more than {limit}"),
+                    );
+                    format!("Stopped this command: it discarded {limit}. Restored {count} {files}:")
+                }
                 Self::R2 => format!(
                     "Restored {count} {files} with uncommitted edits that this command discarded:"
                 ),
@@ -373,7 +424,7 @@ impl Rule {
             listed.push_str(&format!(" (+{} more)", count - 3));
         }
         let advice: &str = match self {
-            Self::R1 if mostly_dirty => "\n  To set changes aside, use: git stash -u",
+            Self::R1 if breaker.mostly_dirty() => "\n  To set changes aside, use: git stash -u",
             Self::R1 => "\n  Review the command and narrow the paths it changes.",
             Self::R2 => {
                 ". Git doesn't have these changes.\n  To set changes aside, use: git stash -u"
@@ -390,7 +441,9 @@ impl Rule {
         };
         // R1 stops the command, so only the other rules let it run to the end.
         let ran = match self {
-            Self::R1 => "",
+            Self::R1 => &format!(
+                "\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo {id}."
+            ),
             _ => {
                 "\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay."
             }
@@ -454,5 +507,35 @@ fn message_path(path: &Path) -> String {
         shortened
     } else {
         format!("'{}'", shortened.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Limit;
+
+    #[test]
+    fn limits_read_as_a_person_would_write_them() {
+        for (limit, text) in [
+            (Limit::Files(200), "200 files that git can't bring back"),
+            (Limit::Files(1), "1 file that git can't bring back"),
+            (
+                Limit::Bytes(1_000_000_000),
+                "1 GB that git can't bring back",
+            ),
+            (
+                Limit::Bytes(1_500_000_000),
+                "1500 MB that git can't bring back",
+            ),
+            (
+                Limit::Bytes(1_234_567),
+                "1234567 bytes that git can't bring back",
+            ),
+            (Limit::Bytes(1), "1 byte that git can't bring back"),
+            (Limit::Bytes(0), "0 bytes that git can't bring back"),
+            (Limit::Irreplaceable(20), "20 files in personal folders"),
+        ] {
+            assert_eq!(limit.to_string(), text);
+        }
     }
 }

@@ -54,12 +54,7 @@ fn held(o: &Output, prefix: &str) {
         "{}",
         err(o)
     );
-    let lines = if prefix.contains("Stopped this command") {
-        4
-    } else {
-        5
-    };
-    assert_eq!(err(o).lines().count(), lines, "{}", err(o));
+    assert_eq!(err(o).lines().count(), 5, "{}", err(o));
 }
 
 #[cfg(debug_assertions)]
@@ -199,10 +194,10 @@ fn circuit_breaker_stops_home_wipe_and_restores_files() {
     for i in 0..350 {
         fs::write(home.join(format!("decoy-{i:03}")), format!("data {i}")).unwrap();
     }
-    let o = script(&s, &p, "rm -rf -- \"$HOME\"");
+    let o = delete_home(&s, &p, "rm -rf -- \"$HOME\"");
     held(
         &o,
-        "[saqta 1] Stopped this command and restored 201 files after too much data was discarded:",
+        "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:",
     );
     let record = shown(&s, 1);
     let count = record["effects"]
@@ -628,7 +623,7 @@ fn show_text(s: &Sandbox, id: u64) -> String {
 /// Every file of the project, except what Git may refresh.
 fn project_files(p: &Path) -> std::collections::BTreeMap<Vec<u8>, u64> {
     let mut files = tree_hash(p);
-    files.retain(|name, _| !name.windows(5).any(|w| w == b"/.git"));
+    files.retain(|name, _| name != b".git" && !name.starts_with(b".git/"));
     files
 }
 
@@ -963,7 +958,7 @@ fn byte_and_irreplaceable_thresholds_are_configurable() {
     fs::write(p.join("next"), "next").unwrap();
     held(
         &script(&s, &p, "rm large next"),
-        "[saqta 1] Stopped this command and restored 1 file",
+        "[saqta 1] Stopped this command: it discarded more than 10 bytes that git can't bring back. Restored 1 file:",
     );
     assert_eq!(fs::read_to_string(p.join("large")).unwrap(), "01234567890");
     assert_eq!(fs::read_to_string(p.join("next")).unwrap(), "next");
@@ -977,9 +972,208 @@ fn byte_and_irreplaceable_thresholds_are_configurable() {
     }
     held(
         &script(&s, &p, "rm \"$HOME/Documents/\"*"),
-        "[saqta 1] Stopped this command and restored 3 files",
+        "[saqta 1] Stopped this command: it discarded more than 2 files in personal folders. Restored 3 files:",
     );
     assert_eq!(fs::read_dir(docs).unwrap().count(), 5);
+}
+
+#[test]
+fn the_message_names_the_limit_that_fired() {
+    for (name, setting, limit, restored) in [
+        (
+            "files",
+            "max_files = 1",
+            "1 file that git can't bring back",
+            2,
+        ),
+        (
+            "bytes",
+            "max_bytes = 2000",
+            "2 KB that git can't bring back",
+            3,
+        ),
+        (
+            "exact-bytes",
+            "max_bytes = 2001",
+            "2001 bytes that git can't bring back",
+            3,
+        ),
+        (
+            "personal",
+            "max_irreplaceable = 2",
+            "2 files in personal folders",
+            3,
+        ),
+    ] {
+        let (s, p) = fixture(&format!("rules-limit-{name}"));
+        let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+        let config = home.join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.toml"), format!("{setting}\n")).unwrap();
+        let docs = home.join("Documents");
+        fs::create_dir(&docs).unwrap();
+        for i in 0..5 {
+            fs::write(docs.join(format!("{i}")), "x".repeat(1000)).unwrap();
+        }
+        let before = tree_hash(&docs);
+        held(
+            &script(&s, &p, "rm \"$HOME/Documents/\"*"),
+            &format!(
+                "[saqta 1] Stopped this command: it discarded more than {limit}. Restored {restored} files:\n"
+            ),
+        );
+        assert_tree(&before, &docs);
+    }
+}
+
+/// Run `code`, which deletes $HOME, once the command itself has checked that
+/// HOME is a test sandbox.
+fn delete_home(s: &Sandbox, p: &Path, code: &str) -> Output {
+    let sandboxes = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/saqta-tests");
+    let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+    assert!(home.starts_with(&s.dir) && s.dir.starts_with(&sandboxes));
+    assert!(home != sandboxes && home.is_dir());
+    let mut c = s.exec(&[
+        "-c",
+        &format!(
+            "case \"$HOME\" in *..*) exit 99;; \"$SANDBOXES\"/?*/?*) ;; *) exit 99;; esac\n{code}"
+        ),
+    ]);
+    c.current_dir(p).env("SANDBOXES", &sandboxes);
+    run(c)
+}
+
+/// A home with 30 personal files, and a small project in Git with an
+/// untracked .env at `project` in the sandbox. The store is in its usual
+/// place, inside HOME.
+fn incident(name: &str, project: &str) -> (Sandbox, PathBuf) {
+    let mut s = Sandbox::new(name);
+    s.env.remove(OsStr::new("SAQTA_RULES"));
+    let p = s.dir.join(project);
+    fs::create_dir(&p).unwrap();
+    s.env.remove(OsStr::new("SAQTA_HOME"));
+    s.env.remove(OsStr::new("XDG_DATA_HOME"));
+    let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+    let docs = home.join("Documents");
+    fs::create_dir(&docs).unwrap();
+    for i in 0..30 {
+        fs::write(docs.join(format!("letter-{i:02}")), format!("dear {i}\n")).unwrap();
+    }
+    repo(&s, &p);
+    fs::create_dir(p.join("tests")).unwrap();
+    for i in 0..5 {
+        fs::write(p.join(format!("tests/{i}.py")), format!("assert {i}\n")).unwrap();
+    }
+    git(&s, &p, &["add", "."]);
+    git(&s, &p, &["commit", "-qm", "tests"]);
+    fs::write(p.join(".env"), "TOKEN=human\n").unwrap();
+    // The store exists before the snapshots, so its folder isn't a change.
+    silent(run(s.exec(&["true"])));
+    (s, p)
+}
+
+/// Everything in the sandbox outside the store.
+fn outside_store(s: &Sandbox) -> std::collections::BTreeMap<Vec<u8>, u64> {
+    let mut files = tree_hash(&s.dir);
+    files.retain(|name, _| !name.starts_with(b"HOME/.local/share/saqta"));
+    files
+}
+
+/// After a stop: nothing differs but committed files, which Git still has.
+fn only_committed_files_are_gone(
+    before: &std::collections::BTreeMap<Vec<u8>, u64>,
+    s: &Sandbox,
+    project: &str,
+) -> Vec<String> {
+    let after = outside_store(s);
+    let committed = |name: &str| {
+        name.strip_prefix(project).is_some_and(|name| {
+            name == "/.gitignore" || name.starts_with("/src") || name.starts_with("/tests")
+        })
+    };
+    let mut gone = Vec::new();
+    for (name, hash) in before {
+        let shown = String::from_utf8(name.clone()).unwrap();
+        match after.get(name) {
+            Some(now) => assert_eq!(now, hash, "{shown} changed"),
+            None => {
+                assert!(committed(&shown), "{shown} is gone");
+                gone.push(shown);
+            }
+        }
+    }
+    for name in after.keys() {
+        let shown = String::from_utf8_lossy(name);
+        assert!(before.contains_key(name), "{shown} is new");
+    }
+    gone
+}
+
+/// Saqta's message after rm's own complaints: the store refuses to be deleted.
+fn message(o: &Output) -> &str {
+    let start = err(o).find("[saqta ").unwrap_or_else(|| panic!("{o:?}"));
+    &err(o)[start..]
+}
+
+const PERSONAL_LIMIT: &str =
+    "Stopped this command: it discarded more than 20 files in personal folders. Restored ";
+
+/// anthropics/claude-code#75859: HOME was set for one command, and the next
+/// one deleted the real home.
+#[test]
+fn deleting_home_after_setting_it_in_an_earlier_command_is_stopped() {
+    let (s, p) = incident("rules-incident-home", "HOME/project");
+    let other = s.dir.join("other-home");
+    fs::create_dir(&other).unwrap();
+    let before = outside_store(&s);
+    let mut c = s.exec(&["-c", "export HOME=\"$OTHER\"; cd \"$HOME\""]);
+    c.current_dir(&p).env("OTHER", &other);
+    silent(run(c));
+    let o = delete_home(&s, &p, "rm -rf \"$HOME\"");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        message(&o).starts_with(&format!("[saqta 3] {PERSONAL_LIMIT}")),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(message(&o).lines().count(), 5, "{}", err(&o));
+    let gone = only_committed_files_are_gone(&before, &s, "HOME/project");
+    note(format!("still deleted after the stop: {gone:?}"));
+    assert_success(&undo(&s, 3));
+    assert_eq!(outside_store(&s), before);
+}
+
+/// The command from a real Claude Code report on macOS.
+#[test]
+fn a_stray_home_in_a_list_of_folders_is_stopped() {
+    // Beside HOME, so rm never reaches the project's .git: without Git's
+    // answer Saqta would put the committed files back too.
+    let (s, p) = incident("rules-incident-list", "project");
+    for folder in ["patches", "plan"] {
+        fs::create_dir(p.join(folder)).unwrap();
+        for i in 0..3 {
+            fs::write(p.join(format!("{folder}/{i}")), format!("{folder} {i}\n")).unwrap();
+        }
+    }
+    let before = outside_store(&s);
+    let o = delete_home(&s, &p, "rm -rf tests/ patches/ plan/ ~/");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        message(&o).starts_with(&format!("[saqta 2] {PERSONAL_LIMIT}")),
+        "{}",
+        err(&o)
+    );
+    assert!(
+        message(&o).contains("\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo 2.\n"),
+        "{}",
+        err(&o)
+    );
+    let gone = only_committed_files_are_gone(&before, &s, "project");
+    for i in 0..5 {
+        assert!(gone.contains(&format!("project/tests/{i}.py")), "{gone:?}");
+    }
+    assert_success(&undo(&s, 2));
+    assert_eq!(outside_store(&s), before);
 }
 
 #[test]
@@ -1422,7 +1616,7 @@ fn bulk_dirty_checkout_uses_default_limits_and_keeps_stash_advice() {
         "R1" => {
             assert_eq!(
                 err(&o),
-                "[saqta 1] Stopped this command and restored 201 files after too much data was discarded:\n  bulk/file-0000.txt, bulk/file-0001.txt, bulk/file-0002.txt (+198 more)\n  To set changes aside, use: git stash -u\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+                "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:\n  bulk/file-0000.txt, bulk/file-0001.txt, bulk/file-0002.txt (+198 more)\n  To set changes aside, use: git stash -u\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo 1.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
             );
         }
         "R2" => {
@@ -1457,7 +1651,7 @@ fn git_clean_of_300_untracked_user_files_trips_the_breaker() {
     assert_eq!(o.status.code(), Some(77), "{}", err(&o));
     assert_eq!(
         err(&o),
-        "[saqta 1] Stopped this command and restored 201 files after too much data was discarded:\n  user-000, user-001, user-002 (+198 more)\n  Review the command and narrow the paths it changes.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+        "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:\n  user-000, user-001, user-002 (+198 more)\n  Review the command and narrow the paths it changes.\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo 1.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
     );
     same_bytes(&paths, b"untracked user content\n");
 }
@@ -1498,7 +1692,7 @@ fn breaker_restores_deleted_paths_and_keeps_an_unrelated_dirty_edit() {
     let o = script(&s, &p, "sed -i s/before/after/ src/app.ts; rm -- user-*");
     held(
         &o,
-        "[saqta 1] Stopped this command and restored 201 files after too much data was discarded:",
+        "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:",
     );
     assert_eq!(
         fs::read(p.join("src/app.ts")).unwrap(),
@@ -1547,7 +1741,10 @@ fn breaker_checks_a_short_git_batch_when_the_tracee_goes_idle() {
     let o = script(&s, &p, "rm -- bulk/*; sleep infinity");
     let elapsed = started.elapsed();
     note(format!("idle breaker return: {elapsed:?}"));
-    held(&o, "[saqta 1] Stopped this command and restored 201 files");
+    held(
+        &o,
+        "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:",
+    );
     assert!(err(&o).contains("To set changes aside, use: git stash -u"));
     assert!(elapsed < Duration::from_secs(5));
     same_bytes(&paths[1..], b"dirty tracked contents\n");

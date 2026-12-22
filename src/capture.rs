@@ -428,7 +428,7 @@ impl Capture {
     }
 
     pub fn tripped(&self) -> bool {
-        self.policy.as_ref().is_some_and(|p| self.breaker.fired(p))
+        self.policy.is_some() && self.breaker.fired()
     }
 
     /// Keep the current version of one named entry without journaling an
@@ -1629,9 +1629,10 @@ impl Capture {
             bytes = bytes.saturating_add(c.before.size.max(0) as u64);
             irreplaceable += usize::from(policy.irreplaceable(&c.path));
         }
-        if !self
+        if self
             .breaker
-            .might_fire(policy, pending.len(), bytes, irreplaceable)
+            .over(policy, pending.len(), bytes, irreplaceable)
+            .is_none()
         {
             return;
         }

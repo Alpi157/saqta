@@ -572,7 +572,7 @@ fn evaluate(
                 &decision.names(),
                 &policy.project,
                 decision.groups.len() > 1,
-                capture.breaker.mostly_dirty(),
+                &capture.breaker,
                 &also,
             );
             if not_protected {
