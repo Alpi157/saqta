@@ -341,11 +341,13 @@ for_both_names!(
     case_2_reading_after_a_crash_keeps_the_journal,
     case_3_a_killed_server_leaves_no_companion,
     case_3_undo_after_the_hold,
+    a_closed_database_is_held_after_an_ordinary_insert,
     case_4_an_insert_beside_a_writing_app_is_left_alone,
     case_4_a_database_that_an_app_writes_is_not_put_back,
     case_5_a_database_that_an_app_has_open_is_not_put_back,
     case_6_a_deleted_database_goes_back_to_the_app_that_has_it_open,
     undo_brings_the_old_version_back_once_the_app_is_closed,
+    a_replaced_database_stays_while_the_app_has_the_old_file_open,
     case_7_deleting_a_wal_with_rows_is_held,
     another_file_is_still_held_beside_an_open_database,
     a_lock_shows_a_database_open_in_a_process_saqta_cannot_inspect,
@@ -366,6 +368,21 @@ fn open_hold_listed(s: &Sandbox) -> bool {
     let status = run(s.saqta(&["status"]));
     assert_success(&status);
     String::from_utf8_lossy(&status.stdout).contains("open hold: 1 ")
+}
+
+/// P5: a closed database that the agent changed is held as before, also
+/// after an ordinary insert, in either mode.
+fn a_closed_database_is_held_after_an_ordinary_insert(name: &str) {
+    for (mode, closed) in [("wal", CLOSED_WAL), ("rollback", CLOSED_ROLLBACK)] {
+        let Some((s, p)) = fixture(&format!("database-closed-insert-{mode}")) else {
+            return;
+        };
+        person(&s, &p, closed, &[name]);
+        let o = agent(&s, &p, &format!("python3 -c \"$INSERT\" {name}"));
+        held(&o, "[saqta 1] Restored 1 precious file");
+        assert_eq!(companions(&p.join(name)), [""; 0]);
+        the_persons(&p.join(name));
+    }
 }
 
 fn companions(db: &Path) -> Vec<&'static str> {
@@ -569,6 +586,27 @@ fn undo_brings_the_old_version_back_once_the_app_is_closed(name: &str) {
         integrity: "ok".into(),
     };
     assert_eq!(rows(&p.join(name)), old);
+}
+
+/// P4: the agent puts a new file in the database's place. The app still
+/// has the old file open, and Saqta's kept version is that file. A hold
+/// would replace a file of the database, so it stays.
+fn a_replaced_database_stays_while_the_app_has_the_old_file_open(name: &str) {
+    let Some((s, p)) = fixture("database-replaced-while-open") else {
+        return;
+    };
+    person(&s, &p, CLOSED_ROLLBACK, &[name]);
+    let app = App::start(&s, &p, name, "rollback");
+    let replace = format!("cp {name} next && python3 -c \"$INSERT\" next && mv next {name}");
+    left_open(&agent(&s, &p, &replace), name);
+    assert_eq!(app.stop(), 1);
+    let all = Rows {
+        person: 1000,
+        agent: Some(1),
+        app: Some(1),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
 }
 
 /// Case 6: as case 5, but the agent deletes the database. The hold links

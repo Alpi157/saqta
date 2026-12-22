@@ -565,7 +565,7 @@ pub fn start(
     sys::flock_exclusive(lock.as_raw_fd(), true)?;
     // Once before the agent's versions are copied, then again as late as
     // possible: right before the first write.
-    leave_open(&record, decision);
+    leave_open(j, &record, decision);
     let beyond = loop {
         if decision.rule().is_none() {
             return Ok(Outcome::Nothing);
@@ -576,7 +576,7 @@ pub fn start(
         };
         #[cfg(debug_assertions)]
         open_late_for_test();
-        if !leave_open(&record, decision) {
+        if !leave_open(j, &record, decision) {
             break beyond;
         }
         // A program opened a database in the meantime. Plan again without it.
@@ -599,12 +599,12 @@ pub fn start(
 /// (decision 0065). Says whether there was one. A database that the command
 /// only deleted files of stays in: putting those back by link writes into no
 /// file, and the program keeps the file it has open.
-fn leave_open(record: &Record, decision: &mut Decision) -> bool {
+fn leave_open(j: &Journal, record: &Record, decision: &mut Decision) -> bool {
     let files: Vec<(PathBuf, BTreeSet<database::File>)> = decision
         .sets
         .iter()
         .filter(|base| !only_deleted(record, base))
-        .map(|base| (base.clone(), files_of(record, base)))
+        .map(|base| (base.clone(), files_of(j, record, base)))
         .collect();
     let all = files.iter().flat_map(|(_, files)| files).copied().collect();
     let open = database::open_elsewhere(&all);
@@ -618,25 +618,26 @@ fn leave_open(record: &Record, decision: &mut Decision) -> bool {
     left
 }
 
-/// The files of the database `base`, as they are now and as the command
-/// found them. A program can still have a deleted or replaced one open.
-fn files_of(record: &Record, base: &Path) -> BTreeSet<database::File> {
+/// The files of the database `base`: those at its names now, and those the
+/// command deleted or replaced, which a program can still have open. Saqta's
+/// kept hard link is such a file itself. A recorded inode number alone is
+/// not: once the file is gone, a new file gets the number.
+fn files_of(j: &Journal, record: &Record, base: &Path) -> BTreeSet<database::File> {
     let members = database::members(base);
     let names = members.each_ref().map(|member| journal::display(member));
-    let now = members
-        .iter()
-        .filter_map(|member| fs::symlink_metadata(member).ok())
-        .filter(|file| file.is_file())
-        .map(|file| (file.dev(), file.ino()));
-    let before = record
+    let kept = record
         .effects
         .iter()
         .filter(|e| names.contains(&e.path) || names.contains(&e.path2))
-        .flat_map(|e| [e.note.before.as_ref(), e.note.before2.as_ref()])
-        .flatten()
-        .filter(|state| !state.directory())
-        .map(|state| (state.dev, state.ino));
-    now.chain(before).collect()
+        .filter(|e| !e.quarantine.is_empty())
+        .map(|e| j.quarantine.join(&e.quarantine));
+    members
+        .into_iter()
+        .chain(kept)
+        .filter_map(|path| fs::symlink_metadata(path).ok())
+        .filter(|file| file.is_file())
+        .map(|file| (file.dev(), file.ino()))
+        .collect()
 }
 
 /// All the command did to the database `base` was to delete files of it,
