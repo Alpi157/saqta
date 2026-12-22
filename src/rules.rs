@@ -1,6 +1,6 @@
 //! Policy, circuit-breaker accounting and bounded agent messages.
 use crate::{
-    journal, paths,
+    database, journal, paths,
     regenerable::{Rebuilt, Regenerable},
 };
 use serde::{Deserialize, Serialize};
@@ -411,14 +411,20 @@ impl Policy {
         self.regenerable.rebuilt_where(path, &self.project, marked)
     }
 
+    /// The last pattern that matches decides. A pattern that matches a
+    /// database also covers the files SQLite keeps beside it (decision 0065).
     pub fn precious(&self, path: &Path) -> bool {
-        let Some(name) = path.file_name() else {
-            return false;
-        };
+        let database = database::base(path).map(|(base, _)| base);
+        let files = [Some(path), database.as_deref()];
         self.precious
             .iter()
             .rev()
-            .find(|pattern| self.matches(pattern, path, name))
+            .find(|pattern| {
+                files.iter().flatten().any(|file| {
+                    file.file_name()
+                        .is_some_and(|name| self.matches(pattern, file, name))
+                })
+            })
             .is_some_and(|pattern| pattern.precious)
     }
 
@@ -767,8 +773,46 @@ fn message_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Breaker, Limit, Rule};
+    use super::{Breaker, Limit, Policy, Rule, Settings};
     use std::{collections::BTreeSet, path::Path};
+
+    #[test]
+    fn a_pattern_for_a_database_covers_its_companions() {
+        let project = Path::new("/saqta-fixture");
+        let mut policy = Policy::defaults(project);
+        let precious = |policy: &Policy, name: &str| policy.precious(&project.join(name));
+        for name in [
+            "dev.db-wal",
+            "dev.db-shm",
+            "dev.db-journal",
+            "a.sqlite3-wal",
+            "id_rsa-journal",
+        ] {
+            assert!(precious(&policy, name), "{name}");
+        }
+        assert!(!precious(&policy, "notes-wal"));
+        assert!(!precious(&policy, "dev.db-wal.txt"));
+        policy.apply(Settings {
+            precious: vec!["*.vault".into(), "data/store".into()],
+            precious_exclude: vec!["*.db".into()],
+            ..Settings::default()
+        });
+        for name in ["dev.db", "dev.db-wal", "dev.db-shm", "dev.db-journal"] {
+            assert!(!precious(&policy, name), "{name}");
+        }
+        for name in ["a.sqlite3-wal", "x.vault-shm", "data/store-wal"] {
+            assert!(precious(&policy, name), "{name}");
+        }
+        assert!(!precious(&policy, "other/store-wal"));
+        // A project's pattern still wins over the person's exclusion.
+        let stricter = Settings {
+            precious: vec!["dev.db".into()],
+            ..Settings::default()
+        };
+        policy.tighten(stricter, project);
+        assert!(precious(&policy, "dev.db-wal"));
+        assert!(!precious(&policy, "test.db-wal"));
+    }
 
     #[test]
     fn r1_never_announces_an_empty_list() {
