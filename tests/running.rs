@@ -283,6 +283,20 @@ fn recovered(s: &Sandbox) -> Vec<String> {
     found
 }
 
+/// The contents of the files that a forced resume of command 1's automatic
+/// restore moved aside.
+#[cfg(debug_assertions)]
+fn recovered_anywhere(s: &Sandbox) -> Vec<String> {
+    let mut found = recovered(s);
+    let folder = home(s).join("holds/1/restore");
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if let Ok(text) = fs::read_to_string(entry.path()) {
+            found.push(text);
+        }
+    }
+    found
+}
+
 const STOPPED: &str = "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored ";
 
 /// Case E: a folder with 300 files that git ignores, and a server that has
@@ -620,6 +634,95 @@ fn a_path_that_comes_and_goes_is_left_out() {
     assert!(err(&o).contains(&left), "{}", err(&o));
     newer(&p, "u1.txt");
     drafts(&p, &["u2.txt", "u3.txt", "u4.txt"]);
+}
+
+/// An agent's command. While its files go back, another program puts a
+/// new file at `path`, after the first file is back.
+#[cfg(debug_assertions)]
+fn agent_then_during(s: &Sandbox, p: &Path, code: &str, path: &Path) -> Output {
+    let mut c = agent_command(s, p, code);
+    c.env("SAQTA_TEST_EDIT_BEFORE", "1")
+        .env("SAQTA_TEST_EDIT_PATH", path);
+    run(c)
+}
+
+/// What that fault injection writes.
+#[cfg(debug_assertions)]
+fn raced(p: &Path, name: &str) {
+    assert_eq!(fs::read_to_string(p.join(name)).unwrap(), "race\n");
+}
+
+/// Four untracked drafts. While the hold puts them back, another program
+/// makes a new `u2.txt`. The restore used to stop there, partway. Now the
+/// hold leaves that path out and goes on with the rest. Release, undo of
+/// the release and undo of the command work as on any hold with a path
+/// left out, and the new file is never removed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_path_that_changes_while_the_files_go_back_is_left_out() {
+    let Some((s, p)) = fixture("running-during", "") else {
+        return;
+    };
+    for name in ["u1.txt", "u2.txt", "u3.txt", "u4.txt"] {
+        fs::write(p.join(name), format!("{name} draft\n")).unwrap();
+    }
+    let delete = "rm u1.txt u2.txt u3.txt u4.txt";
+    let o = agent_then_during(&s, &p, delete, &p.join("u2.txt"));
+    held(
+        &o,
+        "[saqta 1] Restored 3 untracked user files that this command discarded:\n  u1.txt, u3.txt, u4.txt\n",
+    );
+    let left = not_put_back("u2.txt", "changed after the command");
+    assert!(err(&o).contains(&left), "{}", err(&o));
+    raced(&p, "u2.txt");
+    drafts(&p, &["u1.txt", "u3.txt", "u4.txt"]);
+    assert!(open_hold_listed(&s));
+    let shown = saqta(&s, &["show", "1"]);
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown.contains("u2.txt (changed after the command)"),
+        "{shown}"
+    );
+    // Release takes the three files away again and leaves the new one.
+    assert_success(&saqta(&s, &["release", "1"]));
+    raced(&p, "u2.txt");
+    for name in ["u1.txt", "u3.txt", "u4.txt"] {
+        assert!(!p.join(name).exists());
+    }
+    assert_success(&saqta(&s, &["undo", "2"]));
+    drafts(&p, &["u1.txt", "u3.txt", "u4.txt"]);
+    raced(&p, "u2.txt");
+    // Undo of the command brings the old draft back and keeps the new file.
+    let o = saqta(&s, &["undo", "1"]);
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    assert!(err(&o).contains("saqta undo 1 --force"), "{}", err(&o));
+    assert_success(&saqta(&s, &["undo", "1", "--force"]));
+    drafts(&p, &["u1.txt", "u2.txt", "u3.txt", "u4.txt"]);
+    assert!(recovered(&s).contains(&"race\n".to_owned()));
+}
+
+/// The same inside a folder that the command removed and the hold made
+/// again. Release would remove that folder, so the hold doesn't go on
+/// without the path: the restore stops partway, as before, and the forced
+/// resume finishes it and keeps the new file.
+#[cfg(debug_assertions)]
+#[test]
+fn a_path_that_changes_inside_a_folder_the_hold_made_stops_the_restore() {
+    let Some((s, p)) = fixture("running-during-folder", "") else {
+        return;
+    };
+    data(&p, 5);
+    let o = agent_then_during(&s, &p, "rm -rf data", &p.join("data/f3"));
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        err(&o).starts_with("[saqta 1] Saqta's automatic restore stopped partway"),
+        "{}",
+        err(&o)
+    );
+    raced(&p, "data/f3");
+    assert_success(&saqta(&s, &["undo", "1", "--resume", "--force"]));
+    data_is_back(&p, 5);
+    assert!(recovered_anywhere(&s).contains(&"race\n".to_owned()));
 }
 
 /// After a hold with a left-out path, release applies the agent's version of

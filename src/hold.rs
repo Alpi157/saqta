@@ -605,8 +605,13 @@ pub fn start(
         }
         let failed = match attempt(j, &record, decision, detached, after, &changed, replans) {
             Attempt::Held(prepared) => break prepared,
-            Attempt::Failed(e, true) => return Ok(Outcome::FailedPartway(format!("{e:#}"))),
-            Attempt::Failed(e, false) => Some(e),
+            Attempt::Partway(prepared, e) => {
+                match go_on_without(j, &record, decision, prepared, e) {
+                    Ok(prepared) => break prepared,
+                    Err(e) => return Ok(Outcome::FailedPartway(format!("{e:#}"))),
+                }
+            }
+            Attempt::Failed(e) => Some(e),
             // A program opened a database in the meantime. Plan again
             // without it.
             Attempt::OpenedLate => None,
@@ -645,8 +650,10 @@ enum Attempt {
     Held(Prepared),
     /// A program opened a database after the plan was made.
     OpenedLate,
-    /// It failed. The flag says whether a file may have changed.
-    Failed(anyhow::Error, bool),
+    /// It failed before any file changed.
+    Failed(anyhow::Error),
+    /// It failed, and a file may have changed.
+    Partway(Prepared, anyhow::Error),
 }
 
 /// Plan the hold and run it.
@@ -663,7 +670,7 @@ fn attempt(
     flicker_for_test(false);
     let prepared = match prepare(j, record, decision, detached, after, changed) {
         Ok(prepared) => prepared,
-        Err(e) => return Attempt::Failed(e, false),
+        Err(e) => return Attempt::Failed(e),
     };
     #[cfg(debug_assertions)]
     flicker_for_test(true);
@@ -678,8 +685,98 @@ fn attempt(
     let _ = replans;
     match resume_tracked(&j.home, record.clone(), false) {
         (Ok(()), _) => Attempt::Held(prepared),
-        (Err(e), began) => Attempt::Failed(e, began),
+        (Err(e), true) => Attempt::Partway(prepared, e),
+        (Err(e), false) => Attempt::Failed(e),
     }
+}
+
+/// A path changed while the files went back, before the restore did
+/// anything for its effect. Leave that effect out, with what is tied to
+/// it, and go on with the rest, a few times (decision 0068). The error
+/// comes back when that can't be done: then the restore stopped partway.
+fn go_on_without(
+    j: &Journal,
+    record: &Record,
+    decision: &Decision,
+    mut prepared: Prepared,
+    mut error: anyhow::Error,
+) -> Result<Prepared, anyhow::Error> {
+    for _ in 0..REPLANS {
+        match narrow(j, record, decision, &mut prepared, &error) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Err(error),
+        }
+        match resume_tracked(&j.home, record.clone(), false) {
+            (Ok(()), _) => return Ok(prepared),
+            (Err(next), _) => error = next,
+        }
+    }
+    Err(error)
+}
+
+/// Take the effect that `error` names out of the durable plan, with what
+/// is tied to it. False when that is not safe: the error is another one,
+/// something tied to the effect already went back, a folder that the hold
+/// itself made holds the changed path, or nothing would be left.
+fn narrow(
+    j: &Journal,
+    record: &Record,
+    decision: &Decision,
+    prepared: &mut Prepared,
+    error: &anyhow::Error,
+) -> Result<bool> {
+    let Some(stopped) = error.downcast_ref::<restore::Unstarted>() else {
+        return Ok(false);
+    };
+    let file = directory(&j.home, j.meta.id).join("plan");
+    let mut plan: Hold = read(&file)?;
+    let roots = stopped
+        .names
+        .iter()
+        .map(|name| (name.clone(), Skip::Changed))
+        .collect();
+    let left = leave::tied(
+        record,
+        &plan.effects,
+        &roots,
+        &decision.sets,
+        &decision.names(),
+    )?;
+    // The restore goes from the last effect to the first: what comes after
+    // the stopped effect already went back.
+    if !left.effects.contains(&stopped.seq) || left.effects.iter().any(|seq| *seq > stopped.seq) {
+        return Ok(false);
+    }
+    // Release removes what the hold made. A folder among that must not
+    // hold a path that stays as it is.
+    let made_by_hold = |name: &Path| {
+        plan.agent.iter().any(|agent| {
+            journal::path(&agent.path).is_ok_and(|made| name != made && name.starts_with(&made))
+        })
+    };
+    if left.names.keys().any(|name| made_by_hold(name)) {
+        return Ok(false);
+    }
+    let gone: BTreeSet<String> = left.names.keys().map(|p| journal::display(p)).collect();
+    plan.effects.retain(|seq| !left.effects.contains(seq));
+    plan.names.retain(|name| !gone.contains(name));
+    if plan.effects.is_empty() || plan.names.is_empty() {
+        return Ok(false);
+    }
+    let named = names(record, &plan.effects);
+    plan.posts.retain(|name, _| named.contains(name));
+    plan.agent.retain(|agent| named.contains(&agent.path));
+    plan.also.retain(|name| named.contains(name));
+    plan.interrupted_locks
+        .retain(|name| plan.posts.contains_key(name));
+    journal::synced_json_write(&file, &plan)?;
+    prepared.beyond.also.retain(|name| named.contains(name));
+    prepared.beyond.rest.retain(|name| named.contains(name));
+    prepared.roots.extend(left.roots);
+    for (name, why) in left.names {
+        prepared.left.entry(name).or_insert(why);
+    }
+    Ok(true)
 }
 
 /// Take out of `decision` the databases that a restore would have to change

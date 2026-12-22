@@ -1237,13 +1237,14 @@ impl Undo {
         match e {
             e if e.raw_os_error() == Some(libc::EEXIST) && !to.starts_with(&self.home) => {
                 if !(self.force && self.resuming) {
-                    return Err(io::Error::other(format!(
+                    let message = format!(
                         "paths changed after the automatic restore of command {} started, or after this undo planned its step: {}; kept both versions. Run `{}` to finish it; the newer version is moved to {} first, so nothing is lost",
                         self.id,
                         journal::display(to),
                         undo_command(self.id, true, true),
                         journal::display(&self.backup_path)
-                    )));
+                    );
+                    return Err(self.occupied_refusal(journal::display(to), message));
                 }
                 self.displace(to)
             }
@@ -1871,14 +1872,16 @@ fn restore_effects(
         } else if let Some(changed) = undo.stale.take() {
             undo.replan(e, &changed)?;
         }
-        execute_effect(undo, e).with_context(|| {
-            format!(
-                "could not undo {} {}; recovery files: {}",
-                e.op,
-                e.path,
-                journal::display(&undo.backup_path)
-            )
-        })?;
+        execute_effect(undo, e)
+            .map_err(|error| unstarted(undo, e, error))
+            .with_context(|| {
+                format!(
+                    "could not undo {} {}; recovery files: {}",
+                    e.op,
+                    e.path,
+                    journal::display(&undo.backup_path)
+                )
+            })?;
         undo.remember_origins(e)?;
         undo.recovery.completed_through = Some(e.seq);
         // The next plan checkpoints this completion before its first mutation.
@@ -1898,6 +1901,41 @@ fn restore_effects(
     undo.save_state()?;
     undo.checkpoints.publish(&undo.recovery)?;
     Ok(())
+}
+
+/// An automatic restore stopped at an effect before it changed anything
+/// for it: paths of the effect are not what its plan expects. The hold can
+/// leave the effect out and go on (decision 0068).
+#[derive(Debug)]
+pub struct Unstarted {
+    pub seq: u64,
+    /// The recorded names of the changed paths.
+    pub names: Vec<String>,
+    message: String,
+}
+impl std::fmt::Display for Unstarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Unstarted {}
+
+/// `error` as `Unstarted`, when it stopped the first step of `e`'s plan in
+/// an automatic restore before that step moved or copied anything.
+fn unstarted(undo: &Undo, e: &Effect, error: io::Error) -> anyhow::Error {
+    let fresh = undo.automatic
+        && !undo.force
+        && undo.recovery.cursor == 0
+        && !copy_marker(&undo.backup_path, e.seq, 0).exists();
+    match units::stale_paths(&error).filter(|_| fresh) {
+        Some(names) => Unstarted {
+            seq: e.seq,
+            names,
+            message: error.to_string(),
+        }
+        .into(),
+        None => error.into(),
+    }
 }
 
 #[derive(Debug)]
@@ -2177,6 +2215,16 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         // A crash while planning logged serials no checkpoint counts: never
         // reuse them.
         recovery.serial = recovery.serial.max(units::logged_serial(&backup_path)?);
+        // A hold took the effect whose plan is pending out of its plan,
+        // because a path of it changed before the effect started (0068).
+        if !recovery.pending.is_empty() && !r.effects.iter().any(|e| e.seq == recovery.effect) {
+            if recovery.cursor != 0 {
+                bail!(
+                    "the pending step of this restore is not part of its plan; kept both versions"
+                );
+            }
+            recovery.give_up_unstarted();
+        }
         Some(recovery)
     } else {
         None
