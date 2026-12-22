@@ -164,6 +164,10 @@ fn err(o: &Output) -> &str {
     std::str::from_utf8(&o.stderr).unwrap()
 }
 
+fn out(o: &Output) -> &str {
+    std::str::from_utf8(&o.stdout).unwrap()
+}
+
 fn beside(db: &Path, suffix: &str) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
     name.push(suffix);
@@ -404,6 +408,7 @@ for_both_names!(
     a_new_database_that_a_second_program_has_open_is_left_alone,
     release_waits_until_the_app_has_closed_the_database,
     a_stale_journal_is_not_put_back_over_a_later_commit,
+    a_journal_that_the_agent_made_is_no_reason_to_leave_a_database,
     #[cfg(debug_assertions)]
     undo_puts_a_database_in_use_back_after_a_restore_that_could_not_start,
 );
@@ -650,5 +655,72 @@ fn undo_puts_a_database_in_use_back_after_a_restore_that_could_not_start(name: &
         case.goes_on();
         let committed = case.stop();
         all_rows_in(&case.db(), &committed);
+    }
+}
+
+/// The app is in the middle of a transaction when the agent deletes the
+/// database. The app ends the transaction and removes its own journal.
+/// Only then the agent makes a journal at that name and deletes it: once as
+/// a plain file, once by making a new database the way SQLite does. That
+/// journal is the agent's, so it is no reason to leave the database out.
+/// The file goes back as the app left it.
+fn a_journal_that_the_agent_made_is_no_reason_to_leave_a_database(name: &str) {
+    let plain = format!("echo junk > {name}-journal; rm -f {name}-journal");
+    let database = format!("python3 -c \"$NEWDB\" {name}");
+    for (variant, makes_a_journal) in [("file", plain), ("database", database)] {
+        let Some((s, p)) = fixture(&format!("in-use-own-journal-{variant}")) else {
+            return;
+        };
+        let mut c = s.command("python3");
+        c.current_dir(&p).args(["-c", CLOSED, name, "delete"]);
+        assert_success(&run(c));
+        let mut app = Program::start(&s, &p, "app", IN_A_TRANSACTION, &[name], "ready");
+        let db = p.join(name);
+        let journal = beside(&db, "-journal");
+        assert!(fs::metadata(&journal).unwrap().len() > 0);
+        let before = fs::metadata(&db).unwrap();
+        let mut c = s.exec(&["--session", "a", "-c"]);
+        c.arg(format!(
+            "rm -f {name}; touch '{0}/go'; while [ ! -e '{0}/done' ]; do :; done; \
+             [ ! -e {name}-journal ] || exit 9; {makes_a_journal}",
+            app.control.display()
+        ));
+        c.current_dir(&p).env("NEWDB", NEWDB);
+        let o = run(c);
+        held(&o, "[saqta 1] Restored 1 precious file");
+        // The command did make and delete a journal with content.
+        let shown = run(s.saqta(&["show", "1"]));
+        let made = format!("{} ", journal.display());
+        let lines = |operation: &str| {
+            out(&shown)
+                .lines()
+                .filter(|line| line.contains(&made) && line.contains(operation))
+                .count()
+        };
+        assert!(
+            lines(" create ") > 0 && lines(" delete ") > 0,
+            "{}",
+            out(&shown)
+        );
+        let after = fs::metadata(&db).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        // The app wrote into its file after the delete: this is no file
+        // that is as the command found it.
+        assert_ne!(
+            (after.mtime(), after.mtime_nsec(), after.len()),
+            (before.mtime(), before.mtime_nsec(), before.len())
+        );
+        assert!(!journal.exists());
+        app.stop();
+        let open = Connection::open(&db).unwrap();
+        let integrity: String = open
+            .query_row("pragma integrity_check(1)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let person: i64 = open
+            .query_row("select count(*) from person", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(person, 1000);
+        assert!(!has_table(&open, "agent"));
     }
 }

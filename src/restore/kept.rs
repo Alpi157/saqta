@@ -67,19 +67,52 @@ fn named_outside(qpath: &Path, saved: &libc::stat) -> io::Result<bool> {
     Ok(saved.st_nlink != own)
 }
 
-/// Whether the command also deleted a journal with content beside the
-/// database `e` names. A program that went on writing to the database has
-/// finished that journal's transaction since. Back at its name, the journal
-/// would make SQLite undo the transaction, and every later one with it. So
-/// such a database is no file that goes back as it is now.
+/// The name of each companion of the file that `e` names, as records
+/// write it.
+fn companions(e: &Effect) -> Option<(PathBuf, [String; 3])> {
+    let path = journal::path(&e.path).ok()?;
+    let [_, wal, shm, journal] = crate::database::members(&path);
+    Some((path, [wal, shm, journal].map(|p| journal::display(&p))))
+}
+
+/// Whether a journal with content stood beside the database `e` names
+/// before the command, and the command took it away. A program that went on
+/// writing to the database has finished that journal's transaction since.
+/// Back at its name, the journal would make SQLite undo the transaction,
+/// and every later one with it. So such a database is no file that goes
+/// back as it is now.
+///
+/// A journal that the command made is no reason, however it was made: it
+/// belongs to the command's new database, and it never goes back.
 fn journal_went_too(e: &Effect, effects: &[Effect]) -> bool {
-    let Ok(path) = journal::path(&e.path) else {
+    let Some((_, [_, _, journal])) = companions(e) else {
         return true;
     };
-    let journal = journal::display(&crate::database::members(&path)[3]);
-    effects.iter().any(|other| {
-        other.op == "delete"
-            && other.path == journal
-            && other.note.before.as_ref().is_none_or(|b| b.size > 0)
-    })
+    let mut steps = effects
+        .iter()
+        .filter(|other| other.path == journal || other.path2 == journal)
+        .filter(|other| !matches!(other.op.as_str(), "blocked" | "not protected"));
+    // What the command's first step at that name found there.
+    let Some(first) = steps.clone().next() else {
+        return false;
+    };
+    let content = |state: Option<&State>| state.is_none_or(|state| state.size > 0);
+    let stood = if first.op == "create" || first.note.kept == "created earlier" {
+        false
+    } else if first.path == journal {
+        content(first.note.before.as_ref())
+    } else {
+        first
+            .note
+            .before2
+            .as_ref()
+            .is_some_and(|state| state.size > 0)
+    };
+    stood
+        && steps.any(|other| {
+            matches!(
+                other.op.as_str(),
+                "delete" | "expired" | "rename" | "exchange"
+            )
+        })
 }
