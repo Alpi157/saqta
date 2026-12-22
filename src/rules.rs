@@ -111,6 +111,12 @@ pub fn release_without_terminal() -> io::Result<bool> {
     })
 }
 
+/// The project a command in `cwd` works in.
+pub fn project(cwd: &Path) -> PathBuf {
+    let user_home = paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
+    project_of(cwd, user_home.as_deref())
+}
+
 fn project_of(cwd: &Path, user_home: Option<&Path>) -> PathBuf {
     ancestors(cwd, user_home)
         .find(|p| p.join(".git").exists() || p.join(".saqta.toml").is_file())

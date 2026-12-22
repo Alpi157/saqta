@@ -28,11 +28,36 @@ pub fn git_database(path: &Path) -> bool {
 }
 
 fn repository(path: &Path, policy: &Policy) -> Option<PathBuf> {
+    repository_below(path, policy.user_home.as_deref())
+}
+
+/// The nearest folder above `path` with a `.git`, no higher than the home
+/// folder when the path is in it.
+fn repository_below(path: &Path, user_home: Option<&Path>) -> Option<PathBuf> {
     path.parent()
         .into_iter()
-        .flat_map(|p| crate::rules::ancestors(p, policy.user_home.as_deref()))
+        .flat_map(|p| crate::rules::ancestors(p, user_home))
         .find(|p| p.join(".git").exists())
         .map(Path::to_owned)
+}
+
+/// Whether git's index names `path` at this moment. An error means that git
+/// couldn't say.
+pub fn tracked_now(path: &Path, folder: &Path) -> Result<bool> {
+    let user_home = crate::paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let Some(root) = repository_below(path, user_home.as_deref()) else {
+        return Ok(false);
+    };
+    let name = path
+        .strip_prefix(&root)?
+        .to_str()
+        .ok_or_else(|| io::Error::other("a name that isn't UTF-8"))?;
+    let args = ["--literal-pathspecs", "ls-files", "-z", "--", name];
+    let (code, listed) = git(&root, folder, &args, b"")?;
+    if code != 0 {
+        bail!("git index query failed");
+    }
+    Ok(listed.split(|&b| b == 0).any(|n| n == name.as_bytes()))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]

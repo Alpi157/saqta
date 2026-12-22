@@ -111,36 +111,98 @@ pub fn agent_setting(path: &Path) -> bool {
     }
 }
 
+/// A protected path that a team can share through git: agent settings that
+/// don't hold Saqta's own setup (decision 0059).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shared {
+    /// `.claude/settings*.json` but not settings.local.json, or a Codex
+    /// settings file.
+    File,
+    /// `.claude` or `.codex` itself.
+    Folder,
+}
+
 /// The deny floor: paths no agent may change. Capture (R0) and the Claude Code
 /// edit guard share this one predicate.
 pub struct Protected {
     deny_roots: Vec<PathBuf>,
     settings_roots: Vec<PathBuf>,
+    /// The settings roots where git may not change Codex's settings: the
+    /// projects set up for Codex.
+    codex_roots: Vec<PathBuf>,
+    /// The person's home folder: git may change no agent settings there.
+    home_roots: Vec<PathBuf>,
     registry_unreadable: bool,
+}
+
+/// Each path, and its canonical form when that differs.
+fn with_canonical(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .flat_map(|root| {
+            let canonical = std::fs::canonicalize(&root).ok().filter(|p| *p != root);
+            std::iter::once(root).chain(canonical)
+        })
+        .collect()
 }
 impl Protected {
     /// `home` is the canonical SAQTA_HOME. An unreadable install registry
     /// keeps protecting agent settings files everywhere.
     pub fn load(home: &Path) -> Self {
-        let (projects, registry_unreadable) = match crate::install::registered_projects(home) {
-            Ok(projects) => (projects, false),
-            Err(_) => (Vec::new(), true),
-        };
-        let settings_roots = projects
-            .into_iter()
-            .chain(user_home())
-            .flat_map(|root| {
-                let canonical = std::fs::canonicalize(&root).ok().filter(|p| *p != root);
-                std::iter::once(root).chain(canonical)
-            })
+        use crate::install::{CLAUDE, CODEX, projects_of};
+        let registered = projects_of(home, &CODEX)
+            .and_then(|codex| projects_of(home, &CLAUDE).map(|claude| (codex, claude)));
+        let registry_unreadable = registered.is_err();
+        let (codex, claude) = registered.unwrap_or_default();
+        let codex_roots = with_canonical(codex);
+        let home_roots = with_canonical(user_home());
+        let settings_roots = codex_roots
+            .iter()
+            .cloned()
+            .chain(with_canonical(claude))
+            .chain(home_roots.iter().cloned())
             .collect();
         Self {
             deny_roots: std::iter::once(home.to_owned())
                 .chain(protected_configs())
                 .collect(),
             settings_roots,
+            codex_roots,
+            home_roots,
             registry_unreadable,
         }
+    }
+    /// What `path` is, when R0 protects it only as settings that a project
+    /// can share through git. None for everything else R0 protects: Saqta's
+    /// own setup, the home folder's settings and all of it while the registry
+    /// can't be read.
+    pub fn shared(&self, path: &Path) -> Option<Shared> {
+        // A folder with a protected place below it is more than settings.
+        let holds = |root: &PathBuf| path.starts_with(root) || root.starts_with(path);
+        if self.registry_unreadable
+            || self.deny_roots.iter().any(holds)
+            || self.settings_roots.iter().any(|r| r.starts_with(path))
+        {
+            return None;
+        }
+        let parent = path.parent()?;
+        let (kind, folder) = if agent_setting(path) {
+            (Shared::File, parent)
+        } else {
+            (Shared::Folder, path)
+        };
+        let codex = match folder.file_name()?.as_bytes() {
+            b".claude" => false,
+            b".codex" => true,
+            _ => return None,
+        };
+        let project = folder.parent()?;
+        let is = |roots: &[PathBuf]| roots.iter().any(|root| root == project);
+        let shared = is(&self.settings_roots)
+            && !is(&self.home_roots)
+            && !(codex && is(&self.codex_roots))
+            && path.file_name() != Some(OsStr::new("settings.local.json"));
+        shared.then_some(kind)
     }
     /// `moves_directory` is true when the operation would move or remove the
     /// directory at `path`, which also protects every root below it.

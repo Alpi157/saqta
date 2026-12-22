@@ -76,6 +76,9 @@ An agent that could edit Saqta's settings could turn it off, so:
 
 - Saqta refuses every supervised command that changes its store, its settings
   or your agent settings ([R0](../reference/rules.md#r0-saqtas-own-files)).
+  Git may update the settings a team commits, such as `.claude/settings.json`,
+  because Saqta's setup isn't in them. An agent can use git to change that file,
+  but not to turn Saqta off.
 - Deny rules and a hook stop Claude's file tools from editing the same files.
 - `saqta release` and `saqta dismiss` work only for a person in a terminal,
   outside any agent's command, so an agent can't approve its own command.

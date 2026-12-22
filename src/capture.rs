@@ -1,6 +1,7 @@
 //! Decode a stopped syscall, pin its parent directories, and journal its pre-images.
 mod context;
 mod procfs;
+mod shared;
 use crate::{
     classify::{self, GitDeletion, Indexes},
     git,
@@ -163,6 +164,8 @@ struct Call {
     flags: u64,
     size: u64,
     follow: bool,
+    /// The trusted git changes a project's shared settings (decision 0059).
+    shared: bool,
 }
 struct Unresolved {
     requested: PathBuf,
@@ -202,6 +205,7 @@ impl Call {
             flags: 0,
             size: 0,
             follow: false,
+            shared: false,
         };
         match n.data.nr as i64 {
             libc::SYS_open => {
@@ -328,6 +332,8 @@ struct Pending {
     before2: Option<State>,
     destruction: Vec<Destruction>,
     git_lock: Option<u64>,
+    /// See `Call::shared`.
+    shared: bool,
 }
 pub struct Capture {
     pub journal: Journal,
@@ -339,6 +345,8 @@ pub struct Capture {
     pending_git_deletions: Vec<GitDeletion>,
     checked_git_batch: bool,
     git_locks: BTreeMap<PathBuf, (u64, State)>,
+    /// Shared settings files that the trusted git made in this command.
+    git_settings: BTreeMap<PathBuf, State>,
     last_rule_candidate: u64,
     /// The last file Saqta saw but whose version it couldn't keep.
     last_gap: u64,
@@ -385,6 +393,7 @@ impl Capture {
             pending_git_deletions: Vec::new(),
             checked_git_batch: false,
             git_locks: BTreeMap::new(),
+            git_settings: BTreeMap::new(),
             last_rule_candidate: 0,
             last_gap: 0,
             cache_roots: BTreeSet::new(),
@@ -611,7 +620,7 @@ impl Capture {
         targets: CallTargets,
     ) -> bool {
         let CallTargets {
-            call,
+            mut call,
             first,
             second,
         } = targets;
@@ -629,7 +638,16 @@ impl Capture {
         };
         let first_path = target_path(&first);
         let second_path = second.as_ref().map(target_path);
-        if denied(&first) || second.as_ref().is_some_and(denied) {
+        let refused = denied(&first) || second.as_ref().is_some_and(denied);
+        if refused {
+            call.shared = self.git_updates_settings(n, &call, &first, second.as_ref());
+            // Asking git takes a while: the caller may be gone, and its pid
+            // another process's.
+            if call.shared && !sys::valid(listener, n.id) {
+                return false;
+            }
+        }
+        if refused && !call.shared {
             let message = "deny floor: protected path";
             if let Ok(p) = &first
                 && !second.as_ref().is_some_and(Result::is_err)
@@ -1242,6 +1260,7 @@ impl Capture {
                     }),
                     destruction,
                     git_lock,
+                    shared: c.shared,
                 },
             );
         }
@@ -1531,6 +1550,11 @@ impl Capture {
                 {
                     self.git_locks.insert(p.path.clone(), (seq, state));
                 }
+                if p.shared
+                    && let Some(state) = p.at.state(&p.path)
+                {
+                    self.git_settings.insert(p.path.clone(), state);
+                }
             }
             if matches!(p.kind, Kind::Delete | Kind::Rename | Kind::Exchange) {
                 self.git_locks.remove(&p.path);
@@ -1679,6 +1703,7 @@ impl Capture {
         )?;
         let mut next = Self::new(j)?;
         next.policy = self.policy.clone();
+        next.git_settings = self.git_settings.clone();
         Ok(next)
     }
 

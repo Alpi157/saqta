@@ -60,6 +60,19 @@ store or settings, or your agent settings, such as
 `.claude/settings.local.json`. This is on purpose: it keeps an agent from
 turning Saqta off. Make such changes yourself, in your own terminal.
 
+Git can update a `.claude/settings.json` that your team commits, so `git pull`
+works. If git still prints this error, the file is one of these:
+
+- **`.claude/settings.local.json`,** as with `git clean -fdx`. It holds Saqta's
+  setup, so it stays.
+- **A settings file git doesn't track,** as with `git clean -fd` or
+  `git stash -u`. Commit it, or move it yourself.
+- **Codex's settings in a project set up for Codex,** or any agent settings in
+  your home folder. Run that git command yourself.
+
+If it's none of these, run `saqta doctor` in the project: its `git` line shows
+which git Saqta trusts.
+
 ## sudo doesn't work inside Claude Code
 
 ```text

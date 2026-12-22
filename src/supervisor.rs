@@ -154,6 +154,9 @@ pub fn internal(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
         for error in errors {
             sys::write(log_fd, format!("rules configuration: {error}\n").as_bytes());
         }
+    } else {
+        // R0 asks which git to trust too, and the command must not run first.
+        crate::git::settle(&home, &crate::rules::project(&cwd));
     }
     let mut prefix = home.join("run").into_os_string().as_bytes().to_vec();
     prefix.push(b'/');

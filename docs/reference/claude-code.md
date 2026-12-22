@@ -68,6 +68,22 @@ it, Saqta holds that as it would an edit from your editor.
 `! saqta release` and `! saqta dismiss` run inside the session, so Saqta
 refuses them. Use a separate terminal.
 
+## Settings your team shares
+
+Saqta's setup is in `.claude/settings.local.json`, which `saqta init` keeps out
+of git. Your team's `.claude/settings.json` holds none of it, so git can update
+that file in an agent's command, as in `git pull`. Nothing else in the command
+can change it, and Claude's file tools can't either. The
+[rules page](rules.md#r0-saqtas-own-files) says exactly what git may do.
+
+After a merge conflict in that file, Claude can let git finish or give up, with
+`git checkout --theirs .claude/settings.json` or `git merge --abort`. To edit
+the conflict by hand, do it yourself, in your own editor.
+
+An agent can also change the shared file through git, for example with
+`git apply`. That doesn't turn Saqta off: Claude Code prefers
+`settings.local.json` over it.
+
 ## Known limits
 
 - **Moving the `saqta` program.** The script then prints one warning and runs
@@ -96,5 +112,6 @@ markers and file-tool calls against Claude Code's measured behavior: see
 [Decision 0028](../decisions/0028-claude-code-integration.md) (the prefix and
 hooks), [0029](../decisions/0029-reading-claude-code-invocations.md) (reading
 Claude's commands), [0030](../decisions/0030-calls-that-never-ran.md) (calls
-that never ran) and [0032](../decisions/0032-claude-code-file-tools.md) (file
-tools).
+that never ran), [0032](../decisions/0032-claude-code-file-tools.md) (file
+tools) and [0059](../decisions/0059-git-updates-shared-agent-settings.md)
+(settings your team shares).

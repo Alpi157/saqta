@@ -39,6 +39,29 @@ R0 applies to every supervised command, your own `!` commands included, so an
 agent can't switch Saqta off by editing them. Claude's file tools are stopped
 from editing the same files by Saqta's hook and deny rules.
 
+Git is the one exception, because teams commit `.claude/settings.json`. The git
+that Saqta trusts (see [R5](#r5-gits-database)) can update these files in a
+project, as a pull, a merge or a checkout does:
+
+- `.claude/settings*.json`, but never `settings.local.json`, which holds
+  Saqta's setup,
+- `.codex/config.toml` and `.codex/hooks.json`, in a project you didn't set up
+  for Codex.
+
+Git must track the file at that moment, or put it where nothing was. Your own
+untracked `.claude/settings.json` stays protected, and so do the settings in
+your home folder. A script that git starts, such as a hook, isn't git. Git can
+make a missing `.claude` or `.codex` folder and remove an empty one, but not
+move it. The change is kept for undo and the other rules apply to it: if git
+discards your uncommitted edit, R2 puts it back.
+
+`git clean -fdx` leaves `.claude/settings.local.json` behind and exits with 1.
+That's on purpose, because without that file Saqta is off:
+
+```text
+warning: failed to remove .claude/settings.local.json: Operation not permitted
+```
+
 ## R1: too much at once
 
 While the command runs, Saqta counts what it destroys that git can't bring

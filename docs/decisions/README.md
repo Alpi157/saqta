@@ -59,6 +59,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0050](0050-saqtas-own-failures-after-a-command.md) Saqta's own failures after a command fail open
 - [0054](0054-which-git-saqta-trusts.md) Which git Saqta trusts
 - [0058](0058-undo-closes-a-hold.md) Undo closes a hold
+- [0059](0059-git-updates-shared-agent-settings.md) Git updates the agent settings a team shares
 
 ## Claude Code
 
