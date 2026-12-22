@@ -96,12 +96,17 @@ impl History {
 
     fn read_person(&mut self, folder: &Path) {
         match journal::read_effects(folder) {
-            Ok(effects) => self.person_files.extend(
-                effects
-                    .into_iter()
-                    .flat_map(|e| [e.note.before, e.note.before2])
-                    .flatten(),
-            ),
+            Ok(effects) => {
+                // An entry whose kept version is gone or is another file
+                // doesn't say which file the person's command changed.
+                self.person_unreadable |= effects.iter().any(|e| e.fault.is_some());
+                self.person_files.extend(
+                    effects
+                        .into_iter()
+                        .flat_map(|e| [e.note.before, e.note.before2])
+                        .flatten(),
+                );
+            }
             Err(_) => self.person_unreadable = true,
         }
     }
@@ -192,7 +197,9 @@ fn read_command(
         {
             continue;
         }
-        if e.note.lookup_failed || e.op == "not protected" {
+        // An entry whose kept version is gone or is another file proves
+        // nothing about the file at its path (decision 0067).
+        if e.note.lookup_failed || e.op == "not protected" || e.fault.is_some() {
             // "<pathname unavailable ...>" names no path: it is unclear for all.
             command.unclear.push(if e.path.starts_with('<') {
                 String::new()

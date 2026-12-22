@@ -1,4 +1,5 @@
-//! What became of a kept version since its command (decisions 0047 and 0066).
+//! What became of a kept version since its command (decisions 0047, 0066
+//! and 0067).
 use super::*;
 
 /// A kept version, compared with what its command recorded.
@@ -24,6 +25,11 @@ pub(crate) enum Kept {
     /// The same, with a file that is shorter now but not empty: SQLite cut
     /// it to the size the new database had and wrote that one's pages.
     Shrunk,
+    /// The file in the store is not the one that the record describes
+    /// (decision 0067).
+    Other,
+    /// Nothing is in the store under the entry's name.
+    Missing,
 }
 
 impl Kept {
@@ -39,6 +45,15 @@ impl Kept {
                 "the program that had it open cut it short since the command",
                 "the shortened file",
             ),
+            Self::Other => (
+                "its kept version is not the file that the command removed",
+                "the kept file",
+            ),
+            Self::Missing => {
+                return format!(
+                    "pre-image missing for {path}: its kept version is gone from the store; nothing restored. Run `saqta undo {id} --force` to undo the rest"
+                );
+            }
             _ => (
                 "its kept copy changed since the command",
                 "the changed copy",
@@ -58,6 +73,12 @@ impl Kept {
             Self::Shrunk => format!(
                 "{path}: not put back: the program that had it open cut its kept file short; a copy of it goes to the recovery folder"
             ),
+            Self::Other => format!(
+                "{path}: not put back: its kept version is not the file that the command removed; a copy of it goes to the recovery folder"
+            ),
+            Self::Missing => {
+                format!("{path}: not put back: its kept version is gone from the store")
+            }
             _ => format!(
                 "{path}: left as it is: its kept copy changed since; a copy of it goes to the recovery folder"
             ),
@@ -65,21 +86,24 @@ impl Kept {
     }
 }
 
-/// The kept version of `e` in `qpath`, or None when it is gone. `effects`
-/// are the effects of its command.
-pub(crate) fn now(qpath: &Path, e: &Effect, effects: &[Effect]) -> io::Result<Option<Kept>> {
+/// The kept version of `e` in `qpath`. `effects` are the effects of its
+/// command.
+pub(crate) fn now(qpath: &Path, e: &Effect, effects: &[Effect]) -> io::Result<Kept> {
     let Some(saved) = stat(&qpath.join(&e.quarantine))? else {
-        return Ok(None);
+        return Ok(Kept::Missing);
     };
+    if e.fault.is_some() {
+        return Ok(Kept::Other);
+    }
     let Some(expected) = &e.note.before else {
-        return Ok(Some(Kept::Same));
+        return Ok(Kept::Same);
     };
     if saved.st_mode == expected.mode
         && saved.st_size == expected.size
         && saved.st_mtime == expected.mtime
         && saved.st_mtime_nsec == expected.mtime_ns
     {
-        return Ok(Some(Kept::Same));
+        return Ok(Kept::Same);
     }
     // The file itself, not a copy: Saqta's link has kept the inode alive
     // since the command, so the number can't belong to another file.
@@ -89,19 +113,19 @@ pub(crate) fn now(qpath: &Path, e: &Effect, effects: &[Effect]) -> io::Result<Op
         && saved.st_mode & libc::S_IFMT == libc::S_IFREG
         && journal::state(&qpath.join(&e.quarantine))?.is_some_and(|now| now.same_inode(expected));
     if !the_file || named_outside(qpath, &saved)? {
-        return Ok(Some(Kept::Changed));
+        return Ok(Kept::Changed);
     }
     if saved.st_size < expected.size && database(e, effects) {
-        return Ok(Some(if saved.st_size == 0 {
+        return Ok(if saved.st_size == 0 {
             Kept::Emptied
         } else {
             Kept::Shrunk
-        }));
+        });
     }
     if journal_went_too(e, effects) {
-        return Ok(Some(Kept::Changed));
+        return Ok(Kept::Changed);
     }
-    Ok(Some(Kept::Live))
+    Ok(Kept::Live)
 }
 
 fn stat(path: &Path) -> io::Result<Option<libc::stat>> {

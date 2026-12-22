@@ -376,6 +376,7 @@ fn snapshot_plan(
         }
         let present = expected.is_some();
         let mut e = Effect {
+            fault: None,
             seq: 0,
             time_ns: journal::now(),
             pid: sys::pid() as u32,

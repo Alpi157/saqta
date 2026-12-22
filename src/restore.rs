@@ -584,6 +584,7 @@ impl Undo {
             // state it found.
             let same: Vec<(&journal::Effect, &State)> = effects
                 .iter()
+                .filter(|e| e.fault.is_none())
                 .filter_map(|e| {
                     e.note
                         .before
@@ -1926,6 +1927,12 @@ impl std::fmt::Display for Changed {
                 "the program that had {} open emptied it or cut it short; nothing restored",
                 visible.join(", ")
             )
+        } else if let Some(kept::Kept::Other | kept::Kept::Missing) = self.kept {
+            write!(
+                f,
+                "the kept version of {} is gone or is another file; nothing restored",
+                visible.join(", ")
+            )
         } else if self.kept.is_some() {
             write!(
                 f,
@@ -2368,24 +2375,20 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         }
         if !e.quarantine.is_empty() && e.op != "expired" {
             match kept::now(&qpath, e, &r.effects)? {
-                None => bail!(
-                    "missing pre-image {} for {}; nothing restored",
-                    e.quarantine,
-                    e.path
-                ),
-                Some(kept::Kept::Same) => {}
+                kept::Kept::Same => {}
                 // The file has no name outside the store, so only a program
                 // that has it open wrote to it. It goes back as it is now
                 // (decision 0066).
-                Some(kept::Kept::Live) => output.line(format_args!(
+                kept::Kept::Live => output.line(format_args!(
                     "{}: goes back as it is now: a program that has it open wrote to it since",
                     e.path
                 )),
-                Some(unfit) => {
+                unfit => {
                     // A kept copy is a hard link: another name of the file, or an
                     // undo repairing it in place, can change it, and a program
-                    // that has a database open can empty it. --force keeps it
-                    // in the recovery folder and leaves this path as it is.
+                    // that has a database open can empty it. It can also be gone
+                    // or be another file (decision 0067). --force keeps what is
+                    // there in the recovery folder and doesn't put this path back.
                     if automatic {
                         return Err(Changed {
                             names: vec![e.path.clone()],
@@ -2757,6 +2760,7 @@ mod tests {
     fn summary_examples_prefer_source_paths() {
         let mut summary = Summary::default();
         let mut effect = Effect {
+            fault: None,
             seq: 0,
             time_ns: 0,
             pid: 0,

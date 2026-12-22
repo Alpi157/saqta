@@ -486,8 +486,11 @@ fn validate_command(
         for identity in &identities {
             owners.entry(*identity).or_default().insert(c.meta.id);
         }
+        // A kept file that is not the one its entry describes counts like
+        // one that changed (decision 0067).
         if let Some(expected) = e.note.before
-            && (saved.mode != expected.mode
+            && (e.fault.is_some()
+                || saved.mode != expected.mode
                 || saved.size != expected.size
                 || saved.mtime != expected.mtime
                 || saved.mtime_ns != expected.mtime_ns)

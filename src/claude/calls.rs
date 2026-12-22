@@ -466,6 +466,7 @@ fn decide_all(call: &Call, quarantine: &Path) -> Result<(Vec<Effect>, Option<usi
 
 fn effect(op: &str, path: &str) -> Effect {
     Effect {
+        fault: None,
         seq: 0,
         time_ns: journal::now(),
         pid: std::process::id(),

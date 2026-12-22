@@ -438,9 +438,11 @@ pub fn evaluate(
                 continue;
             }
         };
-        let prefix = new
-            .as_ref()
-            .is_some_and(|(at, st)| same_prefix(&retained, at, before, st));
+        // A kept version that is gone or is another file shows nothing.
+        let prefix = e.fault.is_none()
+            && new
+                .as_ref()
+                .is_some_and(|(at, st)| same_prefix(&retained, at, before, st));
         if prefix
             && new
                 .as_ref()
@@ -460,7 +462,7 @@ pub fn evaluate(
             current: new,
             replaced: !prefix,
             git_post_matches: false,
-            agent: e.note.agent_created,
+            agent: e.note.agent_created && e.fault.is_none(),
             tracked: false,
             classified: false,
             ignored: false,
@@ -680,6 +682,9 @@ fn to_decide<'a>(
         .iter()
         .enumerate()
         .filter(|(_, c)| needs_owner(c, policy, breaker))
+        // An entry whose kept version is gone or is another file never
+        // proves that a file is the agent's (decision 0067).
+        .filter(|(_, c)| c.effect.fault.is_none())
         .filter_map(|(i, c)| {
             let effect: &'a Effect = c.effect;
             effect.note.before.as_ref().map(|v| (i, v))
@@ -915,11 +920,14 @@ fn git_classify(
             .ok_or_else(|| io::Error::other("missing Git pre-image state"))?;
         let attributes = &attributes[position];
         let name = names[position];
+        // A kept version that is gone or is another file has no bytes to
+        // ask Git about, and its entry proves nothing: Git doesn't have it.
+        let faulty = c.effect.fault.is_some();
         let stat_match = initial
             .and_then(|v| v.entry(name))
-            .filter(|v| v.stat_matches(before));
+            .filter(|v| !faulty && v.stat_matches(before));
         let matched = stat_match.is_some();
-        let old = if matched || !c.kept {
+        let old = if matched || !c.kept || faulty {
             None
         } else {
             Some(batch.add(&c.retained, before, attributes)?)
@@ -1333,6 +1341,7 @@ mod tests {
 
     fn effect(path: &str, before: Option<journal::State>) -> Effect {
         Effect {
+            fault: None,
             seq: 1,
             time_ns: 0,
             pid: 1,

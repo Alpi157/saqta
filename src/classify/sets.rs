@@ -40,6 +40,9 @@ pub enum Skip {
     Emptied,
     /// A database that the program that had it open cut short since.
     Shrunk,
+    /// The kept version is gone from the store, or is not the file that
+    /// the record describes (decision 0067).
+    Lost,
 }
 
 impl Skip {
@@ -51,13 +54,14 @@ impl Skip {
             Self::Unknown => "the state after the command is unknown",
             Self::Emptied => "the program that had it open emptied it",
             Self::Shrunk => "the program that had it open cut it short",
+            Self::Lost => "the kept version is gone or is another file",
         }
     }
 
     /// Whether Saqta's kept version itself is no use any more. Then no
     /// command puts the old version back at the path.
     pub fn nothing_to_put_back(self) -> bool {
-        matches!(self, Self::Emptied | Self::Shrunk)
+        matches!(self, Self::Emptied | Self::Shrunk | Self::Lost)
     }
 }
 
@@ -167,6 +171,12 @@ pub(super) fn incomplete(
         if !e.quarantine.is_empty() && fs::symlink_metadata(quarantine.join(&e.quarantine)).is_err()
         {
             return Some(format!("the kept version of {} is gone", e.path));
+        }
+        if e.fault.is_some() {
+            return Some(format!(
+                "the kept version of {} is not the file that the command removed",
+                e.path
+            ));
         }
     }
     None

@@ -47,10 +47,9 @@ pub(super) fn troubles(
         }
     }
     for e in selected().filter(|e| !e.quarantine.is_empty() && e.op != "expired") {
-        // A kept version that is gone stops the restore as a whole, as before.
         match kept::now(quarantine, e, &record.effects)? {
-            None | Some(kept::Kept::Same | kept::Kept::Live) => {}
-            Some(other) => {
+            kept::Kept::Same | kept::Kept::Live => {}
+            other => {
                 found.roots.entry(e.path.clone()).or_insert(unfit(other));
             }
         }
@@ -63,6 +62,7 @@ pub(super) fn unfit(kept: kept::Kept) -> Skip {
     match kept {
         kept::Kept::Emptied => Skip::Emptied,
         kept::Kept::Shrunk => Skip::Shrunk,
+        kept::Kept::Other | kept::Kept::Missing => Skip::Lost,
         _ => Skip::Kept,
     }
 }
@@ -79,6 +79,9 @@ pub(super) fn reason(roots: &BTreeMap<String, Skip>, observed: &PostStates) -> S
         Skip::Emptied => format!("the program that had {name} open emptied it; nothing restored"),
         Skip::Shrunk => {
             format!("the program that had {name} open cut it short; nothing restored")
+        }
+        Skip::Lost => {
+            format!("the kept version of {name} is gone or is another file; nothing restored")
         }
         Skip::Unknown => format!(
             "post-state unknown for {name}: {}",

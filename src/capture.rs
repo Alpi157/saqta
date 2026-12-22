@@ -483,6 +483,7 @@ impl Capture {
             return kept;
         }
         let mut e = Effect {
+            fault: None,
             seq: 0,
             time_ns: journal::now(),
             pid: sys::pid() as u32,
@@ -535,6 +536,7 @@ impl Capture {
             "delete"
         };
         let mut e = Effect {
+            fault: None,
             seq: 0,
             time_ns: journal::now(),
             pid: sys::pid() as u32,
@@ -861,6 +863,7 @@ impl Capture {
         flags: u64,
     ) -> Effect {
         Effect {
+            fault: None,
             seq: 0,
             time_ns: journal::now(),
             pid: n.pid,
@@ -909,6 +912,7 @@ impl Capture {
         message: &str,
     ) -> Effect {
         Effect {
+            fault: None,
             seq: 0,
             time_ns: journal::now(),
             pid: n.pid,
