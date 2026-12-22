@@ -846,6 +846,9 @@ pub struct Record {
     pub hold_also: BTreeSet<String>,
     pub released: bool,
     pub dismissed: bool,
+    /// Undoing the command closed its open hold (decision 0058).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hold_closed_by_undo: bool,
     pub rules_error: Option<String>,
     pub effects: Vec<Effect>,
     /// `cmd/N/error`: the effect log itself may be incomplete.
@@ -1196,6 +1199,7 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         hold_also: crate::hold::also_restored(home, id)?,
         released: crate::hold::directory(home, id).join("released").exists(),
         dismissed: crate::hold::directory(home, id).join("dismissed").exists(),
+        hold_closed_by_undo: crate::hold::closed_by_undo(home, id),
         rules_error: fs::read_to_string(folder.join("rules-error")).ok(),
         effects,
         warning: fs::read_to_string(folder.join("error")).ok(),
@@ -1516,10 +1520,10 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
                 .unwrap_or_else(|| "-".into());
             let status = if v["status"] == "damaged" {
                 "damaged"
-            } else if v["held"] == true && v["released"] != true && v["dismissed"] != true {
-                "held"
             } else if v["undone"] == true {
                 "undone"
+            } else if v["held"] == true && v["released"] != true && v["dismissed"] != true {
+                "held"
             } else if v["dismissed"] == true {
                 "dismissed"
             } else {
@@ -1586,7 +1590,7 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
         println!(
             "{id}: {} ({}) | {} effects, {} kept, {} blocked, {} not protected",
             one_line(&display_command(&r.meta.command), 60),
-            if r.held && !r.released && !r.dismissed {
+            if r.held && !r.released && !r.dismissed && !r.hold_closed_by_undo {
                 "held"
             } else if r.dismissed && !r.undone {
                 "dismissed"
@@ -1615,6 +1619,8 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
             }
             if r.dismissed {
                 println!("hold dismissed: the files were left as they were");
+            } else if r.hold_closed_by_undo {
+                println!("hold closed: the command was undone");
             } else if !r.released {
                 println!(
                     "open hold: run saqta release {id} to apply the held versions, or saqta dismiss {id} to keep your files and close it, in your own terminal"

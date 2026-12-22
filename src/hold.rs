@@ -65,7 +65,8 @@ pub fn pending(home: &Path, id: u64) -> bool {
 
 /// Whether a hold still needs its command kept by gc. An open hold, a pending
 /// restore and a release in progress keep it. A released hold keeps it while
-/// the release command can still be undone. A dismissed hold does not.
+/// the release command can still be undone. A hold that was dismissed, or
+/// whose command was undone, does not.
 pub fn keeps_command(home: &Path, id: u64) -> bool {
     let folder = directory(home, id);
     if !folder.join("plan").exists() {
@@ -81,11 +82,55 @@ pub fn keeps_command(home: &Path, id: u64) -> bool {
             home.join("cmd").join(release.to_string()).exists()
         });
     }
-    folder.join("release/id").exists() || !folder.join("dismissed").exists()
+    folder.join("release/id").exists()
+        || !(folder.join("dismissed").exists() || closed_by_undo(home, id))
 }
 
-fn closed(folder: &Path) -> bool {
-    folder.join("released").exists() || folder.join("dismissed").exists()
+/// Whether undoing the command closed its hold (decision 0058). The command's
+/// own `undone` is the record: it appears in one step when the undo finishes,
+/// so no crash leaves the two apart. `holds/N/undone` is something else, the
+/// mark of a finished automatic restore. A release that began stays in
+/// charge of its hold.
+pub fn closed_by_undo(home: &Path, id: u64) -> bool {
+    let folder = directory(home, id);
+    folder.join("ready").exists()
+        && !folder.join("released").exists()
+        && !folder.join("dismissed").exists()
+        && !folder.join("release/id").exists()
+        && home
+            .join("cmd")
+            .join(id.to_string())
+            .join("undone")
+            .exists()
+}
+
+fn closed(home: &Path, id: u64) -> bool {
+    let folder = directory(home, id);
+    folder.join("released").exists()
+        || folder.join("dismissed").exists()
+        || closed_by_undo(home, id)
+}
+
+/// Refuse to release or dismiss a hold that isn't open, or whose command has
+/// an unfinished undo. The caller holds the command's undo lock, so no undo
+/// is running.
+fn require_open(home: &Path, id: u64) -> Result<()> {
+    if pending(home, id) {
+        bail!("{}", pending_message(id));
+    }
+    if closed_by_undo(home, id) {
+        bail!("command {id} was undone, so its hold is closed");
+    }
+    if !directory(home, id).join("ready").exists() || closed(home, id) {
+        bail!("command {id} has no open hold");
+    }
+    let original = home.join("cmd").join(id.to_string());
+    if original.join("undo-in-progress").exists() && !original.join("undone").exists() {
+        bail!(
+            "an undo of command {id} stopped partway. Run `saqta undo {id} --resume` in your own terminal to finish it"
+        );
+    }
+    Ok(())
 }
 
 pub fn rule_for(home: &Path, id: u64) -> Result<Option<Rule>> {
@@ -195,6 +240,7 @@ pub fn notices(home: &Path, session: &str) {
         for (id, _) in commands {
             let folder = directory(home, id);
             if folder.join("ready").exists()
+                && !closed_by_undo(home, id)
                 && read::<Hold>(&folder.join("plan")).is_ok_and(|p| p.detached)
                 && OpenOptions::new()
                     .write(true)
@@ -216,11 +262,11 @@ pub fn open_holds(home: &Path) -> Result<Vec<u64>> {
             for entry in entries {
                 let folder = entry?.path();
                 if folder.join("ready").exists()
-                    && !closed(&folder)
                     && let Some(id) = folder
                         .file_name()
                         .and_then(|n| n.to_str())
                         .and_then(|n| n.parse().ok())
+                    && !closed(home, id)
                 {
                     ids.push(id);
                 }
@@ -717,12 +763,7 @@ pub fn dismiss(id: u64) -> Result<i32> {
     }
     let lock = journal::private_file(&original.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true).context("another restore is in progress")?;
-    if pending(&home, id) {
-        bail!("{}", pending_message(id));
-    }
-    if !folder.join("ready").exists() || closed(&folder) {
-        bail!("command {id} has no open hold");
-    }
+    require_open(&home, id)?;
     if folder.join("release/id").exists() {
         bail!("release for command {id} is incomplete. Run `saqta release {id}` to resume");
     }
@@ -751,12 +792,7 @@ pub fn release(id: u64) -> Result<i32> {
     let original = home.join("cmd").join(id.to_string());
     let lock = journal::private_file(&original.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true).context("another restore is in progress")?;
-    if pending(&home, id) {
-        bail!("{}", pending_message(id));
-    }
-    if !folder.join("ready").exists() || closed(&folder) {
-        bail!("command {id} has no open hold");
-    }
+    require_open(&home, id)?;
     let plan: Hold = read(&folder.join("plan"))?;
     let mut restored: Posts = read(&folder.join("restored-posts"))?;
     restored.retain(|name, _| !plan.interrupted_locks.contains(name));

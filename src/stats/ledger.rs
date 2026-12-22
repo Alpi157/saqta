@@ -47,6 +47,8 @@ pub enum Kind {
 #[serde(rename_all = "snake_case")]
 pub enum HoldState {
     Open,
+    /// Closed because the command was undone (decision 0058).
+    Undone,
     Dismissed,
     Released,
 }
@@ -139,6 +141,8 @@ fn hold_state(home: &Path, id: u64) -> HoldState {
         HoldState::Released
     } else if folder.join("dismissed").exists() {
         HoldState::Dismissed
+    } else if hold::closed_by_undo(home, id) {
+        HoldState::Undone
     } else {
         HoldState::Open
     }

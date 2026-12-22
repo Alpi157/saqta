@@ -585,14 +585,196 @@ fn release_applies_agent_version_and_can_be_undone_after_a_delayed_undo() {
     let mut value: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
     value["start_ns"] = (value["start_ns"].as_u64().unwrap() - 3_600_000_000_000).into();
     fs::write(meta, serde_json::to_vec(&value).unwrap()).unwrap();
-    assert_success(&undo(&s, 1));
-    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
-    assert!(!p.join("artifact").exists());
-
     enable_release_override(&s);
     assert_success(&run(s.saqta(&["release", "1"])));
     assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "agent\n");
     assert_success(&undo(&s, 2));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+    // The delayed undo reverses what the hold left, and the hold's outcome
+    // stays released.
+    assert_success(&undo(&s, 1));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+    assert!(!p.join("artifact").exists());
+    for verb in ["release", "dismiss"] {
+        let o = run(s.saqta(&[verb, "1"]));
+        assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+        assert_eq!(err(&o), NO_OPEN_HOLD);
+    }
+}
+
+const UNDONE_HOLD: &str = "saqta: command 1 was undone, so its hold is closed\n";
+
+/// The STATUS column of `saqta log` for command `id`.
+fn logged_status(s: &Sandbox, id: u64) -> String {
+    let mut table = s.saqta(&["log"]);
+    table.env("COLUMNS", "120");
+    let table = run(table);
+    assert_success(&table);
+    String::from_utf8_lossy(&table.stdout)
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        // ID, date, time, duration, "s", exit, status.
+        .find(|words| words.first() == Some(&id.to_string().as_str()))
+        .unwrap()[6]
+        .to_owned()
+}
+
+fn show_text(s: &Sandbox, id: u64) -> String {
+    let o = run(s.saqta(&["show", &id.to_string()]));
+    assert_success(&o);
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// Every file of the project, except what Git may refresh.
+fn project_files(p: &Path) -> std::collections::BTreeMap<Vec<u8>, u64> {
+    let mut files = tree_hash(p);
+    files.retain(|name, _| !name.windows(5).any(|w| w == b"/.git"));
+    files
+}
+
+// Decision 0058: undoing a held command closes its hold, so a later release
+// can't delete the files again.
+#[test]
+fn undoing_a_held_command_closes_its_hold() {
+    let (s, p) = fixture("rules-undo-closes");
+    repo(&s, &p);
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    let before = project_files(&p);
+    held(
+        &script(&s, &p, "rm .env; echo built > artifact"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    // Cache the log's row first: it must follow the undo.
+    assert_eq!(logged_status(&s, 1), "held");
+    assert!(show_text(&s, 1).contains("open hold: run saqta release 1"));
+    assert!(open_hold_listed(&s, 1));
+    assert_success(&undo(&s, 1));
+    let closed = |s: &Sandbox| {
+        assert!(!open_hold_listed(s, 1));
+        assert_eq!(logged_status(s, 1), "undone");
+        let text = show_text(s, 1);
+        assert!(
+            text.contains("\nhold closed: the command was undone\n"),
+            "{text}"
+        );
+        assert!(!text.contains("open hold"), "{text}");
+        let shown = shown(s, 1);
+        assert_eq!(shown["hold_closed_by_undo"], true);
+        assert_eq!(shown["dismissed"], false);
+        assert_eq!(shown["released"], false);
+        for verb in ["release", "dismiss"] {
+            let o = run(s.saqta(&[verb, "1"]));
+            assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+            assert_eq!(err(&o), UNDONE_HOLD);
+        }
+        assert_eq!(project_files(&p), before);
+    };
+    closed(&s);
+    let stats = run(s.saqta(&["stats", "--json"]));
+    let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(stats["holds"]["undone"], 1, "{stats}");
+    assert_eq!(stats["holds"]["open"], 0, "{stats}");
+    assert_eq!(stats["holds"]["dismissed"], 0, "{stats}");
+    let stats = run(s.saqta(&["stats"]));
+    assert!(
+        String::from_utf8_lossy(&stats.stdout)
+            .contains("\n  by outcome: released 0, dismissed 0, undone 1, still open 0\n")
+    );
+}
+
+// The hold closes only when an undo finishes: not on a dry run.
+#[test]
+fn a_dry_run_leaves_the_hold_open() {
+    let (s, p) = fixture("rules-undo-dry-run");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    held(
+        &script(&s, &p, "rm .env; echo built > artifact"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    assert_success(&run(s.saqta(&["undo", "1", "--dry-run"])));
+    assert!(open_hold_listed(&s, 1));
+    assert_eq!(logged_status(&s, 1), "held");
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert!(!p.join(".env").exists());
+}
+
+// Nor when undo refuses over newer work.
+#[test]
+fn a_refused_undo_leaves_the_hold_open() {
+    let (s, p) = fixture("rules-undo-refused");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    held(
+        &script(&s, &p, "rm .env; echo built > artifact"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    fs::write(p.join("artifact"), "newer work").unwrap();
+    let o = undo(&s, 1);
+    assert_eq!(o.status.code(), Some(125));
+    assert!(
+        err(&o).contains("refusing to overwrite newer work"),
+        "{}",
+        err(&o)
+    );
+    assert!(open_hold_listed(&s, 1));
+    assert_eq!(logged_status(&s, 1), "held");
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert!(!p.join(".env").exists());
+}
+
+// Nor while an interrupted undo is unfinished: release and dismiss wait for it.
+#[test]
+#[cfg(debug_assertions)]
+fn release_and_dismiss_wait_for_an_unfinished_undo() {
+    for kill in ["SAQTA_TEST_ABORT_AFTER", "SAQTA_TEST_ABORT_UNDO_FINALIZE"] {
+        let (s, p) = fixture("rules-undo-interrupted");
+        enable_release_override(&s);
+        fs::write(p.join(".env"), "human").unwrap();
+        held(
+            &script(&s, &p, "rm .env; echo built > artifact"),
+            "[saqta 1] Restored 1 precious file",
+        );
+        let mut c = s.saqta(&["undo", "1"]);
+        c.env(kill, "1");
+        assert_eq!(run(c).status.code(), Some(86));
+        assert!(open_hold_listed(&s, 1), "{kill}");
+        for verb in ["release", "dismiss"] {
+            let o = run(s.saqta(&[verb, "1"]));
+            assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+            assert_eq!(
+                err(&o),
+                "saqta: an undo of command 1 stopped partway. Run `saqta undo 1 --resume` in your own terminal to finish it\n"
+            );
+        }
+        assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+        assert_success(&run(s.saqta(&["undo", "1", "--resume"])));
+        assert!(!open_hold_listed(&s, 1), "{kill}");
+        let o = run(s.saqta(&["release", "1"]));
+        assert_eq!(err(&o), UNDONE_HOLD);
+        assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+    }
+}
+
+// A kill right after the undo finished: the hold is closed already.
+#[test]
+#[cfg(debug_assertions)]
+fn a_finished_undo_closes_the_hold_before_its_cleanup() {
+    let (s, p) = fixture("rules-undo-marked");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    held(
+        &script(&s, &p, "rm .env"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    let mut c = s.saqta(&["undo", "1"]);
+    c.env("SAQTA_TEST_ABORT_UNDO_MARKED", "1");
+    assert_eq!(run(c).status.code(), Some(86));
+    assert!(!open_hold_listed(&s, 1));
+    assert_eq!(err(&run(s.saqta(&["release", "1"]))), UNDONE_HOLD);
+    assert_success(&run(s.saqta(&["undo", "1", "--resume"])));
+    assert_eq!(err(&run(s.saqta(&["dismiss", "1"]))), UNDONE_HOLD);
     assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
 }
 
@@ -761,6 +943,10 @@ fn interrupted_automatic_restore_resumes_and_gc_protects_the_hold() {
         "also keep"
     );
     assert_eq!(shown(&s, 1)["held"], true);
+    // Finishing the restore is no undo: the hold is open (decision 0058).
+    assert!(open_hold_listed(&s, 1));
+    assert_eq!(logged_status(&s, 1), "held");
+    assert!(show_text(&s, 1).contains("open hold: run saqta release 1"));
     for _ in 0..4 {
         silent(run(s.exec(&["true"])));
     }
@@ -1592,6 +1778,26 @@ fn gc_collects_a_dismissed_hold_and_its_folder() {
 }
 
 #[test]
+// Decision 0058: a hold closed by undo ages out like a dismissed one.
+fn gc_collects_a_hold_closed_by_undo() {
+    let (s, p) = checkout_hold("rules-undo-gc");
+    assert_success(&undo(&s, 1));
+    for _ in 0..4 {
+        silent(run(s.exec(&["true"])));
+    }
+    gc_now(&s);
+    assert!(!store(&s).join("cmd/1").exists());
+    assert_eq!(holds_entries(&s), Vec::<String>::new());
+    let stats = run(s.saqta(&["stats", "--json"]));
+    let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(stats["holds"]["undone"], 1, "{stats}");
+    assert_eq!(
+        fs::read_to_string(p.join("src/app.ts")).unwrap(),
+        "local edit\n"
+    );
+}
+
+#[test]
 // Protects F8: a released hold ages out once its release command is gone, not before.
 fn gc_keeps_a_released_hold_until_its_release_command_is_gone() {
     let (s, p) = checkout_hold("rules-release-gc");
@@ -1668,6 +1874,27 @@ fn dismissing_a_background_hold_silences_its_notice() {
     let o = dismiss(&s, "1");
     assert_success(&o);
     assert_eq!(String::from_utf8_lossy(&o.stdout), DISMISSED);
+    silent(run(s.exec(&["--session", "server", "true"])));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
+}
+
+#[test]
+// Decision 0058: nor does one whose command was undone.
+fn undoing_a_background_hold_silences_its_notice() {
+    let (s, p) = fixture("rules-undo-background");
+    fs::write(p.join(".env"), "keep").unwrap();
+    let mut c = s.exec(&[
+        "--session",
+        "server",
+        "-c",
+        "(sleep .15; echo ready > heartbeat; sleep .3; rm .env) </dev/null >/dev/null 2>&1 &",
+    ]);
+    c.current_dir(&p);
+    silent(run(c));
+    let marker = store(&s).join("holds/1/ready");
+    wait_until(Duration::from_secs(5), || marker.exists());
+    wait_until(Duration::from_secs(10), || s.run_markers().is_empty());
+    assert_success(&undo(&s, 1));
     silent(run(s.exec(&["--session", "server", "true"])));
     assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
 }

@@ -15,9 +15,10 @@ const KINDS: [(Kind, &str); 5] = [
     (Kind::Codex, "Codex"),
     (Kind::Other, "other"),
 ];
-const STATES: [(HoldState, &str); 3] = [
+const STATES: [(HoldState, &str); 4] = [
     (HoldState::Released, "released"),
     (HoldState::Dismissed, "dismissed"),
+    (HoldState::Undone, "undone"),
     (HoldState::Open, "still open"),
 ];
 const RULES: [crate::rules::Rule; 6] = {
@@ -115,6 +116,7 @@ impl Report {
                     .collect::<std::collections::BTreeMap<_, _>>(),
                 "released": self.holds(HoldState::Released),
                 "dismissed": self.holds(HoldState::Dismissed),
+                "undone": self.holds(HoldState::Undone),
                 "open": self.holds(HoldState::Open),
             },
             "undos": {
