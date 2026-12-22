@@ -351,7 +351,7 @@ for_both_names!(
     case_5_a_database_that_an_app_has_open_is_not_put_back,
     case_6_a_deleted_database_goes_back_to_the_app_that_has_it_open,
     undo_brings_the_old_version_back_once_the_app_is_closed,
-    a_replaced_database_stays_while_the_app_has_the_old_file_open,
+    a_replaced_database_goes_back_to_the_app_that_has_the_old_file_open,
     case_7_deleting_a_wal_with_rows_is_held,
     another_file_is_still_held_beside_an_open_database,
     a_lock_shows_a_database_open_in_a_process_saqta_cannot_inspect,
@@ -654,22 +654,28 @@ fn undo_brings_the_old_version_back_once_the_app_is_closed(name: &str) {
     assert_eq!(rows(&p.join(name)), old);
 }
 
-/// P4: the agent puts a new file in the database's place. The app still
-/// has the old file open, and Saqta's kept version is that file. A hold
-/// would replace a file of the database, so it stays.
-fn a_replaced_database_stays_while_the_app_has_the_old_file_open(name: &str) {
+/// Q1: the agent puts a new file in the database's place. The app still
+/// has the old file open, and Saqta's kept version is that file. Nobody has
+/// the new file open, so the hold takes it away and links the old one back:
+/// that writes into no file, and the app goes on with the file it has.
+fn a_replaced_database_goes_back_to_the_app_that_has_the_old_file_open(name: &str) {
     let Some((s, p)) = fixture("database-replaced-while-open") else {
         return;
     };
     person(&s, &p, CLOSED_ROLLBACK, &[name]);
     let app = App::start(&s, &p, name, "rollback");
     let replace = format!("cp {name} next && python3 -c \"$INSERT\" next && mv next {name}");
-    left_open(&agent(&s, &p, &replace), name);
-    assert_eq!(app.stop(), 1);
+    held(
+        &agent(&s, &p, &replace),
+        "[saqta 1] Restored 1 precious file",
+    );
+    app.write(1);
+    let written = app.stop();
+    assert_eq!(written, 6);
     let all = Rows {
         person: 1000,
-        agent: Some(1),
-        app: Some(1),
+        agent: None,
+        app: Some(written),
         integrity: "ok".into(),
     };
     assert_eq!(rows(&p.join(name)), all);

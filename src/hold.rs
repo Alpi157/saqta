@@ -1,4 +1,5 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
+mod leave;
 use crate::{
     classify::{self, Decision},
     database,
@@ -14,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CString, OsString},
     fs::{self, OpenOptions},
-    io::{self, ErrorKind, IsTerminal},
+    io::{self, IsTerminal},
     os::{
         fd::AsRawFd,
         unix::{
@@ -595,16 +596,16 @@ pub fn start(
     }
 }
 
-/// Take out of `decision` the databases that another program has open
-/// (decision 0065). Says whether there was one. A database that the command
-/// only deleted files of stays in: putting those back by link writes into no
-/// file, and the program keeps the file it has open.
+/// Take out of `decision` the databases that a restore would have to change
+/// while another program has them open (decision 0065). Says whether there
+/// was one. Saqta never writes into, replaces or removes a file that a
+/// program outside the command has open. A file that only gets its name
+/// back doesn't count, and neither does one that the restore doesn't touch.
 fn leave_open(j: &Journal, record: &Record, decision: &mut Decision) -> bool {
     let files: Vec<(PathBuf, BTreeSet<database::File>)> = decision
         .sets
         .iter()
-        .filter(|base| !only_deleted(record, base))
-        .map(|base| (base.clone(), files_of(j, record, base)))
+        .map(|base| (base.clone(), leave::touched(j, record, base)))
         .collect();
     let all = files.iter().flat_map(|(_, files)| files).copied().collect();
     let open = database::open_elsewhere(&all);
@@ -616,49 +617,6 @@ fn leave_open(j: &Journal, record: &Record, decision: &mut Decision) -> bool {
         }
     }
     left
-}
-
-/// The files of the database `base`: those at its names now, and those the
-/// command deleted or replaced, which a program can still have open. Saqta's
-/// kept hard link is such a file itself. A recorded inode number alone is
-/// not: once the file is gone, a new file gets the number.
-fn files_of(j: &Journal, record: &Record, base: &Path) -> BTreeSet<database::File> {
-    let members = database::members(base);
-    let names = members.each_ref().map(|member| journal::display(member));
-    let kept = record
-        .effects
-        .iter()
-        .filter(|e| names.contains(&e.path) || names.contains(&e.path2))
-        .filter(|e| !e.quarantine.is_empty())
-        .map(|e| j.quarantine.join(&e.quarantine));
-    members
-        .into_iter()
-        .chain(kept)
-        .filter_map(|path| fs::symlink_metadata(path).ok())
-        .filter(|file| file.is_file())
-        .map(|file| (file.dev(), file.ino()))
-        .collect()
-}
-
-/// All the command did to the database `base` was to delete files of it,
-/// each with a kept version and none there again.
-fn only_deleted(record: &Record, base: &Path) -> bool {
-    let members = database::members(base);
-    let names = members.each_ref().map(|member| journal::display(member));
-    let mut effects = record
-        .effects
-        .iter()
-        .filter(|e| names.contains(&e.path) || names.contains(&e.path2))
-        .filter(|e| record.outcomes.get(&e.seq) != Some(&false) && e.op != "blocked");
-    effects.all(|e| e.op == "delete" && !e.quarantine.is_empty())
-        && members.iter().all(|member| {
-            let deleted = record
-                .effects
-                .iter()
-                .any(|e| e.op == "delete" && e.path == journal::display(member));
-            !deleted
-                || matches!(fs::symlink_metadata(member), Err(e) if e.kind() == ErrorKind::NotFound)
-        })
 }
 
 /// Fault injection: a program opens a database after the hold's first look
