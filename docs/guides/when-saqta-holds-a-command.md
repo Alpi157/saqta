@@ -119,7 +119,8 @@ only the files Saqta put back; it doesn't run the rest of the command.
 - **Your own `!` commands in Claude Code.** They're kept for undo, never held.
 - **Claude's file edits** (Edit, Write and the like). They're kept for undo;
   Claude Code's own checkpoints cover them too.
-- **Files that tools rebuild**, such as `node_modules`, build output and caches.
+- **Files that tools rebuild**, such as caches, and `node_modules` and build
+  output that git doesn't track.
 
 ## If the automatic restore fails
 

@@ -1,5 +1,6 @@
 //! Decode a stopped syscall, pin its parent directories, and journal its pre-images.
 mod context;
+mod moves;
 mod procfs;
 mod shared;
 use crate::{
@@ -7,12 +8,14 @@ use crate::{
     git,
     journal::{self, Detail, Effect, Journal, State},
     liveness,
+    regenerable::{self, Rebuilt},
     rules::{Breaker, Policy},
     sys,
 };
 use context::{
     MissingParent, NotificationResolver, ResolutionRoot, TaskCache, requested_path, resolve,
 };
+use moves::Moves;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -339,7 +342,10 @@ pub struct Capture {
     pub journal: Journal,
     qfd: OwnedFd,
     protected: crate::paths::Protected,
-    pub policy: Option<Policy>,
+    pub policy: Option<Rc<Policy>>,
+    /// Where no rules run: only to record for cleanup what git tracks in the
+    /// folders that tools rebuild (decision 0061).
+    pub retention: Option<Rc<Policy>>,
     pub(crate) breaker: Breaker,
     pub indexes: Indexes,
     pending_git_deletions: Vec<GitDeletion>,
@@ -361,6 +367,7 @@ pub struct Capture {
     copied: HashMap<(u64, u64), (String, State)>,
     original_links: HashMap<(u64, u64), PathBuf>,
     created: BTreeSet<OsString>,
+    moves: Moves,
     filesystems: HashMap<u64, (i64, OwnedFd)>,
     pending: HashMap<u32, Pending>,
     unresolved: HashMap<u32, (Attempt, MissingParent)>,
@@ -388,6 +395,7 @@ impl Capture {
             qfd,
             protected,
             policy: None,
+            retention: None,
             breaker: Breaker::default(),
             indexes: Indexes::default(),
             pending_git_deletions: Vec::new(),
@@ -408,6 +416,7 @@ impl Capture {
             copied: HashMap::new(),
             original_links: HashMap::new(),
             created: BTreeSet::new(),
+            moves: Moves::default(),
             filesystems: HashMap::new(),
             pending: HashMap::new(),
             unresolved: HashMap::new(),
@@ -504,6 +513,15 @@ impl Capture {
         }
         kept
     }
+    /// No rules run on a patch, but cleanup needs to know what git tracks in
+    /// the folders that tools rebuild (decision 0061).
+    pub fn retain_tracked(&mut self) {
+        if let Ok(cwd) = journal::path(&self.journal.meta.cwd) {
+            let (policy, _) = Policy::load(&cwd);
+            git::settle(&self.journal.home, &policy.project);
+            self.retention = Some(policy.into());
+        }
+    }
     /// Capture exactly one patch-named entry. Patches replace entries, so retain copies.
     pub fn patch_path(&mut self, path: &Path, update: bool) -> io::Result<()> {
         let kept = self.keep_file(path);
@@ -516,7 +534,7 @@ impl Capture {
         } else {
             "delete"
         };
-        let e = Effect {
+        let mut e = Effect {
             seq: 0,
             time_ns: journal::now(),
             pid: sys::pid() as u32,
@@ -536,6 +554,7 @@ impl Capture {
         if e.op == "not protected" {
             crate::hook::log(&e.note.message);
         }
+        self.note_origin(&mut e);
         self.journal.append(e)?;
         Ok(())
     }
@@ -913,19 +932,59 @@ impl Capture {
     /// Note whether tools rebuild the file this effect replaces, and whether
     /// this command created it. Earlier commands of the session are checked
     /// at assessment (classify::ownership).
-    fn note_origin(&self, e: &mut Effect) {
-        let Some(policy) = &self.policy else { return };
+    fn note_origin(&mut self, e: &mut Effect) {
+        let Some(policy) = self.policy.as_ref().or(self.retention.as_ref()).cloned() else {
+            return;
+        };
         let (name, before) = e.replaced();
         let Ok(path) = journal::path(name) else {
             return;
         };
-        let regenerable =
-            self.cache_roots.iter().any(|p| path.starts_with(p)) || policy.regenerable(&path);
+        let rebuilt = policy.rebuilt(&path);
+        let tracked = self.tracked(&policy, &path, &rebuilt);
+        if self.policy.is_none() {
+            e.note.tracked = tracked;
+            return;
+        }
+        let regenerable = !tracked
+            && (rebuilt != Rebuilt::No || self.cache_roots.iter().any(|p| path.starts_with(p)));
         let agent_created = !regenerable
             && self.created.contains(path.as_os_str())
             && !before.is_some_and(|st| self.original_links.contains_key(&(st.dev, st.ino)));
+        e.note.tracked = tracked;
         e.note.regenerable = regenerable;
         e.note.agent_created = agent_created;
+    }
+    /// Whether git tracks the file at `path`, under this name or the one it
+    /// had before the command moved it, when a folder's name says that tools
+    /// rebuild it (decision 0061).
+    fn tracked(&mut self, policy: &Policy, path: &Path, rebuilt: &Rebuilt) -> bool {
+        let folder = &self.journal.folder;
+        let first = self.moves.first(path);
+        match rebuilt {
+            Rebuilt::Always => false,
+            Rebuilt::No => first.is_some_and(|first| match policy.rebuilt(&first) {
+                Rebuilt::Named(named) => self.indexes.tracks(&first, &named, folder, policy),
+                _ => false,
+            }),
+            Rebuilt::Named(named) => {
+                first.is_some_and(|first| match policy.rebuilt(&first) {
+                    Rebuilt::Named(named) => self.indexes.tracks(&first, &named, folder, policy),
+                    Rebuilt::No => self
+                        .indexes
+                        .observe(&first, folder, policy)
+                        .is_some_and(|(_, entry)| entry.is_some()),
+                    Rebuilt::Always => false,
+                }) || self.indexes.tracks(path, named, folder, policy)
+            }
+        }
+    }
+    /// Remember the first version of a git index that `e` replaces.
+    fn note_index(&mut self, e: &Effect, path: &Path) {
+        if path.ends_with("index") && !e.quarantine.is_empty() && classify::git_database(path) {
+            let kept = self.journal.quarantine.join(&e.quarantine);
+            self.indexes.replace(path, kept);
+        }
     }
     fn append_failure(&mut self, effect: Effect) -> Option<u64> {
         match self.journal.append(effect) {
@@ -1116,7 +1175,13 @@ impl Capture {
         let mut destruction = Vec::new();
         let mut last_candidate = None;
         let mut git_lock = None;
-        if let Some(policy) = &self.policy {
+        if self.policy.is_none() && self.retention.is_some() {
+            for e in effects.iter_mut().filter(|e| !e.quarantine.is_empty()) {
+                self.note_index(e, &journal::path(&e.path)?);
+                self.note_origin(e);
+            }
+        }
+        if let Some(policy) = self.policy.clone() {
             for (index, e) in effects.iter_mut().enumerate() {
                 if e.op == "create"
                     && e.path.ends_with(".lock")
@@ -1130,9 +1195,7 @@ impl Capture {
                 }
                 let path = journal::path(&e.path)?;
                 if path.file_name().is_some_and(|n| n == "CACHEDIR.TAG")
-                    && let Some(parent) = path
-                        .parent()
-                        .filter(|p| crate::regenerable::cache_marker(p))
+                    && let Some(parent) = path.parent().filter(|p| regenerable::cache_marker(p))
                 {
                     self.cache_roots.insert(parent.to_owned());
                 }
@@ -1150,11 +1213,16 @@ impl Capture {
                 if matches!(e.op.as_str(), "delete" | "modify") && !e.quarantine.is_empty() {
                     last_candidate = Some(index);
                 }
+                // A folder that tools rebuild can hold thousands of these, so
+                // they don't count while the command runs (decision 0061).
+                if e.note.tracked && matches!(policy.rebuilt(&path), Rebuilt::Named(_)) {
+                    continue;
+                }
                 // Snapshot the old index before Git can replace it with the result
                 // of the same switch, reset, or merge.
                 let git = if !database || path.ends_with(".git/index") {
                     self.indexes
-                        .observe(&path, &self.journal.folder, policy)
+                        .observe(&path, &self.journal.folder, &policy)
                         .map(|(root, entry)| {
                             (
                                 root,
@@ -1165,6 +1233,7 @@ impl Capture {
                 } else {
                     None
                 };
+                self.note_index(e, &path);
                 if e.note.kept == "created earlier" || (database && e.note.git) {
                     continue;
                 }
@@ -1578,6 +1647,12 @@ impl Capture {
             if matches!(p.kind, Kind::Rename | Kind::Exchange)
                 && let Some(dest) = &p.path2
             {
+                if p.kind == Kind::Exchange {
+                    self.moves.exchange(&p.path, dest);
+                } else {
+                    let created = self.created.contains(p.path.as_os_str());
+                    self.moves.rename(&p.path, dest, created);
+                }
                 self.original_links.retain(|_, old| {
                     if let Ok(tail) = old.strip_prefix(&p.path) {
                         *old = relocated(dest, tail);
@@ -1703,6 +1778,7 @@ impl Capture {
         )?;
         let mut next = Self::new(j)?;
         next.policy = self.policy.clone();
+        next.retention = self.retention.clone();
         next.git_settings = self.git_settings.clone();
         Ok(next)
     }

@@ -112,8 +112,9 @@ safe.
 
 ## R5: git's database
 
-A process other than git deletes or replaces files inside `.git`. If you used
-git and still see this, run `saqta doctor` in the project: it shows which git Saqta
+A process other than git deletes or replaces files inside `.git`, whatever a
+branch is called: `.git/refs/heads/build/x` counts too. If you used git and
+still see this, run `saqta doctor` in the project: it shows which git Saqta
 trusts. That is the system's git, or the first acceptable `git` on your own
 PATH, such as one from Homebrew, asdf or mise. A git inside the project, or
 one the agent's command picks, doesn't count.
@@ -177,6 +178,17 @@ agent's, and why.
     `.gradle/caches`, `.gradle/wrapper/dists`, `.gradle/daemon`,
     `.m2/repository` and `.node-gyp`.
 
+  A folder's name counts only for files that git doesn't track. A tracked
+  file in `dist` or `build`, such as `build/ci/pipeline.yml`, is like any other
+  file: R2 and R4 put your edit back, and its old version stays as long as
+  others do. Only R1's count while the command runs leaves these files out, so
+  an agent can delete and rebuild a `dist` you commit.
+
+  Git has to be your project's own: a repository cloned into `build` or `.venv`
+  goes with the folder. Folders that count only because of a `CACHEDIR.TAG`,
+  `/tmp`, `$XDG_CACHE_HOME` and the tool caches count whatever git tracks. If
+  git can't answer, the name decides.
+
   Installed tools, such as `.cargo/bin` and `.local/bin`, your dotfiles,
   `.ssh`, `.config`, `~/.claude`, `~/.codex` and Saqta's own files are never
   treated as rebuildable.
@@ -196,5 +208,7 @@ every version for undo, and R0 still applies.
 
 [Decision 0023](../decisions/0023-rules-and-auto-restore.md) introduced the
 rules, [0035](../decisions/0035-agent-owned-versions.md) the agent's own
-versions, [0038](../decisions/0038-tool-state-is-regenerable.md) the tool caches
-and [0054](../decisions/0054-which-git-saqta-trusts.md) which git Saqta trusts.
+versions, [0038](../decisions/0038-tool-state-is-regenerable.md) the tool caches,
+[0054](../decisions/0054-which-git-saqta-trusts.md) which git Saqta trusts and
+[0061](../decisions/0061-git-decides-in-named-folders.md) what git tracks in
+folders that tools rebuild.

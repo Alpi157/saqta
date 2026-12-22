@@ -813,19 +813,27 @@ pub fn release(id: u64) -> Result<i32> {
         }
         let args = [OsString::from("saqta release"), id.to_string().into()];
         let mut j = Journal::start(home.clone(), &args, &std::env::current_dir()?, -1)?;
+        // What git tracks stays so in the release's own record (decision 0061).
+        let tracked: BTreeSet<&str> = record
+            .effects
+            .iter()
+            .filter(|e| e.note.tracked)
+            .map(|e| e.path.as_str())
+            .collect();
         let in_place = plan
             .agent
             .iter()
             .filter(|e| e.op == "modify")
             .map(|e| e.path.clone())
             .collect();
-        for e in snapshot_plan(
+        for mut e in snapshot_plan(
             root.as_raw_fd(),
             &j.quarantine,
             &names,
             &restored,
             &in_place,
         )? {
+            e.note.tracked = tracked.contains(e.path.as_str());
             j.append(e)?;
         }
         journal::synced_json_write(&j.folder.join("release-from"), &id)?;

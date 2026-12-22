@@ -1,12 +1,16 @@
 //! The first index seen in each repository supplies the pre-command Git view.
-use super::{git, repository};
+use super::{git, git_with, open_regular, repository};
 use crate::{
     journal::{self, State},
+    regenerable,
     rules::Policy,
 };
 use anyhow::{Result, bail};
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::OsStr,
+    fs,
+    io::Read,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -15,6 +19,11 @@ use std::{
 pub struct Indexes {
     roots: HashMap<PathBuf, Option<PathBuf>>,
     indexes: BTreeMap<PathBuf, Option<Index>>,
+    /// Only what git tracks in folders named like those that tools rebuild.
+    named: BTreeMap<PathBuf, Option<Index>>,
+    /// The first version of each index file that the command replaced before
+    /// Saqta had read it, where Saqta kept it.
+    replaced: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Indexes {
@@ -42,6 +51,64 @@ impl Indexes {
         let name = path.strip_prefix(&root).ok()?.as_os_str().as_bytes();
         let entry = index.as_ref()?.entry(name);
         Some((root, entry))
+    }
+
+    /// The first look at a repository's index: all of it, or only the named
+    /// folders.
+    pub fn first(&self, root: &Path) -> Option<&Index> {
+        self.get(root).or_else(|| self.named.get(root)?.as_ref())
+    }
+
+    /// Whether git tracked `path` before the command changed git's index.
+    /// `named` is the folder on its way whose name says that tools rebuild it.
+    /// Only a repository that contains that folder counts, not one inside it.
+    /// Costs at most one query for each repository, however many folders, and
+    /// none after `observe`. False when git can't say.
+    pub fn tracks(&mut self, path: &Path, named: &Path, folder: &Path, policy: &Policy) -> bool {
+        let Some(above) = named.parent() else {
+            return false;
+        };
+        // Like `observe`: the repository of what is in the folder `above`.
+        let root = self
+            .roots
+            .entry(above.to_owned())
+            .or_insert_with(|| repository(named, policy));
+        let Some(root) = root.clone() else {
+            return false;
+        };
+        let Ok(name) = path.strip_prefix(&root) else {
+            return false;
+        };
+        let index = if let Some(index) = self.named.get(&root) {
+            index
+        } else {
+            let first = self.first_file(&root);
+            match self.indexes.get(&root) {
+                Some(index) if first.is_none() => index,
+                _ => {
+                    let index = Index::load_named(&root, folder, first).ok();
+                    self.named.entry(root).or_insert(index)
+                }
+            }
+        };
+        let name = name.as_os_str().as_bytes();
+        index.as_ref().is_some_and(|i| i.entry(name).is_some())
+    }
+
+    fn first_file(&self, root: &Path) -> Option<&PathBuf> {
+        if self.replaced.is_empty() {
+            return None;
+        }
+        self.replaced.get(&index_file(root)?)
+    }
+
+    /// The command replaces the index file `index`, and Saqta kept the old
+    /// one in `kept`. It matters when that is the only look at the first one.
+    pub fn replace(&mut self, index: &Path, kept: PathBuf) {
+        let mut seen = self.indexes.keys().chain(self.named.keys());
+        if !seen.any(|root| index_file(root).as_deref() == Some(index)) {
+            self.replaced.entry(index.to_owned()).or_insert(kept);
+        }
     }
 
     pub fn is_known(&self, path: &Path) -> bool {
@@ -78,13 +145,34 @@ impl IndexEntry {
 impl Index {
     fn load(root: &Path, folder: &Path) -> Result<Self> {
         let before = index_state(root);
-        let (status, output) = git(root, folder, &["ls-files", "-sz", "--debug"], b"")?;
+        let (status, output) = git(root, folder, &LISTING, b"")?;
         let state = before.filter(|st| index_state(root).as_ref() == Some(st));
         if status != 0 {
             bail!("cannot read Git index for the circuit breaker");
         }
+        Self::parse(&output, state)
+    }
+
+    /// Only the entries in folders named like those that tools rebuild, from
+    /// the index `file` when the repository's own is a later one.
+    fn load_named(root: &Path, folder: &Path, file: Option<&PathBuf>) -> Result<Self> {
+        let names = regenerable::pathspecs();
+        let args: Vec<&str> = LISTING
+            .into_iter()
+            .chain(["--"])
+            .chain(names.iter().map(String::as_str))
+            .collect();
+        let (status, output) = git_with(root, folder, file.map(PathBuf::as_path), &args, b"")?;
+        if status != 0 {
+            bail!("cannot read Git index for the named folders");
+        }
+        // Not the whole index, so it never stands in for a later query.
+        Self::parse(&output, None)
+    }
+
+    fn parse(output: &[u8], state: Option<State>) -> Result<Self> {
         let mut entries: BTreeMap<Vec<u8>, Vec<IndexEntry>> = BTreeMap::new();
-        let mut pending = output.as_slice();
+        let mut pending = output;
         while !pending.is_empty() {
             let (header, rest) = split(pending, b'\0')?;
             let (fields, name) = split(header, b'\t')?;
@@ -147,6 +235,25 @@ impl Index {
             .get(name)
             .is_some_and(|entries| entries.iter().any(|e| e.hash == hash))
     }
+}
+
+const LISTING: [&str; 3] = ["ls-files", "-sz", "--debug"];
+
+/// The index of the repository, linked worktree or submodule at `root`.
+fn index_file(root: &Path) -> Option<PathBuf> {
+    let entry = root.join(".git");
+    if fs::symlink_metadata(&entry).is_ok_and(|m| m.is_dir()) {
+        return Some(entry.join("index"));
+    }
+    let mut text = Vec::new();
+    open_regular(&entry)
+        .ok()?
+        .take(8192)
+        .read_to_end(&mut text)
+        .ok()?;
+    let folder = text.strip_prefix(b"gitdir: ")?.trim_ascii_end();
+    let folder = fs::canonicalize(root.join(OsStr::from_bytes(folder))).ok()?;
+    Some(folder.join("index"))
 }
 
 fn index_state(root: &Path) -> Option<State> {

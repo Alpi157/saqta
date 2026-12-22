@@ -1,5 +1,8 @@
 //! Policy, circuit-breaker accounting and bounded agent messages.
-use crate::{journal, paths, regenerable::Regenerable};
+use crate::{
+    journal, paths,
+    regenerable::{Rebuilt, Regenerable},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -110,12 +113,6 @@ pub fn release_without_terminal() -> io::Result<bool> {
         Some(p) => read(&p.join("config.toml"))?.release_without_terminal,
         None => false,
     })
-}
-
-/// The project a command in `cwd` works in.
-pub fn project(cwd: &Path) -> PathBuf {
-    let user_home = paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
-    project_of(cwd, user_home.as_deref())
 }
 
 /// The nearest folder with a `.git`.
@@ -399,9 +396,14 @@ impl Policy {
             .unwrap_or(path)
     }
 
-    /// The shared definition in src/regenerable.rs, for this project.
+    /// The shared definition in src/regenerable.rs, for this project, going
+    /// by the path alone.
     pub fn regenerable(&self, path: &Path) -> bool {
         self.regenerable.contains(path, &self.project)
+    }
+
+    pub fn rebuilt(&self, path: &Path) -> Rebuilt {
+        self.regenerable.rebuilt(path, &self.project)
     }
 
     pub fn precious(&self, path: &Path) -> bool {

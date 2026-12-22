@@ -113,21 +113,15 @@ struct Change<'a> {
 }
 
 impl Change<'_> {
-    /// The change is to an old version that a person may miss: not one that
-    /// tools rebuild, the agent's own, or one Git still has.
+    /// The change is to an old version that a person may miss: not the
+    /// agent's own, or one Git still has.
     fn matters(&self, policy: &Policy) -> bool {
         // An ignored file is usually output. Without a kept version no rule
         // can speak for a precious one, so the notice does.
         let wanted = !self.ignored
             || policy.config_file(&self.path)
             || (!self.kept && policy.precious(&self.path));
-        !self.effect.note.regenerable
-            && !policy.regenerable(&self.path)
-            && !self.agent
-            && !self.in_stash
-            && !git_database(&self.path)
-            && !self.clean
-            && wanted
+        !self.agent && !self.in_stash && !git_database(&self.path) && !self.clean && wanted
     }
 }
 
@@ -152,6 +146,12 @@ impl Decision {
     pub fn names(&self) -> BTreeSet<PathBuf> {
         self.groups.values().flatten().cloned().collect()
     }
+}
+
+/// Tools rebuild the file that `e` changed, so no rule looks at it. `path` is
+/// its name from before the command.
+fn rebuilt(e: &Effect, path: &Path, policy: &Policy) -> bool {
+    !e.note.tracked && (e.note.regenerable || policy.regenerable(path))
 }
 
 pub fn applied(record: &Record, e: &Effect) -> bool {
@@ -329,6 +329,9 @@ pub fn evaluate(
         {
             continue;
         }
+        if rebuilt(e, &original, policy) {
+            continue;
+        }
         changes.push(Change {
             path: original,
             effect: e,
@@ -386,6 +389,9 @@ pub fn evaluate(
         {
             continue;
         }
+        if rebuilt(e, &original, policy) {
+            continue;
+        }
         changes.push(Change {
             path: original,
             effect: e,
@@ -413,9 +419,10 @@ pub fn evaluate(
         unclassified: Vec::new(),
     };
     for (name, reason, e) in unclassified {
-        let regenerable = e.note.regenerable
-            || journal::path(&name).is_ok_and(|p| policy.regenerable(&p) || git_database(&p));
-        if !regenerable && !e.note.agent_created {
+        let skipped = journal::path(&name).map_or(e.note.regenerable, |p| {
+            rebuilt(e, &p, policy) || git_database(&p)
+        });
+        if !skipped && !e.note.agent_created {
             decision.valuable += 1;
         }
         decision.unclassified.push((name, reason));
@@ -426,9 +433,7 @@ pub fn evaluate(
 
     let mut repositories: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (i, c) in changes.iter().enumerate() {
-        if !c.effect.note.regenerable
-            && !policy.regenerable(&c.path)
-            && !git_database(&c.path)
+        if !git_database(&c.path)
             && let Some(root) = repository(&c.path, policy)
         {
             repositories.entry(root.to_owned()).or_default().push(i);
@@ -436,7 +441,7 @@ pub fn evaluate(
     }
     let mut views = BTreeMap::new();
     for (root, entries) in repositories {
-        match git_classify(&root, folder, &mut changes, &entries, indexes.get(&root)) {
+        match git_classify(&root, folder, &mut changes, &entries, indexes.first(&root)) {
             Ok(view) => {
                 for &i in &entries {
                     changes[i].classified = true;
@@ -459,14 +464,7 @@ pub fn evaluate(
     let untracked = changes
         .iter()
         .filter(|c| {
-            c.kept
-                && c.git_has == Some(false)
-                && !c.tracked
-                && !c.ignored
-                && c.removed
-                && !c.agent
-                && !c.effect.note.regenerable
-                && !policy.regenerable(&c.path)
+            c.kept && c.git_has == Some(false) && !c.tracked && !c.ignored && c.removed && !c.agent
         })
         .count();
     let not_kept: BTreeSet<PathBuf> = changes
@@ -476,10 +474,6 @@ pub fn evaluate(
         .collect();
     decision.not_kept = not_kept.len();
     for c in changes.into_iter().filter(|c| c.kept) {
-        let regenerable = c.effect.note.regenerable || policy.regenerable(&c.path);
-        if regenerable {
-            continue;
-        }
         let database = git_database(&c.path);
         let candidates = [
             (
@@ -532,8 +526,7 @@ pub fn evaluate(
 /// Whether a change needs to know if it is the agent's: a rule or the kept
 /// notice would treat the agent's change differently from the person's.
 fn needs_owner(c: &Change<'_>, policy: &Policy, breaker: bool) -> bool {
-    if c.agent || c.effect.note.regenerable || policy.regenerable(&c.path) || git_database(&c.path)
-    {
+    if c.agent || git_database(&c.path) {
         return false;
     }
     let r1 = breaker && c.removed && c.git_has != Some(true);
@@ -664,6 +657,17 @@ impl GitView {
 }
 
 fn git(root: &Path, folder: &Path, args: &[&str], input: &[u8]) -> Result<(i32, Vec<u8>)> {
+    git_with(root, folder, None, args, input)
+}
+
+/// Ask git, with another file as its index when `index` names one.
+fn git_with(
+    root: &Path,
+    folder: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: &[u8],
+) -> Result<(i32, Vec<u8>)> {
     let binary =
         crate::git::binary().ok_or_else(|| io::Error::other("system git is unavailable"))?;
     let scratch = folder.join("git-query");
@@ -679,6 +683,9 @@ fn git(root: &Path, folder: &Path, args: &[&str], input: &[u8]) -> Result<(i32, 
         if key.as_bytes().starts_with(b"GIT_") {
             command.env_remove(key);
         }
+    }
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
     }
     let mut cmd = command
         .args([

@@ -53,7 +53,8 @@ bug report. `saqta stats` gives counts you can share instead.
 Saqta cleans up the store by itself, at most once a day. It removes:
 
 1. copies of [files that tools rebuild](rules.md#changes-the-rules-never-hold),
-   such as `node_modules` and build output, after one day,
+   such as `node_modules` and build output that git doesn't track, after one
+   day,
 2. commands older than 7 days, with their kept versions,
 3. the oldest commands, until the store is under 5 GB.
 

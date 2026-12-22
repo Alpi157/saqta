@@ -146,17 +146,20 @@ pub fn internal(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
             return Ok(0);
         }
     };
-    // A person's own command keeps R0 (in Capture) but never meets R1 to R7.
-    if !person && std::env::var_os("SAQTA_RULES").is_none_or(|s| s != "off") {
-        let (policy, errors) = crate::rules::Policy::load(&cwd);
-        crate::git::settle(&home, &policy.project);
-        capture.policy = Some(policy);
+    let (policy, errors) = crate::rules::Policy::load(&cwd);
+    // R0 asks which git to trust too, and the command must not run first.
+    crate::git::settle(&home, &policy.project);
+    if std::env::var_os("SAQTA_RULES").is_none_or(|s| s != "off") {
         for error in errors {
             sys::write(log_fd, format!("rules configuration: {error}\n").as_bytes());
         }
-    } else {
-        // R0 asks which git to trust too, and the command must not run first.
-        crate::git::settle(&home, &crate::rules::project(&cwd));
+        // A person's own command keeps R0 (in Capture) but never meets R1 to R7.
+        let policy = Some(policy.into());
+        if person {
+            capture.retention = policy;
+        } else {
+            capture.policy = policy;
+        }
     }
     let mut prefix = home.join("run").into_os_string().as_bytes().to_vec();
     prefix.push(b'/');

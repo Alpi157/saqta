@@ -20,9 +20,13 @@ use std::{
 const DAY: u64 = 86_400_000_000_000;
 /// Whether a kept copy is regenerable: capture's own verdict, or the shared
 /// definition for the project the command ran in (journals from before the
-/// verdict was recorded, and commands run with rules off).
-fn cached(e: &journal::Effect, p: &Path, policy: &Policy) -> bool {
-    e.note.regenerable || policy.regenerable(p)
+/// verdict was recorded, and commands run with rules off). `tagged` are the
+/// folders whose CACHEDIR.TAG the command changed.
+fn cached(e: &journal::Effect, p: &Path, policy: &Policy, tagged: &[PathBuf]) -> bool {
+    !e.note.tracked
+        && (e.note.regenerable
+            || policy.regenerable(p)
+            || tagged.iter().any(|dir| p.starts_with(dir)))
 }
 pub fn quantity(s: &str, age: bool) -> Result<u64> {
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -203,11 +207,9 @@ fn collect_content(home: &Path, c: &Candidate, dry: bool) -> Result<Collection> 
     let mut remove = Vec::new();
     for (q, refs) in groups {
         if expired.contains(&q)
-            || !refs.iter().all(|e| {
-                journal::path(&e.path).is_ok_and(|p| {
-                    cached(e, &p, &policy) || tagged.iter().any(|dir| p.starts_with(dir))
-                })
-            })
+            || !refs
+                .iter()
+                .all(|e| journal::path(&e.path).is_ok_and(|p| cached(e, &p, &policy, &tagged)))
         {
             continue;
         }

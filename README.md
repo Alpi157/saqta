@@ -152,7 +152,7 @@ configurable: see [the rules](docs/reference/rules.md).
   `saqta show ID` lists it as "not protected".
 - **It isn't a backup.** Kept versions last 7 days, and the oldest go first
   once the store passes 5 GB. Copies of files that tools rebuild, such as
-  `node_modules` and build output, go after a day.
+  `node_modules` and build output that git doesn't track, go after a day.
 - **sudo doesn't work inside protected commands.** Run commands that need sudo
   yourself.
 

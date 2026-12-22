@@ -8,10 +8,12 @@
 use super::{agent_transcript, component, result_since};
 use crate::{
     capture::{Capture, Kept},
-    classify::Birth,
+    classify::{Birth, Indexes},
     hook::{log, normalize},
     journal::{self, Detail, Effect, Journal, Origin, State},
     liveness::start_time,
+    regenerable::{Rebuilt, named_component},
+    rules::Policy,
     sys,
 };
 use anyhow::{Context, Result};
@@ -373,6 +375,7 @@ pub fn close(home: &Path, id: u64, how: How<'_>) -> Result<Option<Value>> {
             message = stale(&call, response, &mut effects[i], seq, &journal)?;
         }
         if !effects.is_empty() {
+            note_tracked(&mut effects, &journal);
             journal.append_batch(effects)?;
         }
         // Fault injection: stop like a crash after the append, before `end`.
@@ -389,6 +392,31 @@ pub fn close(home: &Path, id: u64, how: How<'_>) -> Result<Option<Value>> {
     remove_entry(&entry, id);
     drop_unused_copies(&folder, &journal.quarantine, &call);
     Ok(message)
+}
+
+/// Note the files that git tracks in folders that tools rebuild, so that
+/// cleanup keeps their old versions as long as any other (decision 0061). A
+/// file tool never changes git's index, so asking now is soon enough.
+fn note_tracked(effects: &mut [Effect], journal: &Journal) {
+    let named = |e: &Effect| {
+        !e.quarantine.is_empty() && journal::path(&e.path).is_ok_and(|p| named_component(&p))
+    };
+    if !effects.iter().any(named) {
+        return;
+    }
+    let Ok(cwd) = journal::path(&journal.meta.cwd) else {
+        return;
+    };
+    let (policy, _) = Policy::load(&cwd);
+    crate::git::settle(&journal.home, &policy.project);
+    let mut indexes = Indexes::default();
+    for e in effects.iter_mut().filter(|e| named(e)) {
+        if let Ok(path) = journal::path(&e.path)
+            && let Rebuilt::Named(folder) = policy.rebuilt(&path)
+        {
+            e.note.tracked = indexes.tracks(&path, &folder, &journal.folder, &policy);
+        }
+    }
 }
 
 /// Take an exclusive flock, trying every 10 ms, like next-id.
