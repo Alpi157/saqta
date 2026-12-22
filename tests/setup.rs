@@ -480,7 +480,16 @@ fn init_repairs_a_setup_whose_binary_moved() {
         let o = t.saqta_at(&new, project, &["init"]);
         assert_success(&o);
         assert!(
-            out(&o).starts_with(&format!("Repairing {}: ", project.display())),
+            out(&o).starts_with(&format!(
+                "Repairing {}: out of date: {}hooks 0/10 (another saqta binary)\n",
+                project.display(),
+                // The first repair also wrote the shared script.
+                if project == &p {
+                    "script (another saqta binary), "
+                } else {
+                    ""
+                }
+            )),
             "{}",
             out(&o)
         );
@@ -553,7 +562,13 @@ fn init_repairs_a_script_that_runs_another_binary() {
     assert_success(&t.saqta_at(&t.binary("elsewhere"), &other, &["init"]));
     let o = t.saqta(&p, &["init"]);
     assert_success(&o);
-    assert!(out(&o).starts_with("Repairing "), "{}", out(&o));
+    assert_line(
+        &o,
+        &format!(
+            "Repairing {}: out of date: script (another saqta binary)",
+            p.display()
+        ),
+    );
     let script = fs::read_to_string(t.script()).unwrap();
     assert!(script.contains(&format!("saqta='{BIN}'\n")), "{script}");
     // A script that is only missing is written again; settings stay.
@@ -564,6 +579,132 @@ fn init_repairs_a_script_that_runs_another_binary() {
     assert!(out(&o).contains("Wrote "), "{}", out(&o));
     assert!(out(&o).contains("Already configured"), "{}", out(&o));
     assert_tree(&before, &p);
+}
+
+fn config(t: &Setup) -> PathBuf {
+    let folder = t.user.join(".config/saqta");
+    fs::create_dir_all(&folder).unwrap();
+    folder.join("config.toml")
+}
+/// Doctor's check of the project's Claude Code settings: status and advice.
+fn settings_check(t: &Setup, p: &Path) -> (String, String) {
+    let o = t.saqta(p, &["doctor", "--json"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let checks = v["checks"].as_array().unwrap();
+    let check = checks
+        .iter()
+        .find(|c| c["name"] == "Claude Code settings")
+        .unwrap();
+    let text = |key: &str| check[key].as_str().unwrap().to_owned();
+    (text("status"), text("advice"))
+}
+fn deny(p: &Path) -> Vec<String> {
+    let rules = read_settings(p)["permissions"]["deny"].clone();
+    serde_json::from_value(rules).unwrap()
+}
+
+/// The folder's deny rule covers a config.toml made after init.
+#[test]
+fn a_config_file_made_after_init_needs_no_new_rule() {
+    let mut t = Setup::new("setup-config-later");
+    // As most people have it: one configuration folder, so eight rules.
+    t.s.env.remove(OsStr::new("XDG_CONFIG_HOME"));
+    let p = t.project("project");
+    assert_success(&t.saqta(&p, &["init"]));
+    let before = fs::read(settings(&p)).unwrap();
+    fs::write(config(&t), "max_files = 500\n").unwrap();
+    let (status, advice) = settings_check(&t, &p);
+    assert_eq!(status, "ok", "{advice}");
+    assert!(advice.ends_with("deny rules 8/8"), "{advice}");
+    let status = out(&t.saqta(&p, &["status"]));
+    assert!(status.contains("deny rules 8/8"), "{status}");
+    let o = t.saqta(&p, &["init"]);
+    assert!(out(&o).starts_with("Already configured"), "{}", out(&o));
+    assert_eq!(fs::read(settings(&p)).unwrap(), before);
+}
+
+/// A config.toml that links to a file no folder's rule covers needs its own.
+#[test]
+fn a_config_file_linked_from_elsewhere_gets_its_own_rule() {
+    let mut t = Setup::new("setup-config-link");
+    t.s.env.remove(OsStr::new("XDG_CONFIG_HOME"));
+    let p = t.project("project");
+    assert_success(&t.saqta(&p, &["init"]));
+    let dotfiles = t.user.join("dotfiles.toml");
+    fs::write(&dotfiles, "max_files = 500\n").unwrap();
+    std::os::unix::fs::symlink(&dotfiles, config(&t)).unwrap();
+    let (status, advice) = settings_check(&t, &p);
+    assert_eq!(status, "fail");
+    assert!(
+        advice.ends_with("deny rules 8/9; run saqta init"),
+        "{advice}"
+    );
+    let o = t.saqta(&p, &["init"]);
+    assert_success(&o);
+    assert_line(
+        &o,
+        &format!("Repairing {}: out of date: deny rules 8/9", p.display()),
+    );
+    let rule = format!("Edit(/{})", dotfiles.display());
+    assert!(deny(&p).contains(&rule), "{:?}", deny(&p));
+    let (status, advice) = settings_check(&t, &p);
+    assert_eq!(status, "ok", "{advice}");
+    assert!(advice.ends_with("deny rules 9/9"), "{advice}");
+}
+
+/// An older Saqta gave a config.toml in a covered folder a rule of its own.
+/// Such an install is fine as it is, and uninstall takes the rule along,
+/// with the receipt or, in a moved project, without one.
+#[test]
+fn the_old_rule_for_a_covered_config_file_is_accepted_and_removed() {
+    for (name, edited, moved) in [
+        ("exact", false, false),
+        ("edited", true, false),
+        ("moved", false, true),
+    ] {
+        let mut t = Setup::new(&format!("setup-config-old-{name}"));
+        t.s.env.remove(OsStr::new("XDG_CONFIG_HOME"));
+        let mut p = t.project("project");
+        let config = config(&t);
+        fs::write(&config, "max_files = 500\n").unwrap();
+        assert_success(&t.saqta(&p, &["init"]));
+        let rule = format!("Edit(/{})", config.display());
+        assert!(!deny(&p).contains(&rule));
+        // What the older Saqta wrote and recorded.
+        let mut v = read_settings(&p);
+        v["permissions"]["deny"]
+            .as_array_mut()
+            .unwrap()
+            .push(rule.clone().into());
+        let mut bytes = serde_json::to_vec_pretty(&v).unwrap();
+        bytes.push(b'\n');
+        fs::write(settings(&p), &bytes).unwrap();
+        let registry = t.home.join("claude-installs.json");
+        let mut rows: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+        rows[0]["changes"][0]["after"] = serde_json::json!(bytes);
+        fs::write(&registry, rows.to_string()).unwrap();
+
+        let (status, advice) = settings_check(&t, &p);
+        assert_eq!(status, "ok", "{advice}");
+        let o = t.saqta(&p, &["init"]);
+        assert!(out(&o).starts_with("Already configured"), "{}", out(&o));
+        assert!(deny(&p).contains(&rule));
+        if edited {
+            v["model"] = "x".into();
+            fs::write(settings(&p), v.to_string()).unwrap();
+        }
+        if moved {
+            let to = t.user.join("elsewhere");
+            fs::rename(&p, &to).unwrap();
+            p = to;
+        }
+        assert_success(&t.saqta(&p, &["uninstall"]));
+        if edited {
+            assert_eq!(read_settings(&p), serde_json::json!({"model": "x"}));
+        } else {
+            assert!(!settings(&p).exists(), "{name}");
+        }
+    }
 }
 
 #[test]
