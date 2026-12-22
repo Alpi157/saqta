@@ -15,6 +15,10 @@ use std::{
 
 pub const PREFIX: &str = "CLAUDE_CODE_SHELL_PREFIX";
 const SETTINGS: &str = ".claude/settings.local.json";
+/// Claude Code runs no hook at all where this is true. Init sets it to false,
+/// because the project's own file wins over the shared and the personal one
+/// (decision 0063).
+const HOOKS_OFF: &str = "disableAllHooks";
 const FILE_MATCHER: &str = "Bash|Edit|MultiEdit|Write|NotebookEdit";
 
 pub fn script_path(home: &Path) -> PathBuf {
@@ -182,14 +186,24 @@ fn parse(bytes: &[u8], path: &Path) -> Result<Value> {
     Ok(v)
 }
 
-/// Refuse when any settings file Claude Code reads names another prefix.
-fn refuse_foreign_prefix(project: &Path, script: &str) -> Result<()> {
+/// The settings files Claude Code reads for a project. A key in one wins over
+/// the same key in a later one. `claude --settings` and managed settings win
+/// over them all, and Saqta doesn't look at those.
+fn layers(project: &Path) -> Vec<PathBuf> {
     let mut files = vec![
-        project.join(".claude/settings.json"),
         project.join(SETTINGS),
+        project.join(".claude/settings.json"),
     ];
     files.extend(paths::user_home().map(|h| h.join(".claude/settings.json")));
-    for file in files {
+    files
+}
+
+/// Refuse when any settings file Claude Code reads names another prefix, or
+/// when the project's own file turns hooks off. Returns the file that turns
+/// them off for the project when it's one that Saqta's setting overrides.
+fn refuse_conflicts(project: &Path, script: &str) -> Result<Option<PathBuf>> {
+    let mut hooks = None;
+    for file in layers(project) {
         let bytes = install::read_or_empty(&file)?;
         let v = parse(&bytes, &file)?;
         if let Some(other) = v["env"].get(PREFIX)
@@ -200,8 +214,19 @@ fn refuse_foreign_prefix(project: &Path, script: &str) -> Result<()> {
                 journal::display(&file)
             );
         }
+        let Some(off) = v.get(HOOKS_OFF) else {
+            continue;
+        };
+        if !file.ends_with(SETTINGS) {
+            hooks.get_or_insert((file, off == true));
+        } else if off != false {
+            bail!(
+                "{} already sets {HOOKS_OFF} to {off}. Saqta needs hooks to tell Claude's commands from yours. Remove that setting, then run saqta init again",
+                journal::display(&file)
+            );
+        }
     }
-    Ok(())
+    Ok(hooks.and_then(|(file, off)| off.then_some(file)))
 }
 
 fn object<'a>(v: &'a mut Value, key: &str) -> Result<&'a mut Map<String, Value>> {
@@ -242,6 +267,10 @@ fn settings_edit(
             deny.push(json!(rule));
         }
     }
+    v.as_object_mut()
+        .context("settings must be an object")?
+        .entry(HOOKS_OFF)
+        .or_insert(json!(false));
     let mut out = serde_json::to_vec_pretty(&v)?;
     out.push(b'\n');
     Ok(out)
@@ -309,7 +338,7 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
         None => None,
     };
     install::refuse_symlinks(&[&claude, &settings], "Claude Code")?;
-    refuse_foreign_prefix(project, &script_text)?;
+    let overridden = refuse_conflicts(project, &script_text)?;
     let rules = deny_rules(&fs::canonicalize(home)?)?;
     let reinstall = !configured || repair.is_some();
     if adopted {
@@ -334,7 +363,7 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
             "Already configured"
         };
         out.line(format_args!("{state} {key}"));
-        next_steps(out);
+        next_steps(overridden.as_deref(), out);
         return Ok(());
     }
     fs::create_dir_all(&claude)?;
@@ -360,7 +389,7 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
         out,
     )?;
     out.line(format_args!("Recorded project {key}"));
-    next_steps(out);
+    next_steps(overridden.as_deref(), out);
     Ok(())
 }
 
@@ -396,6 +425,9 @@ fn outdated(home: &Path, project: &Path, binary: &Path) -> Result<Option<String>
     if c.rules != c.rules_expected && !gone {
         parts.push(format!("deny rules {}/{}", c.rules, c.rules_expected));
     }
+    if !gone {
+        parts.extend(c.hooks_off());
+    }
     let mut reasons = Vec::new();
     if gone {
         reasons.push("its Claude Code settings file is gone".to_owned());
@@ -427,7 +459,14 @@ fn is_saqta_hook(entry: &Value) -> bool {
         && (name == "saqta" || name.as_bytes().starts_with(b"saqta-"))
 }
 
-fn next_steps(out: &mut Out) {
+/// `overridden` is the file whose setting to run no hooks lost to Saqta's.
+fn next_steps(overridden: Option<&Path>, out: &mut Out) {
+    if let Some(file) = overridden {
+        out.line(format_args!(
+            "{} turns hooks off ({HOOKS_OFF}), but Saqta needs them: all hooks run in this project now, your own included.",
+            journal::display(file)
+        ));
+    }
     out.line(format_args!(
         "Restart Claude Code in this project, then ask Claude to run `saqta doctor`."
     ));
@@ -453,6 +492,7 @@ fn remove_owned(c: &Change, current: &[u8], binary: &str, script: &str) -> Resul
         binary,
         script,
         rules: &rules,
+        hooks_on: after[HOOKS_OFF] == false && before.get(HOOKS_OFF).is_none(),
     };
     if !ours.take_out(&mut v, &before, &path)? {
         return Ok(Part::Clean);
@@ -546,8 +586,8 @@ fn adopt_unrecorded(home: &Path, key: &str, rows: &mut Vec<Install>) -> Result<b
 }
 
 /// The settings without Saqta's entries, for a file that has no receipt. The
-/// general deny rules could be the person's own. They count as Saqta's only
-/// beside an entry that nobody else writes: the prefix, a hook, or the rule
+/// general deny rules and the setting that keeps hooks on could be the person's
+/// own. They count as Saqta's only beside an entry that nobody else writes: the prefix, a hook, or the rule
 /// that names this store.
 fn without_ours(home: &Path, path: &Path, bytes: &[u8], binary: &str) -> Result<Part> {
     let mut v = parse(bytes, path).map_err(install::fix_by_hand)?;
@@ -562,12 +602,14 @@ fn without_ours(home: &Path, path: &Path, bytes: &[u8], binary: &str) -> Result<
         binary,
         script: utf8(&script, "SAQTA_HOME")?,
         rules: &store,
+        hooks_on: false,
     };
     if !ours.take_out(&mut v, &nothing, path)? {
         return Ok(Part::Clean);
     }
     let rules = known_rules(&home)?;
     ours.rules = &rules;
+    ours.hooks_on = true;
     ours.take_out(&mut v, &nothing, path)?;
     left(&v, true)
 }
@@ -582,6 +624,8 @@ struct Ours<'a> {
     binary: &'a str,
     script: &'a str,
     rules: &'a [Value],
+    /// Whether a setting that keeps hooks on is.
+    hooks_on: bool,
 }
 impl Ours<'_> {
     /// A moved project may name an older saqta, and the binary init used may
@@ -640,7 +684,11 @@ impl Ours<'_> {
             }
             Ok(ours)
         })?;
-        Ok(env || hooks || rules)
+        let on = self.hooks_on && root.get(HOOKS_OFF).is_some_and(|off| off == false);
+        if on {
+            root.remove(HOOKS_OFF);
+        }
+        Ok(env || hooks || rules || on)
     }
 
     /// Take Saqta's entries out of one event's groups, and the groups that
@@ -690,10 +738,36 @@ pub struct Check {
     pub hooks_expected: usize,
     pub rules: usize,
     pub rules_expected: usize,
+    /// What the project's own settings say about turning hooks off.
+    off: Option<Value>,
 }
 impl Check {
     fn settings_ok(&self) -> bool {
-        self.prefix_ok && self.hooks == self.hooks_expected && self.rules == self.rules_expected
+        self.prefix_ok
+            && self.hooks == self.hooks_expected
+            && self.rules == self.rules_expected
+            && self.hooks_off().is_none()
+    }
+
+    /// Why hooks may not run, unless the project's own settings keep them on.
+    fn hooks_off(&self) -> Option<String> {
+        match &self.off {
+            None => Some(format!("{HOOKS_OFF} missing")),
+            Some(off) => (off != false).then(|| format!("{HOOKS_OFF} is {off}")),
+        }
+    }
+
+    /// What doctor says to do about settings that aren't ok. Init refuses a
+    /// file that turns hooks off.
+    fn repair(&self, project: &Path) -> String {
+        if self.off.as_ref().is_some_and(|off| off != false) {
+            format!(
+                ", so Claude Code runs no hooks. Remove that setting from {}, then run saqta init",
+                journal::display(&project.join(SETTINGS))
+            )
+        } else {
+            "; run saqta init".into()
+        }
     }
 }
 
@@ -737,6 +811,7 @@ pub fn check(home: &Path, project: &Path) -> Result<Check> {
         hooks_expected: groups("").len(),
         rules,
         rules_expected: expected.len(),
+        off: v.get(HOOKS_OFF).cloned(),
     })
 }
 
@@ -745,7 +820,7 @@ pub fn status(home: &Path) -> Result<()> {
         let project = journal::path(&row.project)?;
         let c = check(home, &project)?;
         println!(
-            "{}: Claude Code shell prefix {}; script {}; hooks {}/{} point at current binary; deny rules {}/{}",
+            "{}: Claude Code shell prefix {}; script {}; hooks {}/{} point at current binary; deny rules {}/{}{}",
             row.project,
             if c.prefix_ok { "set" } else { "missing" },
             if c.script_ok {
@@ -756,7 +831,9 @@ pub fn status(home: &Path) -> Result<()> {
             c.hooks,
             c.hooks_expected,
             c.rules,
-            c.rules_expected
+            c.rules_expected,
+            c.hooks_off()
+                .map_or(String::new(), |off| format!("; {off}"))
         );
     }
     Ok(())
@@ -785,6 +862,47 @@ pub fn under_prefix() -> bool {
         pid = parent;
     }
     false
+}
+
+/// The variables in Claude Code's settings that turn Saqta off, or part of it,
+/// as doctor says it. Such a setting is a choice, so nothing refuses it. A file
+/// that can't be read has no say here.
+fn switched_off(project: &Path) -> Vec<String> {
+    let settings: Vec<(PathBuf, Value)> = layers(project)
+        .into_iter()
+        .filter_map(|file| {
+            let v = parse(&fs::read(&file).ok()?, &file).ok()?;
+            Some((file, v))
+        })
+        .collect();
+    let switches = [
+        (
+            "SAQTA_OFF",
+            "1",
+            "Saqta is off in Claude Code here: commands run without it and its hooks do nothing",
+        ),
+        (
+            "SAQTA_RULES",
+            "off",
+            "the rules R1 to R7 are off in Claude Code here: Saqta keeps old versions for undo, but stops nothing and puts nothing back",
+        ),
+    ];
+    let mut found = Vec::new();
+    for (name, value, effect) in switches {
+        let set = settings
+            .iter()
+            .find_map(|(file, v)| Some((file, v["env"].get(name)?)));
+        if let Some((file, set)) = set
+            // Claude Code makes text of a number.
+            && set.as_str().map_or_else(|| set.to_string(), str::to_owned) == value
+        {
+            found.push(format!(
+                "{name}={value} in {}, so {effect}. To turn it on again, remove that setting",
+                journal::display(file)
+            ));
+        }
+    }
+    found
 }
 
 /// Doctor checks for the Claude Code installation of the current project.
@@ -840,17 +958,26 @@ pub fn doctor(add: &mut dyn FnMut(&str, &str, String)) {
                 "Claude Code settings",
                 if settings_ok { "ok" } else { "fail" },
                 format!(
-                    "shell prefix {}; exec-form hooks {}/{}; deny rules {}/{}{}",
+                    "shell prefix {}; exec-form hooks {}/{}; deny rules {}/{}{}{}",
                     if c.prefix_ok { "set" } else { "missing" },
                     c.hooks,
                     c.hooks_expected,
                     c.rules,
                     c.rules_expected,
-                    if settings_ok { "" } else { "; run saqta init" }
+                    c.hooks_off()
+                        .map_or(String::new(), |off| format!("; {off}")),
+                    if settings_ok {
+                        String::new()
+                    } else {
+                        c.repair(&project)
+                    }
                 ),
             );
         }
         Err(e) => add("Claude Code settings", "fail", format!("{e:#}")),
+    }
+    for advice in switched_off(&project) {
+        add("Claude Code env", "warn", advice);
     }
     let prefix = under_prefix();
     let supervised = crate::exec::is_supervised();

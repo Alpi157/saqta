@@ -25,10 +25,11 @@ Saqta protects no other project until you run saqta init there.
 What that did:
 
 - Wrote a small script that Claude Code starts each shell command through.
-- Added three things to `.claude/settings.local.json`: the setting that points
+- Added four things to `.claude/settings.local.json`: the setting that points
   Claude Code at that script, hooks that tell Saqta which commands are
-  Claude's, and rules that stop Claude's file tools from editing Saqta's files
-  and your agent settings. Your other settings stay.
+  Claude's, the setting that keeps hooks on, and rules that stop Claude's file
+  tools from editing Saqta's files and your agent settings. Your other settings
+  stay.
 - Kept that file out of git with `.git/info/exclude`, and backed up each file
   before changing it.
 - Recorded the project, so `saqta uninstall --all` can find it later.
@@ -40,6 +41,13 @@ Look for this line:
 
 ```text
 ok: Claude Code shell: this command runs under the shell prefix and a supervisor
+```
+
+If you or your team turned Claude Code's hooks off, init prints one more line.
+Saqta needs hooks, so in this project they all run again:
+
+```text
+/home/you/.claude/settings.json turns hooks off (disableAllHooks), but Saqta needs them: all hooks run in this project now, your own included.
 ```
 
 ## What init refuses
@@ -63,6 +71,12 @@ Another tool already set Claude Code's shell prefix:
 
 ```text
 saqta: /home/you/prefixed/.claude/settings.json already sets CLAUDE_CODE_SHELL_PREFIX to "/usr/local/bin/other-prefix". Saqta never chains shell prefixes. Remove that setting, then run saqta init again
+```
+
+The project's own settings file turns hooks off:
+
+```text
+saqta: /home/you/hooksoff/.claude/settings.local.json already sets disableAllHooks to true. Saqta needs hooks to tell Claude's commands from yours. Remove that setting, then run saqta init again
 ```
 
 Init also refuses Saqta's own repository: its tests start supervisors of their
@@ -121,5 +135,6 @@ To stop protecting every project at once, use `saqta uninstall --all`. See
 ## Background
 
 [Decision 0028](../decisions/0028-claude-code-integration.md) explains the
-shell prefix and hooks, and [decision 0057](../decisions/0057-entries-without-a-receipt.md)
+shell prefix and hooks, [0063](../decisions/0063-init-keeps-hooks-on.md) the
+setting that keeps hooks on, and [0057](../decisions/0057-entries-without-a-receipt.md)
 how init and uninstall handle moved and re-cloned projects.

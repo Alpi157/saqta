@@ -146,13 +146,19 @@ pub fn internal(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
             return Ok(0);
         }
     };
-    // A person's own command keeps R0 (in Capture) but never meets R1 to R7.
-    if !person && std::env::var_os("SAQTA_RULES").is_none_or(|s| s != "off") {
-        let (policy, errors) = crate::rules::Policy::load(&cwd);
-        crate::git::settle(&home, &policy.project);
-        capture.policy = Some(policy);
+    let (policy, errors) = crate::rules::Policy::load(&cwd);
+    // R0 asks which git to trust too, and the command must not run first.
+    crate::git::settle(&home, &policy.project);
+    if std::env::var_os("SAQTA_RULES").is_none_or(|s| s != "off") {
         for error in errors {
             sys::write(log_fd, format!("rules configuration: {error}\n").as_bytes());
+        }
+        // A person's own command keeps R0 (in Capture) but never meets R1 to R7.
+        let policy = Some(policy.into());
+        if person {
+            capture.retention = policy;
+        } else {
+            capture.policy = policy;
         }
     }
     let mut prefix = home.join("run").into_os_string().as_bytes().to_vec();
@@ -407,7 +413,8 @@ fn serve(ws: i32, sf: i32, listener: i32, child: i32, log_fd: i32, capture: &mut
                         // foreground post-state is sealed before the tree resumes.
                         let result = settle(capture, status, true, false, 0);
                         background.breaker = std::mem::take(&mut capture.breaker);
-                        background.indexes = std::mem::take(&mut capture.indexes);
+                        let indexes = std::mem::take(&mut capture.indexes);
+                        background.indexes = indexes.handed_over(capture.names().moves);
                         *capture = background;
                         foreground = 0;
                         result
@@ -512,6 +519,7 @@ fn assess(
         &j.quarantine,
         policy,
         &capture.indexes,
+        capture.names(),
         capture.tripped().then_some(&capture.breaker),
         after,
     )?;

@@ -59,6 +59,11 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0050](0050-saqtas-own-failures-after-a-command.md) Saqta's own failures after a command fail open
 - [0054](0054-which-git-saqta-trusts.md) Which git Saqta trusts
 - [0058](0058-undo-closes-a-hold.md) Undo closes a hold
+- [0059](0059-git-updates-shared-agent-settings.md) Git updates the agent settings a team shares
+- [0060](0060-project-settings-only-tighten.md) A project's settings only make the rules stricter
+- [0061](0061-git-decides-in-named-folders.md) Git decides what is rebuilt in folders like dist
+- [0062](0062-reading-the-store-inside-a-command.md) show, log and status work inside an agent's command
+- [0064](0064-the-first-name-counts.md) A moved file is judged by its first name
 
 ## Claude Code
 
@@ -66,6 +71,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0029](0029-reading-claude-code-invocations.md) Reading Claude Code's invocation and markers
 - [0030](0030-calls-that-never-ran.md) Calls that never ran
 - [0032](0032-claude-code-file-tools.md) Claude Code's file tools
+- [0063](0063-init-keeps-hooks-on.md) Init keeps Claude Code's hooks on
 
 ## Codex
 

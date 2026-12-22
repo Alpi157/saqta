@@ -7,13 +7,11 @@ patterns in two files, and a few things with environment variables.
 
 | File | Applies to |
 | --- | --- |
-| `~/.config/saqta/config.toml` | Every project. Saqta reads it there even if you set `XDG_CONFIG_HOME`. |
-| `.saqta.toml` at a project's root | That project. Read after your own file, so it can change the same keys. |
+| `~/.config/saqta/config.toml` | Every project. This is your own file: it can make the rules looser or stricter. Saqta reads it there even if you set `XDG_CONFIG_HOME`. |
+| `.saqta.toml` in a project | That project. It can only make the rules stricter. |
 
-Edit these yourself, in your own terminal: an agent's command can't change
-your Saqta settings folder ([R0](rules.md#r0-saqtas-own-files)). A project's
-`.saqta.toml` lives in the project, so check what a repository you clone puts
-there.
+Edit your own file yourself, in your own terminal: an agent's command can't
+change your Saqta settings folder ([R0](rules.md#r0-saqtas-own-files)).
 
 Every key is optional:
 
@@ -38,26 +36,69 @@ precious_exclude = [".env.example"]
 
 A limit is passed only when the count is strictly greater.
 
-Patterns use `*` and `?`. A pattern with a `/` matches the path from the
-project root; any other pattern matches the file name. The defaults are
-`.env*`, `*.pem`, `*.key`, `id_*`, `*.sqlite*`, `*.db` and `*.kdbx`. Saqta
-reads your file, then the project's, and within each file, `precious` before
-`precious_exclude`; when several patterns match a file, the last one read
-decides.
+Patterns use `*` and `?`. The defaults are `.env*`, `*.pem`, `*.key`, `id_*`,
+`*.sqlite*`, `*.db` and `*.kdbx`. A pattern without a `/` matches the file
+name. A pattern with a `/` matches the path from the project's root or, in a
+`.saqta.toml`, from the folder that has the file. For files outside the
+project, it matches from your home folder.
+
+Your `precious_exclude` wins over the defaults and your own `precious`. A
+project's `precious` wins over your `precious_exclude`.
+
+### What a project's file can do
+
+An agent, or whoever wrote a repository you clone, can write a `.saqta.toml`.
+So it can add protection and never take any away:
+
+- A limit counts only when it is lower than yours, or than the default if you
+  set none.
+- `precious` adds patterns.
+- `precious_exclude` and `release_without_terminal` have no effect.
+
+Saqta skips a setting without effect and uses the rest of the file. To make a
+rule looser, set it in your own `config.toml`, for all your projects. There is
+no way to do that for one project.
+
+Every `.saqta.toml` counts, from the folder the command starts in up to the
+project's root, and the strictest value wins. The root is the nearest folder
+with `.git`. Outside a repository, the project is the folder the command starts
+in, and Saqta looks for files up to your home folder. A `.saqta.toml` never
+changes which folder is the project.
+
+An agent can also delete a line from a project's file. Put what you rely on in
+your own `config.toml`.
+
+### Release without a terminal
 
 `release_without_terminal = true` is for a devcontainer, where you have no
 terminal to run release from. Release and dismiss still refuse inside an
 agent's command.
 
+### Check your settings
+
 A settings file must be a regular file of at most 64 KiB. If one can't be read
 or has a wrong value, such as `max_files = "500"` in quotes, Saqta ignores that
-whole file and uses the other file and the defaults. Run `saqta doctor` in the
-project after you change one: its `settings` line names the files Saqta uses,
-any file it ignores and why, and any setting it doesn't know.
+whole file and uses the others and the defaults.
+
+After you change one, run `saqta doctor` in the folder you work in. Its
+`settings` line names the files Saqta uses:
+
+```text
+ok: settings: from /home/you/.config/saqta/config.toml, /home/you/project/.saqta.toml and /home/you/project/src/.saqta.toml
+```
+
+It warns about a file it ignores, a setting it doesn't know, and a setting that
+has no effect in a project's file:
+
+```text
+warn: settings: max_files in /home/you/project/.saqta.toml has no effect: a project's file can only lower a limit, and this one is already 200; to raise it, set it in your own config.toml
+```
 
 ## Environment variables
 
 Set these in the environment you start the agent from, or for one command.
+Claude Code also passes on the `env` of its settings files, so `SAQTA_OFF` and
+`SAQTA_RULES` work there too. `saqta doctor` warns when they do.
 
 | Variable | Effect |
 | --- | --- |
@@ -78,6 +119,6 @@ Variables that start with `SAQTA_TEST_` work only in test builds.
 
 ## Install settings
 
-The install script takes a version, as in `sh install.sh 0.1.0-alpha.2` or
-`SAQTA_VERSION=0.1.0-alpha.2`, and `SAQTA_INSTALL_DIR=FOLDER` installs
+The install script takes a version, as in `sh install.sh 0.1.0-alpha.3` or
+`SAQTA_VERSION=0.1.0-alpha.3`, and `SAQTA_INSTALL_DIR=FOLDER` installs
 somewhere other than `~/.local/bin`.

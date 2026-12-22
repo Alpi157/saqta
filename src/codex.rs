@@ -142,7 +142,7 @@ fn next_steps(out: &mut Out) {
     out.line(format_args!("Open Codex in this project, type /hooks, and trust the three saqta hooks. Then run `saqta doctor` through Codex to check that protection works inside the sandbox."));
 }
 pub fn status() -> Result<i32> {
-    let home = paths::home()?;
+    let home = paths::home_to_read()?;
     let cmd = command()?;
     for row in install::read(&home, &CODEX)? {
         let project = journal::path(&row.project)?;

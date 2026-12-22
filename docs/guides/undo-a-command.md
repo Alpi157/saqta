@@ -4,9 +4,10 @@ Every command an agent runs under Saqta gets an ID. `saqta undo ID` puts back
 every file the command changed, created or deleted, as it was before the
 command ran.
 
-Run the commands on this page in your own terminal. Inside an agent's command,
-Saqta refuses with `saqta: run undo in your own terminal`. The examples come
-from a test project in `/home/you/shop`.
+Run the commands on this page in your own terminal. An agent can look a command
+up with `saqta log` and `saqta show`, but inside its commands `saqta undo`
+refuses with `saqta: run undo in your own terminal`. The examples come from a
+test project in `/home/you/shop`.
 
 ## 1. Find the command
 

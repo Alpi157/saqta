@@ -1,6 +1,9 @@
 //! Decode a stopped syscall, pin its parent directories, and journal its pre-images.
 mod context;
+mod judge;
+mod moves;
 mod procfs;
+mod shared;
 use crate::{
     classify::{self, GitDeletion, Indexes},
     git,
@@ -12,6 +15,7 @@ use crate::{
 use context::{
     MissingParent, NotificationResolver, ResolutionRoot, TaskCache, requested_path, resolve,
 };
+pub(crate) use moves::{Moves, Names};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -163,6 +167,8 @@ struct Call {
     flags: u64,
     size: u64,
     follow: bool,
+    /// The trusted git changes a project's shared settings (decision 0059).
+    shared: bool,
 }
 struct Unresolved {
     requested: PathBuf,
@@ -202,6 +208,7 @@ impl Call {
             flags: 0,
             size: 0,
             follow: false,
+            shared: false,
         };
         match n.data.nr as i64 {
             libc::SYS_open => {
@@ -328,17 +335,24 @@ struct Pending {
     before2: Option<State>,
     destruction: Vec<Destruction>,
     git_lock: Option<u64>,
+    /// See `Call::shared`.
+    shared: bool,
 }
 pub struct Capture {
     pub journal: Journal,
     qfd: OwnedFd,
     protected: crate::paths::Protected,
-    pub policy: Option<Policy>,
+    pub policy: Option<Rc<Policy>>,
+    /// Where no rules run: only to record for cleanup what git tracks in the
+    /// folders that tools rebuild (decision 0061).
+    pub retention: Option<Rc<Policy>>,
     pub(crate) breaker: Breaker,
     pub indexes: Indexes,
     pending_git_deletions: Vec<GitDeletion>,
     checked_git_batch: bool,
     git_locks: BTreeMap<PathBuf, (u64, State)>,
+    /// Shared settings files that the trusted git made in this command.
+    git_settings: BTreeMap<PathBuf, State>,
     last_rule_candidate: u64,
     /// The last file Saqta saw but whose version it couldn't keep.
     last_gap: u64,
@@ -353,6 +367,7 @@ pub struct Capture {
     copied: HashMap<(u64, u64), (String, State)>,
     original_links: HashMap<(u64, u64), PathBuf>,
     created: BTreeSet<OsString>,
+    moves: Moves,
     filesystems: HashMap<u64, (i64, OwnedFd)>,
     pending: HashMap<u32, Pending>,
     unresolved: HashMap<u32, (Attempt, MissingParent)>,
@@ -380,11 +395,13 @@ impl Capture {
             qfd,
             protected,
             policy: None,
+            retention: None,
             breaker: Breaker::default(),
             indexes: Indexes::default(),
             pending_git_deletions: Vec::new(),
             checked_git_batch: false,
             git_locks: BTreeMap::new(),
+            git_settings: BTreeMap::new(),
             last_rule_candidate: 0,
             last_gap: 0,
             cache_roots: BTreeSet::new(),
@@ -399,6 +416,7 @@ impl Capture {
             copied: HashMap::new(),
             original_links: HashMap::new(),
             created: BTreeSet::new(),
+            moves: Moves::default(),
             filesystems: HashMap::new(),
             pending: HashMap::new(),
             unresolved: HashMap::new(),
@@ -495,6 +513,15 @@ impl Capture {
         }
         kept
     }
+    /// No rules run on a patch, but cleanup needs to know what git tracks in
+    /// the folders that tools rebuild (decision 0061).
+    pub fn retain_tracked(&mut self) {
+        if let Ok(cwd) = journal::path(&self.journal.meta.cwd) {
+            let (policy, _) = Policy::load(&cwd);
+            git::settle(&self.journal.home, &policy.project);
+            self.retention = Some(policy.into());
+        }
+    }
     /// Capture exactly one patch-named entry. Patches replace entries, so retain copies.
     pub fn patch_path(&mut self, path: &Path, update: bool) -> io::Result<()> {
         let kept = self.keep_file(path);
@@ -507,7 +534,7 @@ impl Capture {
         } else {
             "delete"
         };
-        let e = Effect {
+        let mut e = Effect {
             seq: 0,
             time_ns: journal::now(),
             pid: sys::pid() as u32,
@@ -527,6 +554,7 @@ impl Capture {
         if e.op == "not protected" {
             crate::hook::log(&e.note.message);
         }
+        self.note_origin(&mut e);
         self.journal.append(e)?;
         Ok(())
     }
@@ -611,7 +639,7 @@ impl Capture {
         targets: CallTargets,
     ) -> bool {
         let CallTargets {
-            call,
+            mut call,
             first,
             second,
         } = targets;
@@ -629,7 +657,16 @@ impl Capture {
         };
         let first_path = target_path(&first);
         let second_path = second.as_ref().map(target_path);
-        if denied(&first) || second.as_ref().is_some_and(denied) {
+        let refused = denied(&first) || second.as_ref().is_some_and(denied);
+        if refused {
+            call.shared = self.git_updates_settings(n, &call, &first, second.as_ref());
+            // Asking git takes a while: the caller may be gone, and its pid
+            // another process's.
+            if call.shared && !sys::valid(listener, n.id) {
+                return false;
+            }
+        }
+        if refused && !call.shared {
             let message = "deny floor: protected path";
             if let Ok(p) = &first
                 && !second.as_ref().is_some_and(Result::is_err)
@@ -892,23 +929,6 @@ impl Capture {
             },
         }
     }
-    /// Note whether tools rebuild the file this effect replaces, and whether
-    /// this command created it. Earlier commands of the session are checked
-    /// at assessment (classify::ownership).
-    fn note_origin(&self, e: &mut Effect) {
-        let Some(policy) = &self.policy else { return };
-        let (name, before) = e.replaced();
-        let Ok(path) = journal::path(name) else {
-            return;
-        };
-        let regenerable =
-            self.cache_roots.iter().any(|p| path.starts_with(p)) || policy.regenerable(&path);
-        let agent_created = !regenerable
-            && self.created.contains(path.as_os_str())
-            && !before.is_some_and(|st| self.original_links.contains_key(&(st.dev, st.ino)));
-        e.note.regenerable = regenerable;
-        e.note.agent_created = agent_created;
-    }
     fn append_failure(&mut self, effect: Effect) -> Option<u64> {
         match self.journal.append(effect) {
             Ok(seq) => Some(seq),
@@ -1098,7 +1118,13 @@ impl Capture {
         let mut destruction = Vec::new();
         let mut last_candidate = None;
         let mut git_lock = None;
-        if let Some(policy) = &self.policy {
+        if self.policy.is_none() && self.retention.is_some() {
+            for e in effects.iter_mut().filter(|e| !e.quarantine.is_empty()) {
+                self.note_index(e, &journal::path(&e.path)?);
+                self.note_origin(e);
+            }
+        }
+        if let Some(policy) = self.policy.clone() {
             for (index, e) in effects.iter_mut().enumerate() {
                 if e.op == "create"
                     && e.path.ends_with(".lock")
@@ -1110,18 +1136,15 @@ impl Capture {
                 if !matches!(e.op.as_str(), "delete" | "modify" | "not protected") {
                     continue;
                 }
-                let path = journal::path(&e.path)?;
-                if path.file_name().is_some_and(|n| n == "CACHEDIR.TAG")
-                    && let Some(parent) = path
-                        .parent()
-                        .filter(|p| crate::regenerable::cache_marker(p))
-                {
-                    self.cache_roots.insert(parent.to_owned());
-                }
-                self.note_origin(e);
+                let current = journal::path(&e.path)?;
+                let Some(verdict) = self.note_origin(e) else {
+                    continue;
+                };
                 if e.note.regenerable {
                     continue;
                 }
+                // From here on, the name that the file is judged by.
+                let path = verdict.name;
                 let database = classify::git_database(&path);
                 if database {
                     e.note.git = git::process(n.pid);
@@ -1132,11 +1155,16 @@ impl Capture {
                 if matches!(e.op.as_str(), "delete" | "modify") && !e.quarantine.is_empty() {
                     last_candidate = Some(index);
                 }
+                // A folder that tools rebuild can hold thousands of these, so
+                // they don't count while the command runs (decision 0061).
+                if verdict.tracked {
+                    continue;
+                }
                 // Snapshot the old index before Git can replace it with the result
                 // of the same switch, reset, or merge.
                 let git = if !database || path.ends_with(".git/index") {
                     self.indexes
-                        .observe(&path, &self.journal.folder, policy)
+                        .observe(&path, &self.journal.folder, &policy, &self.moves)
                         .map(|(root, entry)| {
                             (
                                 root,
@@ -1147,6 +1175,7 @@ impl Capture {
                 } else {
                     None
                 };
+                self.note_index(e, &current);
                 if e.note.kept == "created earlier" || (database && e.note.git) {
                     continue;
                 }
@@ -1242,6 +1271,7 @@ impl Capture {
                     }),
                     destruction,
                     git_lock,
+                    shared: c.shared,
                 },
             );
         }
@@ -1531,11 +1561,17 @@ impl Capture {
                 {
                     self.git_locks.insert(p.path.clone(), (seq, state));
                 }
+                if p.shared
+                    && let Some(state) = p.at.state(&p.path)
+                {
+                    self.git_settings.insert(p.path.clone(), state);
+                }
             }
             if matches!(p.kind, Kind::Delete | Kind::Rename | Kind::Exchange) {
                 self.git_locks.remove(&p.path);
             }
             if matches!(p.kind, Kind::Delete | Kind::Rmdir) {
+                self.moves.remove(&p.path);
                 self.created.remove(p.path.as_os_str());
                 let mut prefix = p.path.clone().into_os_string();
                 prefix.push("/");
@@ -1554,6 +1590,13 @@ impl Capture {
             if matches!(p.kind, Kind::Rename | Kind::Exchange)
                 && let Some(dest) = &p.path2
             {
+                let made = |p: &Path| self.created.contains(p.as_os_str());
+                if p.kind == Kind::Exchange {
+                    let made = [made(&p.path), made(dest)];
+                    self.moves.exchange(&p.path, dest, made);
+                } else {
+                    self.moves.rename(&p.path, dest, made(&p.path));
+                }
                 self.original_links.retain(|_, old| {
                     if let Ok(tail) = old.strip_prefix(&p.path) {
                         *old = relocated(dest, tail);
@@ -1638,7 +1681,8 @@ impl Capture {
         }
         self.checked_git_batch = true;
         let candidates = std::mem::take(&mut self.pending_git_deletions);
-        for c in classify::confirm_deletions(candidates, &self.indexes, &self.journal.folder) {
+        let folder = &self.journal.folder;
+        for c in classify::confirm_deletions(candidates, &self.indexes, &self.moves, folder) {
             self.breaker.observe(policy, &c.path, &c.before, c.tracked);
         }
     }
@@ -1679,7 +1723,16 @@ impl Capture {
         )?;
         let mut next = Self::new(j)?;
         next.policy = self.policy.clone();
+        next.retention = self.retention.clone();
+        next.git_settings = self.git_settings.clone();
         Ok(next)
+    }
+
+    pub(crate) fn names(&self) -> Names<'_> {
+        Names {
+            moves: &self.moves,
+            made: &self.created,
+        }
     }
 
     pub fn created_paths(&self) -> impl Iterator<Item = &Path> {

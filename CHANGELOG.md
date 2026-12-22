@@ -3,6 +3,37 @@
 Notable changes to Saqta. Versions follow [Semantic Versioning](https://semver.org);
 alpha releases may change behavior between versions.
 
+## 0.1.0-alpha.3 (2026-12-23)
+
+- Git can update the agent settings a team commits, such as
+  `.claude/settings.json`, so `git pull` and `git checkout` work on them. Saqta
+  still refuses every other program, and any change to its own setup in
+  `.claude/settings.local.json`.
+- `saqta init` keeps Claude Code's hooks on in the project. Where a settings
+  file turned them off, Saqta took Claude's commands for yours and never held
+  them. If you upgrade, run `saqta init` again in each project set up for Claude
+  Code: `saqta doctor` fails there until you do.
+- `saqta doctor` warns when the `env` in Claude Code's settings turns Saqta or
+  its rules off.
+- A project's `.saqta.toml` can only make the rules stricter: lower a limit or
+  add precious files. Settings that would loosen a rule have no effect, and
+  `saqta doctor` names them.
+- A file that git tracks in a folder such as `build` or `dist` is treated like
+  any other file. The rules put back your uncommitted edits there, and its old
+  versions stay for 7 days, not one.
+- Files that git doesn't track in those folders, such as `node_modules` and
+  build output, are still never held.
+- A file that a command moves is judged by the name it had when the command
+  started. Moving your files into `build` or `/tmp` and deleting them there is
+  held like deleting them. Moving `node_modules` or a committed folder aside
+  and deleting it is no longer stopped.
+- When a command moves a file aside, writes a new one in its place and deletes
+  the old one, that counts as an overwrite. Saqta no longer puts an old build
+  back over the agent's new one.
+- `saqta log`, `saqta show` and `saqta status` work inside an agent's command,
+  where they only read the store. `undo`, `gc`, `release` and `dismiss` still
+  refuse there.
+
 ## 0.1.0-alpha.2 (2026-12-22)
 
 - Rewrote the README and the documentation: a quick start, guides, reference

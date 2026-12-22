@@ -58,9 +58,11 @@ choose to share, with no paths, names or command text.
 ## Can the agent turn Saqta off?
 
 Not by accident, and not with ordinary commands. Saqta refuses changes to its
-store, its settings and your agent settings, and only a person in a terminal
-can release or dismiss a hold. A program built to get around Saqta could; see
-[Safety and limits](safety-and-limits.md).
+store, its settings and the agent settings that set it up, and only a person in
+a terminal can release or dismiss a hold. The `env` in Claude Code's settings
+can, also in the file your team shares, and `saqta doctor` then warns. So can a
+program built to get around Saqta. See
+[Safety and limits](safety-and-limits.md#what-can-still-turn-saqta-off).
 
 ## Which agents does it work with?
 

@@ -1,6 +1,7 @@
 //! What Saqta treats as regenerable, in one place for capture, the rules and
 //! gc (docs/decisions/0038). A regenerable change is kept for undo, skipped by
-//! R1 to R7 and the kept notice, and collected in gc's first pass.
+//! R1 to R7 and the kept notice, and collected in gc's first pass. A file that
+//! git tracks is never regenerable because of a folder name (0061).
 use crate::{paths, sys};
 use std::{
     io::Read,
@@ -71,6 +72,18 @@ const HOME_INSTALLED_TOOLS: &[&str] = &[
 
 const CACHEDIR_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
+/// Why tools would rebuild what is at a path.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rebuilt {
+    /// They wouldn't.
+    No,
+    /// It is in the temp folder, a tool's cache or a marked cache folder.
+    Always,
+    /// Only its folder's name says so: the outermost one in `COMPONENTS`.
+    /// What git tracks there is the person's.
+    Named(PathBuf),
+}
+
 /// The definition, with the folders it depends on resolved once.
 #[derive(Clone)]
 pub struct Regenerable {
@@ -109,12 +122,27 @@ impl Regenerable {
         }
     }
 
-    /// Whether a change at `path` is regenerable. `project` is the root of the
-    /// project the command ran in. Named folders count below the project
-    /// root, or below the home folder outside the project.
+    /// Whether a change at `path` is regenerable, going by the path alone.
     pub fn contains(&self, path: &Path, project: &Path) -> bool {
+        self.rebuilt(path, project) != Rebuilt::No
+    }
+
+    /// `project` is the root of the project the command ran in. Named folders
+    /// count below the project root, or below the home folder outside the
+    /// project.
+    pub fn rebuilt(&self, path: &Path, project: &Path) -> Rebuilt {
+        self.rebuilt_where(path, project, cache_marker)
+    }
+
+    /// The same, where `marked` says which folders are marked as a cache.
+    pub fn rebuilt_where(
+        &self,
+        path: &Path,
+        project: &Path,
+        marked: impl Fn(&Path) -> bool,
+    ) -> Rebuilt {
         if self.never.iter().any(|root| path.starts_with(root)) {
-            return false;
+            return Rebuilt::No;
         }
         if path.starts_with(&self.temp_root)
             || self.tool_state(path)
@@ -123,10 +151,10 @@ impl Regenerable {
                 .as_ref()
                 .is_some_and(|c| path.starts_with(c))
         {
-            return true;
+            return Rebuilt::Always;
         }
         if self.installed_tools(path) {
-            return false;
+            return Rebuilt::No;
         }
         let local = path
             .strip_prefix(project)
@@ -136,13 +164,16 @@ impl Regenerable {
                     .map_or(Ok(path), |home| path.strip_prefix(home))
             })
             .unwrap_or(path);
-        named_component(local)
-            || path.file_name().is_some_and(|p| p == "CACHEDIR.TAG")
+        if let Some(folder) = below_named(local).and_then(|depth| path.ancestors().nth(depth)) {
+            return Rebuilt::Named(folder.to_owned());
+        }
+        let cache = path.file_name().is_some_and(|p| p == "CACHEDIR.TAG")
             || path
                 .ancestors()
                 .skip(1)
                 .take(local.components().count())
-                .any(cache_marker)
+                .any(marked);
+        if cache { Rebuilt::Always } else { Rebuilt::No }
     }
 
     /// Tool state under the home folder, by whole components.
@@ -164,8 +195,28 @@ impl Regenerable {
 
 /// A path component names a build or cache folder.
 pub fn named_component(p: &Path) -> bool {
-    p.components()
-        .any(|c| COMPONENTS.iter().any(|name| c.as_os_str() == *name))
+    below_named(p).is_some()
+}
+
+/// How many components `p` has below the first one that names a build or
+/// cache folder. A name below `.git` is git's own, as a branch's can be.
+fn below_named(p: &Path) -> Option<usize> {
+    let mut rest = p.components();
+    while let Some(c) = rest.next() {
+        if c.as_os_str() == ".git" {
+            return None;
+        }
+        if COMPONENTS.iter().any(|name| c.as_os_str() == *name) {
+            return Some(rest.count());
+        }
+    }
+    None
+}
+
+/// Git pathspecs that match everything in the named folders, and more: one
+/// for each name is the fastest to ask for.
+pub fn pathspecs() -> Vec<String> {
+    COMPONENTS.iter().map(|name| format!("*{name}*")).collect()
 }
 
 /// A folder marked by a valid CACHEDIR.TAG.
@@ -271,6 +322,27 @@ mod tests {
         ] {
             assert!(!r.contains(&home.join(p), project), "{p}");
         }
+    }
+
+    #[test]
+    fn the_outermost_named_folder_counts_unless_git_owns_it() {
+        let home = Path::new("/home/u");
+        let r = definition(home);
+        let rebuilt = |p: &str| r.rebuilt(&home.join(p), Path::new("/home/u/project"));
+        let named = |p: &str| Rebuilt::Named(home.join(p));
+        assert_eq!(rebuilt("project/build/ci/p.yml"), named("project/build"));
+        assert_eq!(
+            rebuilt("project/web/dist/build/x"),
+            named("project/web/dist")
+        );
+        assert_eq!(rebuilt("project/build"), named("project/build"));
+        assert_eq!(
+            rebuilt("other/.venv/src/x/.git/index"),
+            named("other/.venv")
+        );
+        assert_eq!(rebuilt("project/.git/refs/heads/build/x"), Rebuilt::No);
+        assert_eq!(rebuilt(".cargo/registry/build/x"), Rebuilt::Always);
+        assert_eq!(rebuilt("project/src/build.rs"), Rebuilt::No);
     }
 
     #[test]

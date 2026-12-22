@@ -4,7 +4,9 @@
 use crate::{
     capture::Capture,
     journal::{self, Journal},
-    paths, sys,
+    paths,
+    regenerable::named_component,
+    sys,
 };
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -320,6 +322,9 @@ fn handle() -> Result<()> {
                 journal::json_write(&j.folder.join(PATCH_MOVES), &moves)?;
             }
             let mut capture = Capture::new(j)?;
+            if names.keys().any(|p| named_component(p)) {
+                capture.retain_tracked();
+            }
             for (p, update) in capture_targets(&names) {
                 capture.patch_path(&p, update)?;
             }

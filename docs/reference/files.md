@@ -18,7 +18,7 @@ Everything Saqta keeps stays on your machine. Nothing is sent anywhere.
 | `.codex/hooks.json`, `.codex/config.toml` | Saqta's Codex hooks and sandbox setting, if you ran `saqta init --codex`. |
 | `.git/info/exclude` | One line per file above, so git ignores them. Files git already tracks are left out. |
 | `FILE.saqta-backup` | A copy of each of those files from before Saqta first changed it. |
-| `.saqta.toml` | Settings for this project, if someone made the file. |
+| `.saqta.toml` | Stricter settings for this project, if someone made the file. A subfolder can have one too. |
 
 `saqta uninstall` puts those files back as they were, or takes only Saqta's
 entries out if you changed them since. The backups stay.
@@ -53,7 +53,8 @@ bug report. `saqta stats` gives counts you can share instead.
 Saqta cleans up the store by itself, at most once a day. It removes:
 
 1. copies of [files that tools rebuild](rules.md#changes-the-rules-never-hold),
-   such as `node_modules` and build output, after one day,
+   such as `node_modules` and build output that git doesn't track, after one
+   day,
 2. commands older than 7 days, with their kept versions,
 3. the oldest commands, until the store is under 5 GB.
 

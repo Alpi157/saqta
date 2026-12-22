@@ -120,15 +120,17 @@ fn moving_project_file_into_system_temp_then_deleting_it_undoes_exactly() {
     let bytes = b"preexisting\0project bytes\xff\n";
     fs::write(p.join("user.sqlite"), bytes).unwrap();
     let before = tree_hash(&p);
-    silent(script(
+    let o = script(
         &s,
         &p,
         r#"
         mv user.sqlite "$HOME/temp-alias/user.sqlite" &&
         rm "$HOME/temp-alias/user.sqlite"
     "#,
-    ));
-    assert!(!p.join("user.sqlite").exists());
+    );
+    held(&o, "[saqta 1] Stopped this command: ");
+    assert_eq!(shown(&s, 1)["hold_rule"], "R1");
+    assert_eq!(fs::read(p.join("user.sqlite")).unwrap(), bytes);
     assert!(!temp.join("user.sqlite").exists());
     assert_success(&undo(&s, 1));
     assert_tree(&before, &p);
@@ -287,9 +289,12 @@ fn install_restores_precious_and_project_overrides_apply() {
     fs::write(p.join(".env"), "secret").unwrap();
     fs::write(p.join("private.data"), "sensitive").unwrap();
     fs::write(p.join("demo.pem"), "fake").unwrap();
+    fs::write(p.join(".saqta.toml"), "precious = ['*.data']\n").unwrap();
+    let config = PathBuf::from(&s.env[OsStr::new("HOME")]).join(".config/saqta");
+    fs::create_dir_all(&config).unwrap();
     fs::write(
-        p.join(".saqta.toml"),
-        "precious = ['*.data']\nprecious_exclude = ['demo.pem']\n",
+        config.join("config.toml"),
+        "precious_exclude = ['demo.pem']\n",
     )
     .unwrap();
     let o = script(&s, &p, "echo default > .env; rm -- private.data demo.pem");

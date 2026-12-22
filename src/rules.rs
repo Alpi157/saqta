@@ -1,8 +1,12 @@
 //! Policy, circuit-breaker accounting and bounded agent messages.
-use crate::{journal, paths, regenerable::Regenerable};
+use crate::{
+    journal, paths,
+    regenerable::{Rebuilt, Regenerable},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     io::{self, Read},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
@@ -111,77 +115,74 @@ pub fn release_without_terminal() -> io::Result<bool> {
     })
 }
 
-fn project_of(cwd: &Path, user_home: Option<&Path>) -> PathBuf {
-    ancestors(cwd, user_home)
-        .find(|p| p.join(".git").exists() || p.join(".saqta.toml").is_file())
-        .unwrap_or(cwd)
-        .to_owned()
+/// The nearest folder with a `.git`.
+fn repository<'a>(cwd: &'a Path, user_home: Option<&Path>) -> Option<&'a Path> {
+    ancestors(cwd, user_home).find(|p| p.join(".git").exists())
 }
 
-/// The person's own settings, then the project's, which win.
-fn settings_files(project: &Path) -> Vec<PathBuf> {
-    paths::user_config()
-        .map(|p| p.join("config.toml"))
-        .into_iter()
-        .chain([project.join(".saqta.toml")])
-        .collect()
+/// A settings file never decides this: the project is what it would be
+/// without any `.saqta.toml` (decision 0060).
+fn project_of(cwd: &Path, user_home: Option<&Path>) -> PathBuf {
+    repository(cwd, user_home).unwrap_or(cwd).to_owned()
+}
+
+/// The person's own settings file.
+fn own_file() -> Option<PathBuf> {
+    paths::user_config().map(|p| p.join("config.toml"))
+}
+
+/// The folders whose `.saqta.toml` applies to a command in `cwd`: from the
+/// repository's root down to `cwd`. Outside a repository, from the home folder
+/// or, when `cwd` isn't in it, from `/`.
+fn settings_folders(cwd: &Path, user_home: Option<&Path>) -> Vec<PathBuf> {
+    let root = repository(cwd, user_home);
+    let mut folders: Vec<_> = ancestors(cwd, user_home)
+        .take_while(|p| root.is_none_or(|root| p.starts_with(root)))
+        .map(Path::to_owned)
+        .collect();
+    folders.reverse();
+    folders
 }
 
 /// Doctor's check: which settings files are in effect for `cwd`, and what in
 /// them isn't.
 pub fn doctor(cwd: &Path, add: &mut dyn FnMut(&str, &str, String)) {
-    let user_home = paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
-    let project = project_of(cwd, user_home.as_deref());
+    let mut own = Policy::defaults(cwd);
+    let folders = settings_folders(cwd, own.user_home.as_deref());
+    let project_files = folders.into_iter().map(|p| (p.join(".saqta.toml"), true));
+    let files = own_file().into_iter().map(|p| (p, false));
     let mut used = Vec::new();
     let mut ignored = Vec::new();
     let mut problems = Vec::new();
-    for path in settings_files(&project) {
+    for (path, in_project) in files.chain(project_files) {
         let name = journal::display(&path);
-        let toml = match document(&path) {
+        let read = match document(&path) {
             Ok(None) => continue,
-            Ok(Some(toml)) => settings(&toml).map(|_| toml),
+            Ok(Some(toml)) => settings(&toml).map(|s| (toml, s)),
             Err(e) => Err(e),
         };
-        let toml = match toml {
-            Ok(toml) => toml,
+        let (toml, settings) = match read {
+            Ok(read) => read,
             Err(e) => {
                 ignored.push((name, reason(&e)));
                 continue;
             }
         };
-        let unknown: Vec<_> = toml
-            .iter()
-            .map(|(key, _)| key)
-            .filter(|key| !KEYS.contains(key))
-            .map(|key| journal::display(Path::new(key)))
-            .collect();
-        if !unknown.is_empty() {
-            problems.push(format!(
-                "{name} has {} Saqta doesn't know: {}",
-                if unknown.len() == 1 {
-                    "a setting"
-                } else {
-                    "settings"
-                },
-                unknown.join(", ")
-            ));
-        }
-        if path.ends_with(".saqta.toml") && toml.contains_key("release_without_terminal") {
-            problems.push(format!(
-                "release_without_terminal in {name} has no effect: only your own config.toml can set it"
-            ));
+        problems.extend(unknown_keys(&toml, &name));
+        if in_project {
+            problems.extend(own.without_effect(&toml, &settings, &name));
+        } else {
+            own.apply(settings);
         }
         used.push(name);
     }
-    let still = match used.first() {
-        Some(other) => format!("{other} and the defaults still apply"),
-        None => "the defaults still apply".into(),
-    };
+    let still: Vec<_> = used.iter().map(String::as_str).collect();
+    let still = list(&[&still[..], &["the defaults"]].concat());
     problems.splice(
         0..0,
-        ignored
-            .into_iter()
-            .map(|(name, reason)| format!("Saqta ignores all of {name}: {reason}; {still}")),
+        ignored.into_iter().map(|(name, reason)| {
+            format!("Saqta ignores all of {name}: {reason}; {still} still apply")
+        }),
     );
     if !problems.is_empty() {
         add("settings", "warn", problems.join(". "));
@@ -192,8 +193,36 @@ pub fn doctor(cwd: &Path, add: &mut dyn FnMut(&str, &str, String)) {
             "no settings files; the defaults apply".into(),
         );
     } else {
-        add("settings", "ok", format!("from {}", used.join(" and ")));
+        let used: Vec<_> = used.iter().map(String::as_str).collect();
+        add("settings", "ok", format!("from {}", list(&used)));
     }
+}
+
+/// `a`, `a and b` or `a, b and c`.
+fn list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn unknown_keys(toml: &toml_edit::DocumentMut, name: &str) -> Option<String> {
+    let unknown: Vec<_> = toml
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| !KEYS.contains(key))
+        .map(|key| journal::display(Path::new(key)))
+        .collect();
+    let settings = match unknown.len() {
+        0 => return None,
+        1 => "a setting",
+        _ => "settings",
+    };
+    Some(format!(
+        "{name} has {settings} Saqta doesn't know: {}",
+        unknown.join(", ")
+    ))
 }
 
 /// An error on one line. A TOML error has a picture of the place between its
@@ -208,6 +237,29 @@ fn reason(e: &io::Error) -> String {
     }
 }
 
+/// A pattern for precious files, or for files that aren't.
+#[derive(Clone)]
+struct Pattern {
+    text: String,
+    precious: bool,
+    /// The folder of the `.saqta.toml` it comes from.
+    folder: Option<PathBuf>,
+}
+
+impl Pattern {
+    fn all(
+        texts: Vec<String>,
+        precious: bool,
+        folder: Option<&Path>,
+    ) -> impl Iterator<Item = Self> {
+        texts.into_iter().map(move |text| Self {
+            text,
+            precious,
+            folder: folder.map(Path::to_owned),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Policy {
     pub project: PathBuf,
@@ -217,53 +269,121 @@ pub struct Policy {
     max_bytes: u64,
     max_irreplaceable: usize,
     pub max_untracked: usize,
-    precious: Vec<(String, bool)>,
+    precious: Vec<Pattern>,
 }
 
 impl Policy {
-    pub fn load(cwd: &Path) -> (Self, Vec<io::Error>) {
+    /// The defaults, before any settings file.
+    fn defaults(cwd: &Path) -> Self {
         let user_home = paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
-        let project = project_of(cwd, user_home.as_deref());
-        let mut policy = Self {
-            project,
-            user_home: user_home.clone(),
+        let precious = [
+            ".env*",
+            "*.pem",
+            "*.key",
+            "id_*",
+            "*.sqlite*",
+            "*.db",
+            "*.kdbx",
+        ];
+        Self {
+            project: project_of(cwd, user_home.as_deref()),
             regenerable: Regenerable::load(user_home.clone()),
+            user_home,
             max_files: 200,
             max_bytes: 1_000_000_000,
             max_irreplaceable: 20,
             max_untracked: 2,
-            precious: [
-                ".env*",
-                "*.pem",
-                "*.key",
-                "id_*",
-                "*.sqlite*",
-                "*.db",
-                "*.kdbx",
-            ]
-            .into_iter()
-            .map(|s| (s.into(), true))
-            .collect(),
-        };
+            precious: Pattern::all(precious.map(str::to_owned).to_vec(), true, None).collect(),
+        }
+    }
+
+    /// The person's own settings, then every `.saqta.toml` that applies in
+    /// `cwd`. A file that can't be used is one of the errors, and the others
+    /// still apply.
+    pub fn load(cwd: &Path) -> (Self, Vec<io::Error>) {
+        let mut policy = Self::defaults(cwd);
         let mut errors = Vec::new();
-        for path in settings_files(&policy.project) {
-            match read(&path) {
-                Ok(s) => policy.apply(s),
+        match own_file().map(|p| read(&p)).transpose() {
+            Ok(own) => policy.apply(own.unwrap_or_default()),
+            Err(e) => errors.push(e),
+        }
+        for folder in settings_folders(cwd, policy.user_home.as_deref()) {
+            match read(&folder.join(".saqta.toml")) {
+                Ok(s) => policy.tighten(s, &folder),
                 Err(e) => errors.push(e),
             }
         }
         (policy, errors)
     }
 
+    /// The person's own file can make the rules looser or stricter.
     fn apply(&mut self, s: Settings) {
         self.max_files = s.max_files.unwrap_or(self.max_files);
         self.max_bytes = s.max_bytes.unwrap_or(self.max_bytes);
         self.max_irreplaceable = s.max_irreplaceable.unwrap_or(self.max_irreplaceable);
         self.max_untracked = s.max_untracked.unwrap_or(self.max_untracked);
+        self.precious.extend(Pattern::all(s.precious, true, None));
         self.precious
-            .extend(s.precious.into_iter().map(|s| (s, true)));
+            .extend(Pattern::all(s.precious_exclude, false, None));
+    }
+
+    /// An agent or a cloned repository can write a project's file, so it can
+    /// only make the rules stricter (decision 0060). `without_effect` names
+    /// what this skips.
+    fn tighten(&mut self, s: Settings, folder: &Path) {
+        let lower = |own: usize, set: Option<usize>| set.map_or(own, |n| n.min(own));
+        self.max_files = lower(self.max_files, s.max_files);
+        self.max_bytes = s
+            .max_bytes
+            .map_or(self.max_bytes, |n| n.min(self.max_bytes));
+        self.max_irreplaceable = lower(self.max_irreplaceable, s.max_irreplaceable);
+        self.max_untracked = lower(self.max_untracked, s.max_untracked);
         self.precious
-            .extend(s.precious_exclude.into_iter().map(|s| (s, false)));
+            .extend(Pattern::all(s.precious, true, Some(folder)));
+    }
+
+    /// What `tighten` skips in the project's file `name`, as doctor says it.
+    /// `self` has only the person's own settings.
+    fn without_effect(
+        &self,
+        toml: &toml_edit::DocumentMut,
+        s: &Settings,
+        name: &str,
+    ) -> Vec<String> {
+        let count = |n: usize| n as u64;
+        let mut skipped: Vec<_> = [
+            ("max_files", s.max_files.map(count), count(self.max_files)),
+            ("max_bytes", s.max_bytes, self.max_bytes),
+            (
+                "max_irreplaceable",
+                s.max_irreplaceable.map(count),
+                count(self.max_irreplaceable),
+            ),
+            (
+                "max_untracked",
+                s.max_untracked.map(count),
+                count(self.max_untracked),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, set, own)| set.is_some_and(|n| n > *own))
+        .map(|(key, _, own)| {
+            format!(
+                "{key} in {name} has no effect: a project's file can only lower a limit, and this one is already {own}; to raise it, set it in your own config.toml"
+            )
+        })
+        .collect();
+        if !s.precious_exclude.is_empty() {
+            skipped.push(format!(
+                "precious_exclude in {name} has no effect: a project's file can only add precious files; set it in your own config.toml"
+            ));
+        }
+        if toml.contains_key("release_without_terminal") {
+            skipped.push(format!(
+                "release_without_terminal in {name} has no effect: only your own config.toml can set it"
+            ));
+        }
+        skipped
     }
 
     pub fn relative<'a>(&self, path: &'a Path) -> &'a Path {
@@ -276,9 +396,19 @@ impl Policy {
             .unwrap_or(path)
     }
 
-    /// The shared definition in src/regenerable.rs, for this project.
+    /// The shared definition in src/regenerable.rs, for this project, going
+    /// by the path alone.
     pub fn regenerable(&self, path: &Path) -> bool {
         self.regenerable.contains(path, &self.project)
+    }
+
+    pub fn rebuilt(&self, path: &Path) -> Rebuilt {
+        self.regenerable.rebuilt(path, &self.project)
+    }
+
+    /// The same, where `marked` says which folders are marked as a cache.
+    pub fn rebuilt_where(&self, path: &Path, marked: impl Fn(&Path) -> bool) -> Rebuilt {
+        self.regenerable.rebuilt_where(path, &self.project, marked)
     }
 
     pub fn precious(&self, path: &Path) -> bool {
@@ -288,15 +418,20 @@ impl Policy {
         self.precious
             .iter()
             .rev()
-            .find(|(pattern, _)| {
-                let value = if pattern.contains('/') {
-                    self.relative(path).as_os_str()
-                } else {
-                    name
-                };
-                wildcard(pattern.as_bytes(), value.as_bytes())
-            })
-            .is_some_and(|(_, precious)| *precious)
+            .find(|pattern| self.matches(pattern, path, name))
+            .is_some_and(|pattern| pattern.precious)
+    }
+
+    fn matches(&self, pattern: &Pattern, path: &Path, name: &OsStr) -> bool {
+        let fits = |value: &OsStr| wildcard(pattern.text.as_bytes(), value.as_bytes());
+        if !pattern.text.contains('/') {
+            return fits(name);
+        }
+        let folder = pattern.folder.as_ref();
+        let below = folder.and_then(|p| path.strip_prefix(p).ok());
+        below.is_some_and(|p| fits(p.as_os_str()))
+            || (folder.is_none() || !path.starts_with(&self.project))
+                && fits(self.relative(path).as_os_str())
     }
 
     pub fn irreplaceable(&self, path: &Path) -> bool {
@@ -504,7 +639,12 @@ impl Rule {
                         || "more than its limits allow".into(),
                         |limit| format!("more than {limit}"),
                     );
-                    format!("Stopped this command: it discarded {limit}. Restored {count} {files}:")
+                    let restored = if count == 0 {
+                        "Saqta found nothing to put back.".into()
+                    } else {
+                        format!("Restored {count} {files}:")
+                    };
+                    format!("Stopped this command: it discarded {limit}. {restored}")
                 }
                 Self::R2 => format!(
                     "Restored {count} {files} with uncommitted edits that this command discarded:"
@@ -532,6 +672,9 @@ impl Rule {
         if count > 3 {
             listed.push_str(&format!(" (+{} more)", count - 3));
         }
+        if count > 0 {
+            listed.insert_str(0, "\n  ");
+        }
         let advice: &str = match self {
             Self::R1 if breaker.mostly_dirty() => "\n  To set changes aside, use: git stash -u",
             Self::R1 => "\n  Review the command and narrow the paths it changes.",
@@ -550,6 +693,9 @@ impl Rule {
         };
         // R1 stops the command, so only the other rules let it run to the end.
         let ran = match self {
+            Self::R1 if count == 0 => &format!(
+                "\n  The command stopped partway. Anything it changed stays changed until the user runs saqta undo {id}."
+            ),
             Self::R1 => &format!(
                 "\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo {id}."
             ),
@@ -559,7 +705,7 @@ impl Rule {
         };
         let also = also_put_back(also, project);
         format!(
-            "[saqta {id}] {title}\n  {listed}{advice}{ran}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
+            "[saqta {id}] {title}{listed}{advice}{ran}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
 }
@@ -621,7 +767,25 @@ fn message_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Limit;
+    use super::{Breaker, Limit, Rule};
+    use std::{collections::BTreeSet, path::Path};
+
+    #[test]
+    fn r1_never_announces_an_empty_list() {
+        let project = Path::new("/p");
+        let (breaker, also) = (Breaker::default(), BTreeSet::new());
+        let message = |names: &[&str]| {
+            let names = names.iter().map(Into::into).collect();
+            Rule::R1.message(1, &names, project, false, &breaker, &also)
+        };
+        let some = message(&["/p/a"]);
+        assert!(some.contains("Restored 1 file:\n  a\n"), "{some}");
+        let none = message(&[]);
+        assert!(!none.contains("Restored"), "{none}");
+        assert!(none.contains("nothing to put back.\n  Review"), "{none}");
+        assert_eq!(none.lines().count(), 4, "{none}");
+        assert!(none.lines().all(|l| !l.trim().is_empty()), "{none}");
+    }
 
     #[test]
     fn limits_read_as_a_person_would_write_them() {

@@ -6,6 +6,12 @@
 Run `undo`, `gc`, `release` and `dismiss` in your own terminal: Saqta refuses
 them inside an agent's command. `init` and `uninstall` belong there too.
 
+`log`, `show`, `status`, `doctor` and `stats` work in both places, so an agent
+can look up what a command did. There, `log`, `show` and `status` only read the
+store. They list the command they run in as `running`. A command whose record
+was cut short shows as far as it goes, and Saqta settles the record the next
+time you look at it in your own terminal.
+
 ## Exit codes
 
 | Code | Meaning |

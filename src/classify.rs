@@ -3,6 +3,7 @@ mod history;
 mod index;
 mod ownership;
 use crate::{
+    capture::{Moves, Names},
     journal::{self, AgentChange, Effect, Record},
     rules::{Breaker, Policy, Rule},
 };
@@ -27,12 +28,39 @@ pub fn git_database(path: &Path) -> bool {
     path.iter().any(|p| p == ".git")
 }
 
-fn repository(path: &Path, policy: &Policy) -> Option<PathBuf> {
+/// The repository of the file that was at `path` when the command started,
+/// by the name that its folder had then.
+fn repository(path: &Path, policy: &Policy, moves: &Moves) -> Option<PathBuf> {
+    repository_below(path, policy.user_home.as_deref(), moves)
+}
+
+/// The nearest folder above `path` with a `.git`, no higher than the home
+/// folder when the path is in it.
+fn repository_below(path: &Path, user_home: Option<&Path>, moves: &Moves) -> Option<PathBuf> {
     path.parent()
         .into_iter()
-        .flat_map(|p| crate::rules::ancestors(p, policy.user_home.as_deref()))
-        .find(|p| p.join(".git").exists())
+        .flat_map(|p| crate::rules::ancestors(p, user_home))
+        .find(|p| moves.now(p).join(".git").exists())
         .map(Path::to_owned)
+}
+
+/// Whether git's index names `path` at this moment. An error means that git
+/// couldn't say.
+pub fn tracked_now(path: &Path, folder: &Path) -> Result<bool> {
+    let user_home = crate::paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let Some(root) = repository_below(path, user_home.as_deref(), &Moves::default()) else {
+        return Ok(false);
+    };
+    let name = path
+        .strip_prefix(&root)?
+        .to_str()
+        .ok_or_else(|| io::Error::other("a name that isn't UTF-8"))?;
+    let args = ["--literal-pathspecs", "ls-files", "-z", "--", name];
+    let (code, listed) = git(&root, folder, &args, b"")?;
+    if code != 0 {
+        bail!("git index query failed");
+    }
+    Ok(listed.split(|&b| b == 0).any(|n| n == name.as_bytes()))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -88,21 +116,15 @@ struct Change<'a> {
 }
 
 impl Change<'_> {
-    /// The change is to an old version that a person may miss: not one that
-    /// tools rebuild, the agent's own, or one Git still has.
+    /// The change is to an old version that a person may miss: not the
+    /// agent's own, or one Git still has.
     fn matters(&self, policy: &Policy) -> bool {
         // An ignored file is usually output. Without a kept version no rule
         // can speak for a precious one, so the notice does.
         let wanted = !self.ignored
             || policy.config_file(&self.path)
             || (!self.kept && policy.precious(&self.path));
-        !self.effect.note.regenerable
-            && !policy.regenerable(&self.path)
-            && !self.agent
-            && !self.in_stash
-            && !git_database(&self.path)
-            && !self.clean
-            && wanted
+        !self.agent && !self.in_stash && !git_database(&self.path) && !self.clean && wanted
     }
 }
 
@@ -127,6 +149,12 @@ impl Decision {
     pub fn names(&self) -> BTreeSet<PathBuf> {
         self.groups.values().flatten().cloned().collect()
     }
+}
+
+/// Tools rebuild the file that `e` changed, so no rule looks at it. `path` is
+/// the name it is judged by.
+fn rebuilt(e: &Effect, path: &Path, policy: &Policy) -> bool {
+    !e.note.ordinary && (e.note.regenerable || policy.regenerable(path))
 }
 
 pub fn applied(record: &Record, e: &Effect) -> bool {
@@ -161,6 +189,82 @@ fn move_name(path: &mut PathBuf, e: &Effect, reverse: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The renames and exchanges of a command, in order.
+pub struct Renames<'a>(Vec<&'a Effect>);
+
+impl<'a> Renames<'a> {
+    pub fn new(effects: impl Iterator<Item = &'a Effect>) -> Self {
+        Self(
+            effects
+                .filter(|e| matches!(e.op.as_str(), "rename" | "exchange"))
+                .collect(),
+        )
+    }
+
+    /// The name that the file which `e` changed is judged by (decision 0064),
+    /// and the name it would have now. `name` is its name at that moment: the
+    /// command keeps judging what it made itself by that one.
+    pub fn trace(&self, e: &Effect, name: &str) -> io::Result<(PathBuf, PathBuf)> {
+        let path = journal::path(name)?;
+        let mut original = path.clone();
+        if !e.note.agent_created {
+            for m in self.0.iter().rev().filter(|m| m.seq < e.seq) {
+                move_name(&mut original, m, true)?;
+            }
+        }
+        let mut current = path;
+        for m in self.0.iter().filter(|m| m.seq > e.seq) {
+            move_name(&mut current, m, false)?;
+        }
+        Ok((original, current))
+    }
+}
+
+/// What is where the command left a file.
+struct Ends<'a> {
+    posts: &'a journal::PostStates,
+    names: Names<'a>,
+    root: std::os::fd::OwnedFd,
+}
+
+impl Ends<'_> {
+    fn state(&self, path: &Path) -> Result<Option<journal::State>, String> {
+        let name = journal::display(path);
+        if let Some(reason) = self.posts.unknown.get(&name) {
+            return Err(format!("post-state unknown: {reason}"));
+        }
+        match self.posts.known.get(&name) {
+            Some(state) => Ok(state.clone()),
+            None => crate::restore::current_secure(self.root.as_raw_fd(), path)
+                .map_err(|error| format!("cannot read {name}: {error}")),
+        }
+    }
+
+    /// What the file judged by `original` is now, and where; None when the
+    /// command deleted it (decision 0064). `current` is its last name: there
+    /// it can be the file itself, or what the command made in its place. If it
+    /// is gone from there, what the command made at its first name replaced
+    /// it. Another file from before the command that was only moved to either
+    /// name is no replacement, unless the command never moved this one.
+    fn of(
+        &self,
+        original: &Path,
+        current: PathBuf,
+    ) -> Result<Option<(PathBuf, journal::State)>, String> {
+        if current == original {
+            return Ok(self.state(original)?.map(|s| (current, s)));
+        }
+        for name in [current.as_path(), original] {
+            if !self.names.another(name, original)
+                && let Some(state) = self.state(name)?
+            {
+                return Ok(Some((name.to_owned(), state)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn open_regular(path: &Path) -> io::Result<File> {
@@ -219,6 +323,7 @@ pub fn evaluate(
     quarantine: &Path,
     policy: &Policy,
     indexes: &Indexes,
+    names: Names<'_>,
     breaker: Option<&Breaker>,
     after: u64,
 ) -> Result<Decision> {
@@ -228,28 +333,16 @@ pub fn evaluate(
         .iter()
         .filter(|e| applied(record, e))
         .collect();
-    let moves = effects
-        .iter()
-        .copied()
-        .filter(|e| matches!(e.op.as_str(), "rename" | "exchange"))
-        .collect::<Vec<_>>();
-    // Where the entry at `name` was when the command started, and is now.
-    let trace = |name: &str, seq: u64| -> io::Result<(PathBuf, PathBuf)> {
-        let path = journal::path(name)?;
-        let mut original = path.clone();
-        for m in moves.iter().rev().filter(|m| m.seq < seq) {
-            move_name(&mut original, m, true)?;
-        }
-        let mut current = path;
-        for m in moves.iter().filter(|m| m.seq > seq) {
-            move_name(&mut current, m, false)?;
-        }
-        Ok((original, current))
+    let renames = Renames::new(effects.iter().copied());
+    let ends = Ends {
+        posts: &posts,
+        names,
+        root: crate::sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?,
     };
-    // Each path's first kept version, by effect number.
-    let mut seen: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    // Each file's first kept version, by effect number. A file that the
+    // command made can have the first name of one that it moved away.
+    let mut seen: BTreeMap<(bool, PathBuf), u64> = BTreeMap::new();
     let mut unclassified: Vec<(String, String, &Effect)> = Vec::new();
-    let root = crate::sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
     let mut changes = Vec::new();
     for e in &effects {
         let Some(before) = &e.note.before else {
@@ -263,7 +356,7 @@ pub fn evaluate(
         }
         // One change Saqta can't check never costs the others: it is not
         // held, and the kept notice counts it (decision 0050).
-        let (original, current) = match trace(&e.path, e.seq) {
+        let (original, current) = match renames.trace(e, &e.path) {
             Ok(names) => names,
             Err(error) => {
                 if e.seq > after || breaker.is_some() {
@@ -272,36 +365,33 @@ pub fn evaluate(
                 continue;
             }
         };
-        if e.seq <= after && breaker.is_none() || seen.contains_key(&original) {
+        let file = (e.note.agent_created, original.clone());
+        if e.seq <= after && breaker.is_none() || seen.contains_key(&file) {
             continue;
         }
-        seen.insert(original.clone(), e.seq);
+        // What tools rebuild is skipped below each time it changes.
+        if !e.note.regenerable {
+            seen.insert(file, e.seq);
+        }
         let retained = quarantine.join(&e.quarantine);
-        let left = journal::display(&current);
-        let new = if let Some(reason) = posts.unknown.get(&left) {
-            let reason = format!("post-state unknown: {reason}");
-            unclassified.push((journal::display(&original), reason, *e));
-            continue;
-        } else if let Some(state) = posts.known.get(&left) {
-            state.clone()
-        } else {
-            match crate::restore::current_secure(root.as_raw_fd(), &current) {
-                Ok(state) => state,
-                Err(error) => {
-                    let reason = format!("cannot read {left}: {error}");
-                    unclassified.push((journal::display(&original), reason, *e));
-                    continue;
-                }
+        let new = match ends.of(&original, current) {
+            Ok(new) => new,
+            Err(reason) => {
+                unclassified.push((journal::display(&original), reason, *e));
+                continue;
             }
         };
         let prefix = new
             .as_ref()
-            .is_some_and(|st| same_prefix(&retained, &current, before, st));
+            .is_some_and(|(at, st)| same_prefix(&retained, at, before, st));
         if prefix
             && new
                 .as_ref()
-                .is_some_and(|st| st.mode == before.mode && st.size == before.size)
+                .is_some_and(|(_, st)| st.mode == before.mode && st.size == before.size)
         {
+            continue;
+        }
+        if rebuilt(e, &original, policy) {
             continue;
         }
         changes.push(Change {
@@ -310,7 +400,7 @@ pub fn evaluate(
             kept: true,
             retained,
             removed: new.is_none(),
-            current: new.map(|state| (current, state)),
+            current: new,
             replaced: !prefix,
             git_post_matches: false,
             agent: e.note.agent_created,
@@ -338,27 +428,24 @@ pub fn evaluate(
         if before.directory() {
             continue;
         }
-        let Ok((original, current)) = trace(name, e.seq) else {
+        let Ok((original, current)) = renames.trace(e, name) else {
             continue;
         };
         // The version from before the command is what counts: a later one
         // that Saqta missed changes nothing about undo.
-        if seen.get(&original).is_some_and(|&first| first < e.seq)
-            || !not_kept.insert(original.clone())
+        let file = (e.note.agent_created, original.clone());
+        if seen.get(&file).is_some_and(|&first| first < e.seq) || !not_kept.insert(file) {
+            continue;
+        }
+        let new = ends.of(&original, current).unwrap_or(None);
+        // Opened for writing, but not written.
+        if new
+            .as_ref()
+            .is_some_and(|(_, new)| ownership::same_version(before, new) && before.mode == new.mode)
         {
             continue;
         }
-        let left = journal::display(&current);
-        let new = match posts.known.get(&left) {
-            Some(state) => state.clone(),
-            None => crate::restore::current_secure(root.as_raw_fd(), &current).unwrap_or(None),
-        };
-        // Opened for writing, but not written.
-        if !posts.unknown.contains_key(&left)
-            && new
-                .as_ref()
-                .is_some_and(|new| ownership::same_version(before, new) && before.mode == new.mode)
-        {
+        if rebuilt(e, &original, policy) {
             continue;
         }
         changes.push(Change {
@@ -367,7 +454,7 @@ pub fn evaluate(
             kept: false,
             retained: PathBuf::new(),
             removed: new.is_none(),
-            current: new.map(|state| (current, state)),
+            current: new,
             replaced: true,
             git_post_matches: false,
             agent: e.note.agent_created,
@@ -388,9 +475,10 @@ pub fn evaluate(
         unclassified: Vec::new(),
     };
     for (name, reason, e) in unclassified {
-        let regenerable = e.note.regenerable
-            || journal::path(&name).is_ok_and(|p| policy.regenerable(&p) || git_database(&p));
-        if !regenerable && !e.note.agent_created {
+        let skipped = journal::path(&name).map_or(e.note.regenerable, |p| {
+            rebuilt(e, &p, policy) || git_database(&p)
+        });
+        if !skipped && !e.note.agent_created {
             decision.valuable += 1;
         }
         decision.unclassified.push((name, reason));
@@ -401,17 +489,16 @@ pub fn evaluate(
 
     let mut repositories: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (i, c) in changes.iter().enumerate() {
-        if !c.effect.note.regenerable
-            && !policy.regenerable(&c.path)
-            && !git_database(&c.path)
-            && let Some(root) = repository(&c.path, policy)
+        if !git_database(&c.path)
+            && let Some(root) = repository(&c.path, policy, names.moves)
         {
-            repositories.entry(root.to_owned()).or_default().push(i);
+            repositories.entry(root).or_default().push(i);
         }
     }
     let mut views = BTreeMap::new();
     for (root, entries) in repositories {
-        match git_classify(&root, folder, &mut changes, &entries, indexes.get(&root)) {
+        let initial = indexes.first(&root);
+        match git_classify(&root, names.moves, folder, &mut changes, &entries, initial) {
             Ok(view) => {
                 for &i in &entries {
                     changes[i].classified = true;
@@ -427,6 +514,7 @@ pub fn evaluate(
         current: record.meta.id,
         policy,
         indexes,
+        moves: names.moves,
         folder,
     };
     decision.agent_changes = assign_owners(&mut changes, &context, &mut views, breaker.is_some());
@@ -434,14 +522,7 @@ pub fn evaluate(
     let untracked = changes
         .iter()
         .filter(|c| {
-            c.kept
-                && c.git_has == Some(false)
-                && !c.tracked
-                && !c.ignored
-                && c.removed
-                && !c.agent
-                && !c.effect.note.regenerable
-                && !policy.regenerable(&c.path)
+            c.kept && c.git_has == Some(false) && !c.tracked && !c.ignored && c.removed && !c.agent
         })
         .count();
     let not_kept: BTreeSet<PathBuf> = changes
@@ -451,10 +532,6 @@ pub fn evaluate(
         .collect();
     decision.not_kept = not_kept.len();
     for c in changes.into_iter().filter(|c| c.kept) {
-        let regenerable = c.effect.note.regenerable || policy.regenerable(&c.path);
-        if regenerable {
-            continue;
-        }
         let database = git_database(&c.path);
         let candidates = [
             (
@@ -507,8 +584,7 @@ pub fn evaluate(
 /// Whether a change needs to know if it is the agent's: a rule or the kept
 /// notice would treat the agent's change differently from the person's.
 fn needs_owner(c: &Change<'_>, policy: &Policy, breaker: bool) -> bool {
-    if c.agent || c.effect.note.regenerable || policy.regenerable(&c.path) || git_database(&c.path)
-    {
+    if c.agent || git_database(&c.path) {
         return false;
     }
     let r1 = breaker && c.removed && c.git_has != Some(true);
@@ -572,7 +648,7 @@ fn assign_owners(
             // Without Git's answer, only the stricter test applies.
             tracked: changes[i].tracked
                 || (!changes[i].classified
-                    && repository(&changes[i].path, context.policy).is_some()),
+                    && repository(&changes[i].path, context.policy, context.moves).is_some()),
         })
         .collect();
     let started = Instant::now();
@@ -639,6 +715,17 @@ impl GitView {
 }
 
 fn git(root: &Path, folder: &Path, args: &[&str], input: &[u8]) -> Result<(i32, Vec<u8>)> {
+    git_with(root, folder, None, args, input)
+}
+
+/// Ask git, with another file as its index when `index` names one.
+fn git_with(
+    root: &Path,
+    folder: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: &[u8],
+) -> Result<(i32, Vec<u8>)> {
     let binary =
         crate::git::binary().ok_or_else(|| io::Error::other("system git is unavailable"))?;
     let scratch = folder.join("git-query");
@@ -654,6 +741,9 @@ fn git(root: &Path, folder: &Path, args: &[&str], input: &[u8]) -> Result<(i32, 
         if key.as_bytes().starts_with(b"GIT_") {
             command.env_remove(key);
         }
+    }
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
     }
     let mut cmd = command
         .args([
@@ -696,8 +786,10 @@ fn git(root: &Path, folder: &Path, args: &[&str], input: &[u8]) -> Result<(i32, 
     Ok((code, output))
 }
 
+/// `root` is the repository's name from when the command started.
 fn git_classify(
     root: &Path,
+    moves: &Moves,
     folder: &Path,
     changes: &mut [Change<'_>],
     entries: &[usize],
@@ -712,6 +804,7 @@ fn git_classify(
                 .map(|p| p.as_os_str().as_bytes())
         })
         .collect::<Result<_, _>>()?;
+    let root = &*moves.now(root);
     let mut final_index = None;
     let index = if let Some(current) = initial.and_then(|index| index.current_hashes(root)) {
         current
@@ -831,6 +924,7 @@ pub struct GitDeletion {
 pub fn confirm_deletions(
     deletes: Vec<GitDeletion>,
     indexes: &Indexes,
+    moves: &Moves,
     folder: &Path,
 ) -> Vec<GitDeletion> {
     let mut repos: BTreeMap<PathBuf, Vec<GitDeletion>> = BTreeMap::new();
@@ -850,22 +944,23 @@ pub fn confirm_deletions(
                 .iter()
                 .map(|c| c.path.strip_prefix(&root).map(|p| p.as_os_str().as_bytes()))
                 .collect::<Result<Vec<_>, _>>()?;
+            let root = &*moves.now(&root);
             let input = names
                 .iter()
                 .flat_map(|p| p.iter().copied().chain([0]))
                 .collect::<Vec<_>>();
-            let attrs = git_attributes(&root, folder, &input, names.len())?;
+            let attrs = git_attributes(root, folder, &input, names.len())?;
             let mut batch = HashBatch::new(folder);
             let queries = candidates
                 .iter()
                 .zip(&attrs)
                 .map(|(c, attrs)| batch.add(&c.retained, &c.before, attrs))
                 .collect::<Result<Vec<_>>>()?;
-            let hashes = batch.run(&root)?;
-            let objects = stash_objects(&root, folder)?;
+            let hashes = batch.run(root)?;
+            let objects = stash_objects(root, folder)?;
             let stash: HashSet<_> = objects.split(|&b| b == b'\n').collect();
             let head = if candidates.iter().any(|c| c.tracked) {
-                head_tree(&root, folder)?
+                head_tree(root, folder)?
             } else {
                 Vec::new()
             };

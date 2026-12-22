@@ -188,9 +188,14 @@ pub fn lock(home: &Path) -> Result<File> {
 pub fn registered_projects(home: &Path) -> io::Result<Vec<PathBuf>> {
     let mut projects = Vec::new();
     for registry in ALL {
-        projects.extend(projects_in(&home.join(registry.file))?);
+        projects.extend(projects_of(home, registry)?);
     }
     Ok(projects)
+}
+
+/// The projects one integration is set up in. Fails like `registered_projects`.
+pub fn projects_of(home: &Path, registry: &Registry) -> io::Result<Vec<PathBuf>> {
+    projects_in(&home.join(registry.file))
 }
 
 fn projects_in(file: &Path) -> io::Result<Vec<PathBuf>> {

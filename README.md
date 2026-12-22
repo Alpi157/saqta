@@ -89,7 +89,7 @@ You need:
   `~`, not under `/mnt/c`.
 
 ```sh
-curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.2/install.sh | sh
+curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.3/install.sh | sh
 ```
 
 The script installs `~/.local/bin/saqta` without sudo, checks the download
@@ -152,7 +152,7 @@ configurable: see [the rules](docs/reference/rules.md).
   `saqta show ID` lists it as "not protected".
 - **It isn't a backup.** Kept versions last 7 days, and the oldest go first
   once the store passes 5 GB. Copies of files that tools rebuild, such as
-  `node_modules` and build output, go after a day.
+  `node_modules` and build output that git doesn't track, go after a day.
 - **sudo doesn't work inside protected commands.** Run commands that need sudo
   yourself.
 
@@ -174,7 +174,7 @@ overwrite newer work. More in [How Saqta works](docs/explanation/how-it-works.md
 
 ## Status
 
-Alpha, version 0.1.0-alpha.2. Saqta has been tested with Claude Code on WSL2,
+Alpha, version 0.1.0-alpha.3. Saqta has been tested with Claude Code on WSL2,
 in scripted sessions of real work and of deliberate accidents. Codex works
 through its project hooks ([guide](docs/guides/use-with-codex.md)). Support for
 more agents, such as Hermes, is planned.
