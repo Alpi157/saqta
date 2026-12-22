@@ -1914,13 +1914,19 @@ impl std::error::Error for AlreadyUndone {}
 pub struct Changed {
     /// The recorded names of the paths.
     pub names: Vec<String>,
-    /// The kept version changed, not the path.
-    pub kept: bool,
+    /// The kept version can't go back, not the path: what became of it.
+    pub(crate) kept: Option<kept::Kept>,
 }
 impl std::fmt::Display for Changed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let visible: Vec<&str> = self.names.iter().take(10).map(String::as_str).collect();
-        if self.kept {
+        if let Some(kept::Kept::Emptied | kept::Kept::Shrunk) = self.kept {
+            write!(
+                f,
+                "the program that had {} open emptied it or cut it short; nothing restored",
+                visible.join(", ")
+            )
+        } else if self.kept.is_some() {
             write!(
                 f,
                 "pre-image changed for {}; nothing restored",
@@ -2332,7 +2338,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         if automatic {
             return Err(Changed {
                 names: conflicts,
-                kept: false,
+                kept: None,
             }
             .into());
         }
@@ -2375,27 +2381,22 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                     "{}: goes back as it is now: a program that has it open wrote to it since",
                     e.path
                 )),
-                Some(kept::Kept::Changed) => {
+                Some(unfit) => {
                     // A kept copy is a hard link: another name of the file, or an
-                    // undo repairing it in place, can change it. --force keeps it
+                    // undo repairing it in place, can change it, and a program
+                    // that has a database open can empty it. --force keeps it
                     // in the recovery folder and leaves this path as it is.
                     if automatic {
                         return Err(Changed {
                             names: vec![e.path.clone()],
-                            kept: true,
+                            kept: Some(unfit),
                         }
                         .into());
                     }
                     if !force {
-                        bail!(
-                            "pre-image changed for {}: its kept copy changed since the command; kept both versions. Run `saqta undo {id} --force` to undo the rest; the changed copy goes to the recovery folder",
-                            e.path
-                        );
+                        bail!("{}", unfit.refusal(&e.path, id));
                     }
-                    output.line(format_args!(
-                        "{}: left as it is: its kept copy changed since; a copy of it goes to the recovery folder",
-                        e.path
-                    ));
+                    output.line(format_args!("{}", unfit.left(&e.path)));
                     changed_preimages.insert(e.seq);
                 }
             }

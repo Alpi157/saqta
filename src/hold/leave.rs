@@ -48,11 +48,23 @@ pub(super) fn troubles(
     }
     for e in selected().filter(|e| !e.quarantine.is_empty() && e.op != "expired") {
         // A kept version that is gone stops the restore as a whole, as before.
-        if kept::now(quarantine, e, &record.effects)? == Some(kept::Kept::Changed) {
-            found.roots.entry(e.path.clone()).or_insert(Skip::Kept);
+        match kept::now(quarantine, e, &record.effects)? {
+            None | Some(kept::Kept::Same | kept::Kept::Live) => {}
+            Some(other) => {
+                found.roots.entry(e.path.clone()).or_insert(unfit(other));
+            }
         }
     }
     Ok(found)
+}
+
+/// Why a restore leaves out a path whose kept version can't go back.
+pub(super) fn unfit(kept: kept::Kept) -> Skip {
+    match kept {
+        kept::Kept::Emptied => Skip::Emptied,
+        kept::Kept::Shrunk => Skip::Shrunk,
+        _ => Skip::Kept,
+    }
 }
 
 /// Why nothing is left to put back: the first of the `roots`, in the words
@@ -64,6 +76,10 @@ pub(super) fn reason(roots: &BTreeMap<String, Skip>, observed: &PostStates) -> S
     match why {
         Skip::Changed => format!("changed after command: {name}"),
         Skip::Kept => format!("pre-image changed for {name}; nothing restored"),
+        Skip::Emptied => format!("the program that had {name} open emptied it; nothing restored"),
+        Skip::Shrunk => {
+            format!("the program that had {name} open cut it short; nothing restored")
+        }
         Skip::Unknown => format!(
             "post-state unknown for {name}: {}",
             observed.unknown.get(name).map_or("", String::as_str)

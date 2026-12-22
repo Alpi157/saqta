@@ -578,7 +578,7 @@ fn evaluate(
             // Every file that a rule named is in a database that another
             // program has open: the notice below says so.
             hold::Outcome::Nothing => {}
-            hold::Outcome::FailedBefore(reason) => {
+            hold::Outcome::FailedBefore(reason, skip) => {
                 let (left, why) = not_whole(&decision);
                 let mut names = decision.names();
                 names.extend(left);
@@ -587,6 +587,7 @@ fn evaluate(
                     capture,
                     &names,
                     reason.trim_end_matches("; "),
+                    skip,
                     detached,
                 )));
             }
@@ -605,7 +606,7 @@ fn evaluate(
     };
     let (left, why) = not_whole(&decision);
     if !left.is_empty() {
-        let (intervened, message) = failed_before(capture, &left, &why, detached);
+        let (intervened, message) = failed_before(capture, &left, &why, None, detached);
         return Ok(Some((intervened, message + &open_line)));
     }
     if detached {
@@ -696,19 +697,31 @@ fn old_versions(count: usize) -> String {
 /// An automatic restore that stopped before changing any file. No hold is
 /// left: the command ends as an ordinary one, and `saqta undo N` puts the
 /// files back. Returns whether Saqta intervened (R1 stopped the command).
+/// `skip` is set when no path was left to put back: with a kept version
+/// that is no use any more, no undo brings that file back, and the message
+/// says why instead.
 fn failed_before(
     capture: &Capture,
     names: &BTreeSet<PathBuf>,
     reason: &str,
+    skip: Option<classify::Skip>,
     detached: bool,
 ) -> (bool, String) {
     let j = &capture.journal;
     let id = j.meta.id;
     let all: Vec<String> = names.iter().map(|p| crate::journal::display(p)).collect();
+    let no_use = skip.filter(|why| why.nothing_to_put_back());
+    let advice = if no_use.is_some() {
+        format!(
+            "saqta undo {id} --force in your own terminal undoes the command's other changes and keeps every version."
+        )
+    } else {
+        format!("Restore them with saqta undo {id} in your own terminal.")
+    };
     let _ = std::fs::write(
         j.folder.join("rules-error"),
         format!(
-            "automatic restore did not start: {reason}. Not put back: {}. Restore them with saqta undo {id} in your own terminal.",
+            "automatic restore did not start: {reason}. Not put back: {}. {advice}",
             all.join(", ")
         ),
     );
@@ -720,10 +733,16 @@ fn failed_before(
     let count = names.len();
     let noun = if count == 1 { "file" } else { "files" };
     hold::failed_notice(&j.home, id, false, detached);
+    let last = match no_use {
+        Some(why) => format!("Nothing was restored: {}.", why.words()),
+        None => format!(
+            "Nothing was restored. The user can restore them with saqta undo {id} in their own terminal."
+        ),
+    };
     (
         capture.tripped(),
         format!(
-            "[saqta {id}] Saqta could not put back {count} {noun} this command discarded:\n  {}\n  Nothing was restored. The user can restore them with saqta undo {id} in their own terminal. Details: saqta show {id}\n",
+            "[saqta {id}] Saqta could not put back {count} {noun} this command discarded:\n  {}\n  {last} Details: saqta show {id}\n",
             crate::rules::listed(names, &project)
         ),
     )

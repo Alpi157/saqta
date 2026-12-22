@@ -14,10 +14,59 @@ pub(crate) enum Kept {
     /// Changed through a name outside the store, or in a way Saqta can't
     /// explain (decision 0047).
     Changed,
+    /// A database that had content and is empty now: the program that has
+    /// it open emptied it. SQLite does that when it finds the journal of the
+    /// command's new database at the name of the old one's and rolls it
+    /// back into the file it has open. What stands in the store is then not
+    /// what would stand at its name without the command, so it never goes
+    /// back as if it were whole.
+    Emptied,
+    /// The same, with a file that is shorter now but not empty: SQLite cut
+    /// it to the size the new database had and wrote that one's pages.
+    Shrunk,
+}
+
+impl Kept {
+    /// What plain undo says when it refuses over this kept version of
+    /// `path`, and what `--force` does about it.
+    pub(crate) fn refusal(self, path: &str, id: u64) -> String {
+        let (what, kept) = match self {
+            Self::Emptied => (
+                "the program that had it open emptied it since the command",
+                "the emptied file",
+            ),
+            Self::Shrunk => (
+                "the program that had it open cut it short since the command",
+                "the shortened file",
+            ),
+            _ => (
+                "its kept copy changed since the command",
+                "the changed copy",
+            ),
+        };
+        format!(
+            "pre-image changed for {path}: {what}; kept both versions. Run `saqta undo {id} --force` to undo the rest; {kept} goes to the recovery folder"
+        )
+    }
+
+    /// What `undo --force` says when it leaves `path` as it is.
+    pub(crate) fn left(self, path: &str) -> String {
+        match self {
+            Self::Emptied => format!(
+                "{path}: not put back: the program that had it open emptied its kept file; a copy of it goes to the recovery folder"
+            ),
+            Self::Shrunk => format!(
+                "{path}: not put back: the program that had it open cut its kept file short; a copy of it goes to the recovery folder"
+            ),
+            _ => format!(
+                "{path}: left as it is: its kept copy changed since; a copy of it goes to the recovery folder"
+            ),
+        }
+    }
 }
 
 /// The kept version of `e` in `qpath`, or None when it is gone. `effects`
-/// are the other effects of its command.
+/// are the effects of its command.
 pub(crate) fn now(qpath: &Path, e: &Effect, effects: &[Effect]) -> io::Result<Option<Kept>> {
     let Some(saved) = stat(&qpath.join(&e.quarantine))? else {
         return Ok(None);
@@ -39,7 +88,17 @@ pub(crate) fn now(qpath: &Path, e: &Effect, effects: &[Effect]) -> io::Result<Op
         && saved.st_mode == expected.mode
         && saved.st_mode & libc::S_IFMT == libc::S_IFREG
         && journal::state(&qpath.join(&e.quarantine))?.is_some_and(|now| now.same_inode(expected));
-    if !the_file || journal_went_too(e, effects) || named_outside(qpath, &saved)? {
+    if !the_file || named_outside(qpath, &saved)? {
+        return Ok(Some(Kept::Changed));
+    }
+    if saved.st_size < expected.size && database(e, effects) {
+        return Ok(Some(if saved.st_size == 0 {
+            Kept::Emptied
+        } else {
+            Kept::Shrunk
+        }));
+    }
+    if journal_went_too(e, effects) {
         return Ok(Some(Kept::Changed));
     }
     Ok(Some(Kept::Live))
@@ -73,6 +132,18 @@ fn companions(e: &Effect) -> Option<(PathBuf, [String; 3])> {
     let path = journal::path(&e.path).ok()?;
     let [_, wal, shm, journal] = crate::database::members(&path);
     Some((path, [wal, shm, journal].map(|p| journal::display(&p))))
+}
+
+/// Whether `e` names a database: by its name, or because the command
+/// touched a file that SQLite keeps beside it. The kept file can't say so
+/// any more once it is empty.
+fn database(e: &Effect, effects: &[Effect]) -> bool {
+    companions(e).is_some_and(|(path, beside)| {
+        crate::database::named_like_one(&path)
+            || effects
+                .iter()
+                .any(|other| beside.contains(&other.path) || beside.contains(&other.path2))
+    })
 }
 
 /// Whether a journal with content stood beside the database `e` names

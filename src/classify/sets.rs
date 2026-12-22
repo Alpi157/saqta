@@ -36,6 +36,10 @@ pub enum Skip {
     Kept,
     /// Saqta could not read what the command left at the path.
     Unknown,
+    /// A database that the program that had it open emptied since.
+    Emptied,
+    /// A database that the program that had it open cut short since.
+    Shrunk,
 }
 
 impl Skip {
@@ -45,7 +49,15 @@ impl Skip {
             Self::Changed => "changed after the command",
             Self::Kept => "the kept version changed since the command",
             Self::Unknown => "the state after the command is unknown",
+            Self::Emptied => "the program that had it open emptied it",
+            Self::Shrunk => "the program that had it open cut it short",
         }
+    }
+
+    /// Whether Saqta's kept version itself is no use any more. Then no
+    /// command puts the old version back at the path.
+    pub fn nothing_to_put_back(self) -> bool {
+        matches!(self, Self::Emptied | Self::Shrunk)
     }
 }
 

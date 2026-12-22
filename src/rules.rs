@@ -799,8 +799,15 @@ pub fn left_out(id: u64, skipped: &BTreeMap<PathBuf, Skipped>, project: &Path) -
     } else {
         ""
     };
+    let advice = if reasons.iter().any(|why| why.nothing_to_put_back()) {
+        format!("The user can run saqta undo {id} --force for the rest: it keeps every version.")
+    } else {
+        format!(
+            "The user can run saqta undo {id} --force: it puts the old versions back too and keeps every newer one."
+        )
+    };
     format!(
-        " Not put back: {}: {why}{tied}. The user can run saqta undo {id} --force: it puts the old versions back too and keeps every newer one. Details: saqta show {id}.",
+        " Not put back: {}: {why}{tied}. {advice} Details: saqta show {id}.",
         listed(&names, project)
     )
 }
@@ -822,8 +829,13 @@ pub fn left_out_details(id: u64, skipped: &BTreeMap<PathBuf, Skipped>) -> String
             )
         })
         .collect();
+    let advice = if skipped.values().any(|path| path.why.nothing_to_put_back()) {
+        "to undo the command's other changes; it keeps every version, and it leaves alone a path whose kept version is no use"
+    } else {
+        "to put the old versions back too; it keeps every newer version"
+    };
     format!(
-        "the automatic restore left {} path(s) as they are: {}. Run saqta undo {id} --force in your own terminal to put the old versions back too; it keeps every newer version.",
+        "the automatic restore left {} path(s) as they are: {}. Run saqta undo {id} --force in your own terminal {advice}.",
         paths.len(),
         paths.join(", ")
     )

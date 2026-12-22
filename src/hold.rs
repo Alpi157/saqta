@@ -370,7 +370,7 @@ fn snapshot_plan(
         if restore::current_secure(root, &path)? != *expected {
             return Err(restore::Changed {
                 names: vec![name.clone()],
-                kept: false,
+                kept: None,
             }
             .into());
         }
@@ -562,8 +562,9 @@ pub enum Outcome {
     /// Another program has every database open that a rule named. Nothing
     /// was put back, and there is no hold (decision 0065).
     Nothing,
-    /// It stopped before changing any file and left no hold.
-    FailedBefore(String),
+    /// It stopped before changing any file and left no hold. The second
+    /// part is set when no path was left to put back: why the first stays.
+    FailedBefore(String, Option<Skip>),
     /// It stopped after changing files. The hold is pending, and
     /// `saqta undo N --resume` finishes it.
     FailedPartway(String),
@@ -615,16 +616,15 @@ pub fn start(
             match e.downcast_ref::<restore::Changed>() {
                 Some(paths) if replans < REPLANS => {
                     replans += 1;
-                    let why = if paths.kept {
-                        Skip::Kept
-                    } else {
-                        Skip::Changed
-                    };
+                    let why = paths.kept.map_or(Skip::Changed, leave::unfit);
                     for name in &paths.names {
                         changed.entry(name.clone()).or_insert(why);
                     }
                 }
-                _ => return Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
+                _ => {
+                    let why = e.downcast_ref::<NothingLeft>().map(|nothing| nothing.why);
+                    return Ok(discard(&j.home, j.meta.id, format!("{e:#}"), why));
+                }
             }
         }
         if directory(&j.home, j.meta.id).exists()
@@ -772,12 +772,12 @@ fn open_late_for_test() {
 
 /// A restore that changed no file leaves no hold: the command ends as an
 /// ordinary one, and its undo puts the files back.
-fn discard(home: &Path, id: u64, reason: String) -> Outcome {
+fn discard(home: &Path, id: u64, reason: String, why: Option<Skip>) -> Outcome {
     if !directory(home, id).exists() {
-        return Outcome::FailedBefore(reason);
+        return Outcome::FailedBefore(reason, why);
     }
     match crate::gc::remove_hold(home, id) {
-        Ok(()) => Outcome::FailedBefore(reason),
+        Ok(()) => Outcome::FailedBefore(reason, why),
         // The plan stays, unapplied: `saqta undo N --resume` applies it.
         Err(e) => Outcome::FailedPartway(format!(
             "{reason}; the unapplied plan could not be removed ({e})"
@@ -812,6 +812,20 @@ fn race_for_test(home: &Path, id: u64, replans: usize) {
             .and_then(|mut f| std::io::Write::write_all(&mut f, b"newer\n"));
     }
 }
+
+/// No path is left that a hold could put back.
+#[derive(Debug)]
+struct NothingLeft {
+    reason: String,
+    /// Why the first path stays as it is.
+    why: Skip,
+}
+impl std::fmt::Display for NothingLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::error::Error for NothingLeft {}
 
 /// A durable plan, and what it leaves out.
 #[derive(Default)]
@@ -885,7 +899,11 @@ fn prepare(
         .collect();
     if !roots.is_empty() && (held.is_empty() || ruled.is_empty()) {
         // Nothing is left to put back.
-        bail!("{}", leave::reason(&roots, &observed));
+        return Err(NothingLeft {
+            reason: leave::reason(&roots, &observed),
+            why: roots.values().next().copied().unwrap_or(Skip::Changed),
+        }
+        .into());
     }
     let also: BTreeSet<String> = names(record, &by_file.intersection(&held).copied().collect())
         .difference(&ruled)
