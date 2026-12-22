@@ -96,6 +96,7 @@ impl Sandbox {
             "SAQTA_TEST_OUTSIDE_DONE",
             "SAQTA_TEST_LINK_PAUSE",
             "SAQTA_TEST_LINK_PAUSE_DIR",
+            "SAQTA_TEST_LINK_GONE",
             "SAQTA_TEST_ABORT_BEFORE_SIZES",
             "SAQTA_TEST_BOOT_ID",
             "SAQTA_TEST_HIDE_SYSTEM_GIT",

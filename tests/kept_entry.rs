@@ -183,6 +183,35 @@ fn a_rename_between_the_look_and_the_link_of_a_delete() {
     record_is_whole(&s);
 }
 
+/// The rename can also take the old file's last name while the link is
+/// being made. The link then fails as if there were no file, although the
+/// name holds the new one. Capture links again, and gets the new file.
+/// Before, the delete went on with nothing kept.
+#[cfg(debug_assertions)]
+#[test]
+fn a_rename_during_the_link_of_a_delete() {
+    let (s, p) = fixture("kept-entry-race-gone", true);
+    data(&p);
+    let mut c = agent(&s, &p, "rm -rf data");
+    c.env("SAQTA_TEST_LINK_GONE", "1");
+    let renamed = rename_in_the_pause(&mut c, &s, &p.join("data/state.json"));
+    let o = run(c);
+    renamed.join().unwrap();
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        err(&o).starts_with("[saqta 1] Restored 21 untracked user files"),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains("could not be protected"), "{}", err(&o));
+    others_are_back(&p);
+    assert_eq!(
+        fs::read_to_string(p.join("data/state.json")).unwrap(),
+        "newer state\n"
+    );
+    record_is_whole(&s);
+}
+
 /// The same race for a rename over a file: the agent moves a file of its
 /// own over `data/state.json`.
 #[cfg(debug_assertions)]

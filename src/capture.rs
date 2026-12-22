@@ -116,26 +116,32 @@ fn canonical_target(path: &Path) -> PathBuf {
 /// to it, so that a test can rename another file over the name in between.
 /// `SAQTA_TEST_LINK_PAUSE` is the path, `SAQTA_TEST_LINK_PAUSE_DIR` a folder:
 /// capture makes `paused` in it and waits for `go`, ten seconds at most.
+/// With `SAQTA_TEST_LINK_GONE=1` the first link then fails as the kernel
+/// makes it fail when the rename takes the file's last name during the
+/// call. Says whether it must.
 #[cfg(debug_assertions)]
-fn pause_before_link_for_test(path: &Path) {
+fn pause_before_link_for_test(path: &Path) -> bool {
     let (Some(wanted), Some(control)) = (
         std::env::var_os("SAQTA_TEST_LINK_PAUSE"),
         std::env::var_os("SAQTA_TEST_LINK_PAUSE_DIR"),
     ) else {
-        return;
+        return false;
     };
     if path.as_os_str() != wanted {
-        return;
+        return false;
     }
     let control = PathBuf::from(control);
     if fs::write(control.join("paused"), "").is_err() {
-        return;
+        return false;
     }
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !control.join("go").exists() && std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    std::env::var_os("SAQTA_TEST_LINK_GONE").is_some_and(|value| value == "1")
 }
+/// How often capture tries to link a name whose file keeps being replaced.
+const LINK_TRIES: usize = 4;
 pub struct Resolved {
     pub parent: Rc<OwnedFd>,
     pub name: CString,
@@ -1353,8 +1359,31 @@ impl Capture {
         let q = format!("{}-{}", self.journal.next_seq(), journal::now());
         let name = CString::new(q.as_bytes()).map_err(io::Error::other)?;
         #[cfg(debug_assertions)]
-        pause_before_link_for_test(&p.path);
-        match sys::link_at(p.parent.as_raw_fd(), &p.name, self.qfd.as_raw_fd(), &name) {
+        let mut gone = pause_before_link_for_test(&p.path);
+        #[cfg(not(debug_assertions))]
+        let mut gone = false;
+        let mut tries = 0;
+        let linked = loop {
+            let result = if std::mem::take(&mut gone) {
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            } else {
+                sys::link_at(p.parent.as_raw_fd(), &p.name, self.qfd.as_raw_fd(), &name)
+            };
+            tries += 1;
+            // The link fails like this when a rename over the name takes the
+            // file's last name during the call. The name then holds another
+            // file, which the call is about to remove: link that one.
+            let replaced = matches!(&result, Err(e) if e.raw_os_error() == Some(libc::ENOENT))
+                && tries < LINK_TRIES
+                && matches!(
+                    sys::stat_capture_at(p.parent.as_raw_fd(), &p.name),
+                    Ok((Some(_), ..))
+                );
+            if !replaced {
+                break result;
+            }
+        };
+        match linked {
             Ok(()) => {
                 let held = self.held_by(p, &name)?;
                 let p = held.as_ref().unwrap_or(p);
