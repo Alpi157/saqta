@@ -649,19 +649,24 @@ fn held(
     let policy = capture.policy.as_ref()?;
     let rule = decision.rule()?;
     let (left, why) = not_whole(decision);
+    // The hold is open for the other files. `saqta show` says what it left
+    // out and why.
+    let mut details = Vec::new();
     if !left.is_empty() {
-        // The hold is open for the other files. `saqta show` says what it
-        // left out and why.
         let all: Vec<String> = left.iter().map(|p| crate::journal::display(p)).collect();
-        let _ = std::fs::write(
-            j.folder.join("rules-error"),
-            format!(
-                "the automatic restore left a database as the command left it: {why}. Not put back: {}. Restore them with saqta undo {id} in your own terminal.",
-                all.join(", ")
-            ),
-        );
+        details.push(format!(
+            "the automatic restore left a database as the command left it: {why}. Not put back: {}. Restore them with saqta undo {id} in your own terminal.",
+            all.join(", ")
+        ));
     }
-    beyond.left = crate::rules::left_as_it_is(id, &decision.left, &policy.project);
+    if !decision.skipped.is_empty() {
+        details.push(crate::rules::left_out_details(id, &decision.skipped));
+    }
+    if !details.is_empty() {
+        let _ = std::fs::write(j.folder.join("rules-error"), details.join(" Also: "));
+    }
+    beyond.left = crate::rules::left_as_it_is(id, &decision.left, &policy.project)
+        + &crate::rules::left_out(id, &decision.skipped, &policy.project);
     let mut message = rule.message(
         id,
         &decision.names(),

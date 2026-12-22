@@ -27,6 +27,38 @@ pub enum Why {
     Incomplete(String),
 }
 
+/// Why an automatic restore leaves a path as it is (decision 0066).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Skip {
+    /// Something else changed the path after the command.
+    Changed,
+    /// The kept version changed since, through a name outside the store.
+    Kept,
+    /// Saqta could not read what the command left at the path.
+    Unknown,
+}
+
+impl Skip {
+    /// The reason in a few words, after the names of the paths.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Changed => "changed after the command",
+            Self::Kept => "the kept version changed since the command",
+            Self::Unknown => "the state after the command is unknown",
+        }
+    }
+}
+
+/// A path that an automatic restore left as it is (decision 0066).
+#[derive(Clone, Copy, Debug)]
+pub struct Skipped {
+    pub why: Skip,
+    /// A rule named the path.
+    pub named: bool,
+    /// The reason is another path's, which this one belongs to.
+    pub tied: bool,
+}
+
 /// A file was at `path` before the command, or one is there now.
 fn file(path: &Path, changes: &[Change<'_>], ends: &Ends<'_>) -> bool {
     changes.iter().any(|c| c.path == path)

@@ -844,7 +844,7 @@ fn write_once(file: &File, bytes: &[u8]) -> io::Result<()> {
         });
     }
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Record {
     pub meta: Meta,
     pub status: String,

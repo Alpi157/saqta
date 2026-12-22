@@ -1,6 +1,247 @@
-//! The files of a database that a restore would have to change (decision
-//! 0065).
+//! The paths an automatic restore leaves as they are, so that one of them
+//! never costs the others (decision 0066), and the files of a database that
+//! a restore would have to change (decision 0065).
 use super::*;
+use crate::{journal::PostStates, restore::kept};
+
+/// What a restore can't put back safely among the effects it selected.
+#[derive(Default)]
+pub(super) struct Found {
+    /// The paths, each with the reason.
+    pub(super) roots: BTreeMap<String, Skip>,
+    /// The command removed a folder, and one is there again. Nothing needs
+    /// to be done for it, and it is no reason to leave out what was in it.
+    pub(super) made_again: BTreeSet<u64>,
+}
+
+/// Compare what the selected `effects` need with the disk: the state the
+/// command left at each name, and each kept version.
+pub(super) fn troubles(
+    record: &Record,
+    quarantine: &Path,
+    effects: &BTreeSet<u64>,
+    posts: &Posts,
+    observed: &PostStates,
+) -> Result<Found> {
+    let mut found = Found::default();
+    let selected = || record.effects.iter().filter(|e| effects.contains(&e.seq));
+    for (name, state) in posts {
+        if observed.unknown.contains_key(name) {
+            // What the command left here is unknown, so the hold can't tell
+            // the command's result from a later change (decision 0050).
+            found.roots.insert(name.clone(), Skip::Unknown);
+        } else if let Some(left) = observed.known.get(name)
+            && left != state
+        {
+            let naming: Vec<&Effect> = selected()
+                .filter(|e| e.path == *name || e.path2 == *name)
+                .collect();
+            let again = left.is_none()
+                && state.as_ref().is_some_and(State::directory)
+                && naming.iter().all(|e| e.op == "rmdir");
+            if again {
+                found.made_again.extend(naming.iter().map(|e| e.seq));
+            } else {
+                found.roots.insert(name.clone(), Skip::Changed);
+            }
+        }
+    }
+    for e in selected().filter(|e| !e.quarantine.is_empty() && e.op != "expired") {
+        // A kept version that is gone stops the restore as a whole, as before.
+        if kept::now(quarantine, e, &record.effects)? == Some(kept::Kept::Changed) {
+            found.roots.entry(e.path.clone()).or_insert(Skip::Kept);
+        }
+    }
+    Ok(found)
+}
+
+/// Why nothing is left to put back: the first of the `roots`, in the words
+/// that a restore that could not start has always used.
+pub(super) fn reason(roots: &BTreeMap<String, Skip>, observed: &PostStates) -> String {
+    let Some((name, why)) = roots.iter().next() else {
+        return String::new();
+    };
+    match why {
+        Skip::Changed => format!("changed after command: {name}"),
+        Skip::Kept => format!("pre-image changed for {name}; nothing restored"),
+        Skip::Unknown => format!(
+            "post-state unknown for {name}: {}",
+            observed.unknown.get(name).map_or("", String::as_str)
+        ),
+    }
+}
+
+/// The effects that stay unreversed, and every path that stays as it is.
+pub(super) struct Tied {
+    pub(super) effects: BTreeSet<u64>,
+    pub(super) names: BTreeMap<PathBuf, Skip>,
+    /// The paths among `names` that have the reason themselves.
+    pub(super) roots: BTreeSet<PathBuf>,
+}
+
+/// What belongs to the `roots` among the `selected` effects: the effects
+/// that name the same path, the other names of the same file (decision
+/// 0048), the paths that the command's renames and exchanges tie to them,
+/// the other files of the same database, and everything below a folder that
+/// can't be restored. An effect whose reversal would move or remove a folder
+/// with such a path in it stays too: newer content is never moved. `ruled`
+/// are the names of the rules: a file that the command moved is named by
+/// its first name (decision 0064), which no effect may name.
+pub(super) fn tied(
+    record: &Record,
+    selected: &BTreeSet<u64>,
+    roots: &BTreeMap<String, Skip>,
+    sets: &BTreeSet<PathBuf>,
+    ruled: &BTreeSet<PathBuf>,
+) -> Result<Tied> {
+    let mut names = BTreeMap::new();
+    for (name, why) in roots {
+        names.insert(journal::path(name)?, *why);
+    }
+    let mut out = BTreeSet::new();
+    let roots: BTreeSet<PathBuf> = names.keys().cloned().collect();
+    if names.is_empty() {
+        return Ok(Tied {
+            effects: out,
+            names,
+            roots,
+        });
+    }
+    let effects = record
+        .effects
+        .iter()
+        .filter(|e| selected.contains(&e.seq))
+        .map(|e| {
+            Ok((
+                e,
+                journal::path(&e.path)?,
+                (!e.path2.is_empty())
+                    .then(|| journal::path(&e.path2))
+                    .transpose()?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Folders that don't go back: nothing below them can.
+    let mut folders: BTreeSet<PathBuf> = BTreeSet::new();
+    // The files that stay as they are, by identity.
+    let mut files: Vec<(State, Skip)> = Vec::new();
+    loop {
+        let size = (out.len(), names.len());
+        for base in sets {
+            let members = database::members(base);
+            if let Some(why) = members.iter().find_map(|m| names.get(m).copied()) {
+                for member in members {
+                    names.entry(member).or_insert(why);
+                }
+            }
+        }
+        for name in ruled {
+            let folder = name.ancestors().skip(1).find(|a| folders.contains(*a));
+            if let Some(why) = folder.and_then(|a| names.get(a).copied()) {
+                names.entry(name.clone()).or_insert(why);
+            }
+        }
+        for (e, first, second) in &effects {
+            if out.contains(&e.seq) {
+                continue;
+            }
+            let own = || [Some(first), second.as_ref()].into_iter().flatten();
+            let by_name = own().find_map(|p| {
+                let below = || {
+                    p.ancestors()
+                        .skip(1)
+                        .find(|a| folders.contains(*a))
+                        .and_then(|a| names.get(a).copied())
+                };
+                let inside = || {
+                    names
+                        .range::<PathBuf, _>(p..)
+                        .find(|(name, _)| *name != p)
+                        .filter(|(name, _)| e.op != "rmdir" && name.starts_with(p))
+                        .map(|(_, why)| *why)
+                };
+                names.get(p).copied().or_else(below).or_else(inside)
+            });
+            let by_file = || {
+                [e.note.before.as_ref(), e.note.before2.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|state| {
+                        files
+                            .iter()
+                            .find(|(file, _)| file.same_inode(state))
+                            .map(|(_, why)| *why)
+                    })
+            };
+            let Some(why) = by_name.or_else(by_file) else {
+                continue;
+            };
+            out.insert(e.seq);
+            let folder = [e.note.before.as_ref(), e.note.before2.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(State::directory);
+            for p in own() {
+                names.entry(p.clone()).or_insert(why);
+                if e.op == "rmdir" || (folder && matches!(e.op.as_str(), "rename" | "exchange")) {
+                    folders.insert(p.clone());
+                }
+            }
+            for (p, state) in [
+                (Some(first), e.note.before.as_ref()),
+                (second.as_ref(), e.note.before2.as_ref()),
+            ] {
+                match (p, state) {
+                    (Some(p), Some(state)) if state.directory() => {
+                        folders.insert(p.clone());
+                    }
+                    (_, Some(state)) => files.push((state.clone(), why)),
+                    _ => {}
+                }
+            }
+        }
+        if size == (out.len(), names.len()) {
+            break;
+        }
+    }
+    Ok(Tied {
+        effects: out,
+        names,
+        roots,
+    })
+}
+
+/// The folders that the command removed, that are there again, and that
+/// have a path in them which stays as it is. Nothing needs to be done for
+/// such a folder, so its effect is no part of the hold. The hold then
+/// neither copies the folder as the agent's version nor looks at what else
+/// is in it.
+pub(super) fn folders_in_place(
+    record: &Record,
+    effects: &BTreeSet<u64>,
+    posts: &Posts,
+    left: &BTreeMap<PathBuf, Skip>,
+) -> Result<BTreeSet<u64>> {
+    let selected = || record.effects.iter().filter(|e| effects.contains(&e.seq));
+    let mut in_place = BTreeSet::new();
+    for e in selected().filter(|e| e.op == "rmdir") {
+        let there = posts
+            .get(&e.path)
+            .is_some_and(|state| state.as_ref().is_some_and(State::directory));
+        let folder = journal::path(&e.path)?;
+        let holds_one = left
+            .range::<PathBuf, _>(&folder..)
+            .find(|(name, _)| **name != folder)
+            .is_some_and(|(name, _)| name.starts_with(&folder));
+        let only_removed = selected()
+            .filter(|other| other.path == e.path || other.path2 == e.path)
+            .all(|other| other.op == "rmdir");
+        if there && holds_one && only_removed {
+            in_place.insert(e.seq);
+        }
+    }
+    Ok(in_place)
+}
 
 /// The files that putting back the database `base` would write into,
 /// replace or remove (decision 0065): what stands now at a name that the

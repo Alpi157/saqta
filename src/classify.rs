@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use index::Index;
 pub use index::Indexes;
 use serde::{Deserialize, Serialize};
-pub use sets::{Left, Why};
+pub use sets::{Left, Skip, Skipped, Why};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
@@ -149,6 +149,9 @@ pub struct Decision {
     /// The databases that a rule named and that stay as the command left
     /// them.
     pub left: Vec<Left>,
+    /// The paths that the hold left as they are, because it could not put
+    /// them back safely or they belong to such a path (decision 0066).
+    pub skipped: BTreeMap<PathBuf, Skipped>,
 }
 
 impl Decision {
@@ -175,6 +178,33 @@ impl Decision {
             names,
             why,
         });
+    }
+
+    /// Take `paths` out of the hold: they stay as they are, each for its
+    /// reason (decision 0066). The `roots` have the reason themselves, and
+    /// the others belong to one of them. No rule names the paths any more,
+    /// and a database with a file among them is no set of the hold. R1
+    /// stopped the command, so its group stays, even empty.
+    pub fn skip(&mut self, paths: &BTreeMap<PathBuf, Skip>, roots: &BTreeSet<PathBuf>) {
+        let named = self.names();
+        for group in self.groups.values_mut() {
+            group.retain(|name| !paths.contains_key(name));
+        }
+        self.groups
+            .retain(|rule, names| *rule == Rule::R1 || !names.is_empty());
+        self.sets.retain(|base| {
+            !database::members(base)
+                .iter()
+                .any(|member| paths.contains_key(member))
+        });
+        for (path, why) in paths {
+            let skipped = Skipped {
+                why: *why,
+                named: named.contains(path),
+                tied: !roots.contains(path),
+            };
+            self.skipped.insert(path.clone(), skipped);
+        }
     }
 }
 
@@ -503,6 +533,7 @@ pub fn evaluate(
         unclassified: Vec::new(),
         sets: BTreeSet::new(),
         left: Vec::new(),
+        skipped: BTreeMap::new(),
     };
     for (name, reason, e) in unclassified {
         let skipped = journal::path(&name).map_or(e.note.regenerable, |p| {

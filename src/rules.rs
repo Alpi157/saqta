@@ -1,6 +1,6 @@
 //! Policy, circuit-breaker accounting and bounded agent messages.
 use crate::{
-    classify::{Left, Why},
+    classify::{Left, Skip, Skipped, Why},
     database, journal, paths,
     regenerable::{Rebuilt, Regenerable},
 };
@@ -769,6 +769,63 @@ pub fn left_open(id: u64, left: &[Left], project: &Path) -> String {
     format!(
         " Not put back: {}. Another program has this database open. Once it is closed, the user can run saqta undo {id} to bring the old version back.",
         listed(&open, project)
+    )
+}
+
+/// The paths that a hold left as they are, because it could not put them
+/// back safely (decision 0066), in a sentence that starts with a space.
+/// Empty when there are none. The files that a rule named are listed, and
+/// the paths that have the reason themselves.
+pub fn left_out(id: u64, skipped: &BTreeMap<PathBuf, Skipped>, project: &Path) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    let names: BTreeSet<PathBuf> = skipped
+        .iter()
+        .filter(|(_, path)| path.named || !path.tied)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let reasons: BTreeSet<Skip> = skipped
+        .values()
+        .filter(|path| !path.tied)
+        .map(|path| path.why)
+        .collect();
+    let why = match reasons.first() {
+        Some(why) if reasons.len() == 1 => why.words(),
+        _ => "not as the command left them",
+    };
+    let tied = if names.iter().any(|name| skipped[name].tied) {
+        ", or tied to such a path"
+    } else {
+        ""
+    };
+    format!(
+        " Not put back: {}: {why}{tied}. The user can run saqta undo {id} --force: it puts the old versions back too and keeps every newer one. Details: saqta show {id}.",
+        listed(&names, project)
+    )
+}
+
+/// The same for `saqta show`: every path with its reason.
+pub fn left_out_details(id: u64, skipped: &BTreeMap<PathBuf, Skipped>) -> String {
+    let paths: Vec<String> = skipped
+        .iter()
+        .map(|(name, path)| {
+            let tied = if path.tied {
+                "tied to a path where "
+            } else {
+                ""
+            };
+            format!(
+                "{} ({tied}{})",
+                crate::journal::display(name),
+                path.why.words()
+            )
+        })
+        .collect();
+    format!(
+        "the automatic restore left {} path(s) as they are: {}. Run saqta undo {id} --force in your own terminal to put the old versions back too; it keeps every newer version.",
+        paths.len(),
+        paths.join(", ")
     )
 }
 
