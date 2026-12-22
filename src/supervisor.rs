@@ -587,17 +587,22 @@ fn evaluate(
         crate::journal::json_write(&j.folder.join("defer-rules"), &true)?;
         return Ok(None);
     }
-    if decision.valuable != 0 && !detached {
-        let count = decision.valuable;
-        return Ok(Some((
-            false,
-            format!(
-                "[saqta {id}] kept the {} (undo: saqta undo {id})\n",
-                old_versions(count)
-            ),
-        )));
+    if detached {
+        return Ok(None);
     }
-    Ok(None)
+    let notice = match (decision.valuable, decision.not_kept) {
+        (0, 0) => return Ok(None),
+        (kept, 0) => format!("kept the {} (undo: saqta undo {id})", old_versions(kept)),
+        (0, lost) => format!(
+            "could not keep the {} (see saqta show {id})",
+            old_versions(lost)
+        ),
+        (kept, lost) => format!(
+            "kept the {}, but not of {lost} (see saqta show {id}; undo: saqta undo {id})",
+            old_versions(kept)
+        ),
+    };
+    Ok(Some((false, format!("[saqta {id}] {notice}\n"))))
 }
 
 /// "old version of 1 file", "old versions of 2 files".

@@ -340,6 +340,8 @@ pub struct Capture {
     checked_git_batch: bool,
     git_locks: BTreeMap<PathBuf, (u64, State)>,
     last_rule_candidate: u64,
+    /// The last file Saqta saw but whose version it couldn't keep.
+    last_gap: u64,
     cache_roots: BTreeSet<PathBuf>,
     max_copy: u64,
     vm_unavailable: bool,
@@ -384,6 +386,7 @@ impl Capture {
             checked_git_batch: false,
             git_locks: BTreeMap::new(),
             last_rule_candidate: 0,
+            last_gap: 0,
             cache_roots: BTreeSet::new(),
             max_copy,
             vm_unavailable: std::env::var_os("SAQTA_FORCE_PROC_MEM").is_some_and(|s| s == "1"),
@@ -421,7 +424,7 @@ impl Capture {
         }
     }
     pub fn needs_rule_evaluation(&self, after: u64) -> bool {
-        self.last_rule_candidate > after || self.tripped()
+        self.last_rule_candidate.max(self.last_gap) > after || self.tripped()
     }
 
     pub fn tripped(&self) -> bool {
@@ -706,8 +709,10 @@ impl Capture {
                 .flatten();
                 let mut effect = self.effect(n, "not protected", p, p2, call.flags);
                 effect.note.message = error.to_string();
+                self.note_origin(&mut effect);
                 match self.journal.append(effect) {
                     Ok(seq) => {
+                        self.last_gap = seq;
                         if let Some(watch) = watch {
                             self.unresolved
                                 .insert(n.pid, (Attempt::Recorded(seq), watch));
@@ -886,6 +891,23 @@ impl Capture {
                 ..Detail::default()
             },
         }
+    }
+    /// Note whether tools rebuild the file this effect replaces, and whether
+    /// this command created it. Earlier commands of the session are checked
+    /// at assessment (classify::ownership).
+    fn note_origin(&self, e: &mut Effect) {
+        let Some(policy) = &self.policy else { return };
+        let (name, before) = e.replaced();
+        let Ok(path) = journal::path(name) else {
+            return;
+        };
+        let regenerable =
+            self.cache_roots.iter().any(|p| path.starts_with(p)) || policy.regenerable(&path);
+        let agent_created = !regenerable
+            && self.created.contains(path.as_os_str())
+            && !before.is_some_and(|st| self.original_links.contains_key(&(st.dev, st.ino)));
+        e.note.regenerable = regenerable;
+        e.note.agent_created = agent_created;
     }
     fn append_failure(&mut self, effect: Effect) -> Option<u64> {
         match self.journal.append(effect) {
@@ -1096,19 +1118,10 @@ impl Capture {
                 {
                     self.cache_roots.insert(parent.to_owned());
                 }
-                e.note.regenerable = self.cache_roots.iter().any(|p| path.starts_with(p))
-                    || policy.regenerable(&path);
+                self.note_origin(e);
                 if e.note.regenerable {
                     continue;
                 }
-                // Created earlier in this command. Earlier commands of the
-                // session are checked at assessment (classify::ownership).
-                e.note.agent_created = self.created.contains(path.as_os_str())
-                    && !e
-                        .note
-                        .before
-                        .as_ref()
-                        .is_some_and(|st| self.original_links.contains_key(&(st.dev, st.ino)));
                 let database = classify::git_database(&path);
                 if database {
                     e.note.git = git::process(n.pid);
@@ -1175,7 +1188,11 @@ impl Capture {
             c.kind
         };
         let inode_pinned = c.kind == Kind::Delete && effects.iter().any(|e| e.note.pinned);
+        let gap = effects.iter().rposition(|e| e.op == "not protected");
         let seqs = self.journal.append_batch(effects)?;
+        if let Some(seq) = gap.and_then(|i| seqs.get(i)) {
+            self.last_gap = *seq;
+        }
         if let Some(seq) = last_candidate.and_then(|i| seqs.get(i)) {
             self.last_rule_candidate = *seq;
         }

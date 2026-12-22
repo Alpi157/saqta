@@ -129,7 +129,7 @@ fn same_file(a: &State, b: &State) -> bool {
 }
 
 /// The same version of the same file.
-fn same_version(a: &State, b: &State) -> bool {
+pub(super) fn same_version(a: &State, b: &State) -> bool {
     same_file(a, b)
         && a.mode & libc::S_IFMT == b.mode & libc::S_IFMT
         && (a.size, a.mtime, a.mtime_ns) == (b.size, b.mtime, b.mtime_ns)

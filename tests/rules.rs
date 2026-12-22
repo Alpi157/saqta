@@ -2254,3 +2254,211 @@ fn concurrent_commands_of_a_session_all_reach_its_list() {
     }
     silent(agent(&s, &p, "a", "rm n*.md"));
 }
+
+// ------------------------------------------- versions Saqta couldn't keep
+
+/// Overwrites 7 bytes of each file in place, without truncating it.
+const OVERWRITE: &str =
+    "import sys\nfor name in sys.argv[1:]:\n    with open(name, 'r+b') as f: f.write(b'changed')\n";
+
+/// `saqta exec` with room for copies of at most 100 bytes.
+fn small_copies(s: &Sandbox, p: &Path, args: &[&str], code: &str) -> Output {
+    let mut c = s.exec(args);
+    c.args(["-c", code])
+        .current_dir(p)
+        .env("SAQTA_MAX_COPY", "100")
+        .env("OVERWRITE", OVERWRITE);
+    run(c)
+}
+
+fn big(p: &Path, name: &str) {
+    let path = p.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "x".repeat(1000)).unwrap();
+}
+
+#[test]
+fn a_version_saqta_could_not_keep_is_said() {
+    let (s, p) = fixture("gap-notice");
+    if !python(&s) {
+        return;
+    }
+    repo(&s, &p);
+    for name in ["big", "other", "third"] {
+        big(&p, name);
+    }
+    // Twice over the same file: still one file. The exit status is the
+    // command's own.
+    let o = small_copies(
+        &s,
+        &p,
+        &[],
+        "python3 -c \"$OVERWRITE\" big big; python3 -c \"$OVERWRITE\" big; exit 3",
+    );
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(
+        err(&o),
+        "[saqta 1] could not keep the old version of 1 file (see saqta show 1)\n"
+    );
+    let show = show_text(&s, 1);
+    assert!(show.contains("not protected"), "{show}");
+    assert!(show.contains("too large"), "{show}");
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" big other third");
+    assert_success(&o);
+    assert_eq!(
+        err(&o),
+        "[saqta 2] could not keep the old versions of 3 files (see saqta show 2)\n"
+    );
+}
+
+#[test]
+fn kept_and_missing_versions_share_one_line() {
+    let (s, p) = fixture("gap-combined");
+    if !python(&s) {
+        return;
+    }
+    repo(&s, &p);
+    big(&p, "big");
+    fs::write(p.join("a"), "small a\n").unwrap();
+    fs::write(p.join("b"), "small b\n").unwrap();
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" a big b");
+    assert_success(&o);
+    assert_eq!(
+        err(&o),
+        "[saqta 1] kept the old versions of 2 files, but not of 1 (see saqta show 1; undo: saqta undo 1)\n"
+    );
+    big(&p, "big");
+    // A file whose first version is lost isn't also counted as kept when
+    // the command then deletes it.
+    let o = small_copies(
+        &s,
+        &p,
+        &[],
+        "echo new > a; python3 -c \"$OVERWRITE\" big; rm big",
+    );
+    assert_success(&o);
+    assert_eq!(
+        err(&o),
+        "[saqta 2] kept the old version of 1 file, but not of 1 (see saqta show 2; undo: saqta undo 2)\n"
+    );
+}
+
+#[test]
+fn a_missing_version_nobody_needs_is_not_said() {
+    let (s, p) = fixture("gap-silent");
+    if !python(&s) {
+        return;
+    }
+    repo(&s, &p);
+    fs::write(p.join(".gitignore"), ".env\n*.db\n*.out\n").unwrap();
+    big(&p, "tracked");
+    git(&s, &p, &["add", "."]);
+    git(&s, &p, &["commit", "-qm", "big"]);
+    for name in ["node_modules/pkg/index.js", "run.out", "unwritten"] {
+        big(&p, name);
+    }
+    let gaps = |id: u64| {
+        shown(&s, id)["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["op"] == "not protected")
+            .count()
+    };
+    // Rebuilt by tools, still in Git, ignored, and opened but not written.
+    for (id, code) in [
+        (1, "python3 -c \"$OVERWRITE\" node_modules/pkg/index.js"),
+        (2, "python3 -c \"$OVERWRITE\" tracked"),
+        (3, "python3 -c \"$OVERWRITE\" run.out"),
+        (4, "python3 -c \"open('unwritten', 'r+b').close()\""),
+    ] {
+        silent(small_copies(&s, &p, &[], code));
+        assert_eq!(gaps(id), 1, "{code}");
+    }
+    // The tracked file now has an edit Git doesn't have.
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" tracked");
+    assert_eq!(gaps(5), 1);
+    assert_eq!(
+        err(&o),
+        "[saqta 5] could not keep the old version of 1 file (see saqta show 5)\n"
+    );
+    // A precious file is ignored by Git, but not by its owner.
+    big(&p, ".env");
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" .env");
+    assert_eq!(
+        err(&o),
+        "[saqta 6] could not keep the old version of 1 file (see saqta show 6)\n"
+    );
+}
+
+#[test]
+fn a_missing_version_of_the_agents_own_file_is_not_said() {
+    let (s, p) = fixture("gap-agent");
+    if !python(&s) {
+        return;
+    }
+    repo(&s, &p);
+    let make = "python3 -c \"open('made', 'w').write('x' * 1000)\"";
+    silent(small_copies(&s, &p, &["--session", "a"], make));
+    silent(small_copies(
+        &s,
+        &p,
+        &["--session", "a"],
+        "python3 -c \"$OVERWRITE\" made",
+    ));
+    let shown = shown(&s, 2);
+    assert!(
+        shown["effects"].to_string().contains("too large"),
+        "{shown}"
+    );
+    // Another session's agent didn't make it.
+    let o = small_copies(
+        &s,
+        &p,
+        &["--session", "b"],
+        "python3 -c \"$OVERWRITE\" made",
+    );
+    assert_eq!(
+        err(&o),
+        "[saqta 3] could not keep the old version of 1 file (see saqta show 3)\n"
+    );
+}
+
+#[test]
+fn a_background_job_prints_no_notice_about_missing_versions() {
+    let (s, p) = fixture("gap-background");
+    if !python(&s) {
+        return;
+    }
+    big(&p, "big");
+    silent(small_copies(
+        &s,
+        &p,
+        &["--session", "a"],
+        "(sleep .4; python3 -c \"$OVERWRITE\" big) </dev/null >/dev/null 2>&1 &",
+    ));
+    wait_until(Duration::from_secs(10), || {
+        store(&s).join("cmd/1/end").exists() && s.run_markers().is_empty()
+    });
+    assert!(shown(&s, 1)["effects"].to_string().contains("too large"));
+    silent(run(s.exec(&["--session", "a", "true"])));
+}
+
+#[test]
+fn a_hold_keeps_its_own_line_about_missing_versions() {
+    let (s, p) = fixture("gap-hold");
+    if !python(&s) {
+        return;
+    }
+    big(&p, "big");
+    fs::write(p.join(".env"), "human").unwrap();
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" big; rm .env");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        err(&o).ends_with("\n  Some effects could not be protected. See: saqta show 1\n"),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains("could not keep"), "{}", err(&o));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+}

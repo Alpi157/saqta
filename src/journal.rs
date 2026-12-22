@@ -334,6 +334,15 @@ pub struct Effect {
     pub note: Detail,
 }
 impl Effect {
+    /// The path whose entry the call replaces or removes, and what was there.
+    /// A call with two paths replaces the second.
+    pub fn replaced(&self) -> (&str, Option<&State>) {
+        if self.path2.is_empty() {
+            (&self.path, self.note.before.as_ref())
+        } else {
+            (&self.path2, self.note.before2.as_ref())
+        }
+    }
     pub fn line(&self) -> io::Result<String> {
         Ok(format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
