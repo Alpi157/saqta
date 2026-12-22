@@ -341,7 +341,11 @@ for_both_names!(
     case_2_reading_after_a_crash_keeps_the_journal,
     case_3_a_killed_server_leaves_no_companion,
     case_3_undo_after_the_hold,
+    case_3_dismiss_keeps_the_persons_database,
+    case_3_an_interrupted_restore_resumes,
+    case_3_an_interrupted_release_resumes,
     a_closed_database_is_held_after_an_ordinary_insert,
+    a_closed_database_that_was_deleted_or_emptied_is_held,
     case_4_an_insert_beside_a_writing_app_is_left_alone,
     case_4_a_database_that_an_app_writes_is_not_put_back,
     case_5_a_database_that_an_app_has_open_is_not_put_back,
@@ -370,6 +374,55 @@ fn open_hold_listed(s: &Sandbox) -> bool {
     String::from_utf8_lossy(&status.stdout).contains("open hold: 1 ")
 }
 
+/// P5: `saqta dismiss` closes the hold of case 3 and changes no file.
+fn case_3_dismiss_keeps_the_persons_database(name: &str) {
+    let Some((s, p)) = killed_server(name, "database-case-3-dismiss") else {
+        return;
+    };
+    settings(&s, "release_without_terminal = true\n");
+    assert_success(&run(s.saqta(&["dismiss", "1"])));
+    assert!(!open_hold_listed(&s));
+    assert_eq!(companions(&p.join(name)), [""; 0]);
+    the_persons(&p.join(name));
+}
+
+/// P5: a restore that dies after its first step is finished by
+/// `saqta undo N --resume`, for the whole database.
+fn case_3_an_interrupted_restore_resumes(name: &str) {
+    let Some((s, p)) = fixture("database-case-3-resume") else {
+        return;
+    };
+    person(&s, &p, CLOSED_WAL, &[name]);
+    let mut c = agent_command(&s, &p, &format!("python3 -c \"$SERVER\" {name}"));
+    c.env("SAQTA_TEST_ABORT_AFTER", "1");
+    assert_eq!(run(c).status.code(), Some(125));
+    assert_success(&run(s.saqta(&["undo", "1", "--resume"])));
+    assert!(open_hold_listed(&s));
+    assert_eq!(companions(&p.join(name)), [""; 0]);
+    the_persons(&p.join(name));
+}
+
+/// P5: a release that dies after its first step is finished by running it
+/// again, for the agent's whole database.
+fn case_3_an_interrupted_release_resumes(name: &str) {
+    let Some((s, p)) = killed_server(name, "database-case-3-release-resume") else {
+        return;
+    };
+    settings(&s, "release_without_terminal = true\n");
+    let mut release = s.saqta(&["release", "1"]);
+    release.env("SAQTA_TEST_ABORT_AFTER", "1");
+    assert_eq!(run(release).status.code(), Some(86));
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert_eq!(companions(&p.join(name)), ["-wal", "-shm"]);
+    let released = Rows {
+        person: 1000,
+        agent: Some(12_000),
+        app: None,
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), released);
+}
+
 /// P5: a closed database that the agent changed is held as before, also
 /// after an ordinary insert, in either mode.
 fn a_closed_database_is_held_after_an_ordinary_insert(name: &str) {
@@ -381,6 +434,19 @@ fn a_closed_database_is_held_after_an_ordinary_insert(name: &str) {
         let o = agent(&s, &p, &format!("python3 -c \"$INSERT\" {name}"));
         held(&o, "[saqta 1] Restored 1 precious file");
         assert_eq!(companions(&p.join(name)), [""; 0]);
+        the_persons(&p.join(name));
+    }
+}
+
+/// P5: so is one that the agent deleted or emptied.
+fn a_closed_database_that_was_deleted_or_emptied_is_held(name: &str) {
+    for (how, command) in [("deleted", "rm"), ("emptied", ": >")] {
+        let Some((s, p)) = fixture(&format!("database-closed-{how}")) else {
+            return;
+        };
+        person(&s, &p, CLOSED_ROLLBACK, &[name]);
+        let o = agent(&s, &p, &format!("{command} {name}"));
+        held(&o, "[saqta 1] Restored 1 precious file");
         the_persons(&p.join(name));
     }
 }
