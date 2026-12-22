@@ -2,8 +2,10 @@
 mod history;
 mod index;
 mod ownership;
+mod sets;
 use crate::{
     capture::{Moves, Names},
+    database,
     journal::{self, AgentChange, Effect, Record},
     rules::{Breaker, Policy, Rule},
 };
@@ -11,6 +13,7 @@ use anyhow::{Result, bail};
 use index::Index;
 pub use index::Indexes;
 use serde::{Deserialize, Serialize};
+pub use sets::{Left, Why};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
@@ -140,6 +143,12 @@ pub struct Decision {
     /// Changes the rules could not check, with the reason: never held,
     /// counted in the kept notice (decision 0050).
     pub unclassified: Vec<(String, String)>,
+    /// The databases that the named files belong to. A hold puts back every
+    /// file of each, or none (decision 0065).
+    pub sets: BTreeSet<PathBuf>,
+    /// The databases that a rule named and that stay as the command left
+    /// them.
+    pub left: Vec<Left>,
 }
 
 impl Decision {
@@ -148,6 +157,24 @@ impl Decision {
     }
     pub fn names(&self) -> BTreeSet<PathBuf> {
         self.groups.values().flatten().cloned().collect()
+    }
+
+    /// Take the database `base` out of the hold: no rule names a file of it
+    /// any more. R1 stopped the command, so its group stays, even empty.
+    pub fn leave(&mut self, base: &Path, why: Why) {
+        let members = database::members(base);
+        let mut names = BTreeSet::new();
+        for group in self.groups.values_mut() {
+            names.extend(members.iter().filter_map(|member| group.take(member)));
+        }
+        self.groups
+            .retain(|rule, names| *rule == Rule::R1 || !names.is_empty());
+        self.sets.remove(base);
+        self.left.push(Left {
+            base: base.to_owned(),
+            names,
+            why,
+        });
     }
 }
 
@@ -473,6 +500,8 @@ pub fn evaluate(
         interrupted_locks: BTreeSet::new(),
         agent_changes: Vec::new(),
         unclassified: Vec::new(),
+        sets: BTreeSet::new(),
+        left: Vec::new(),
     };
     for (name, reason, e) in unclassified {
         let skipped = journal::path(&name).map_or(e.note.regenerable, |p| {
@@ -531,7 +560,7 @@ pub fn evaluate(
         .map(|c| c.path.clone())
         .collect();
     decision.not_kept = not_kept.len();
-    for c in changes.into_iter().filter(|c| c.kept) {
+    for c in changes.iter().filter(|c| c.kept) {
         let database = git_database(&c.path);
         let candidates = [
             (
@@ -570,12 +599,23 @@ pub fn evaluate(
                 || breaker.counted(&c.path)
                 || rule.is_some()
             {
-                decision.groups.entry(Rule::R1).or_default().insert(c.path);
+                let group = decision.groups.entry(Rule::R1).or_default();
+                group.insert(c.path.clone());
             }
         } else if let Some(rule) = rule {
-            decision.groups.entry(rule).or_default().insert(c.path);
+            let group = decision.groups.entry(rule).or_default();
+            group.insert(c.path.clone());
         } else if c.matters(policy) && !not_kept.contains(&c.path) {
             decision.valuable += 1;
+        }
+    }
+    decision.sets = sets::named(&decision.names(), &changes, &ends, record);
+    // An earlier assessment covered the effects up to `after`, unless R1 puts
+    // back everything.
+    let since = if breaker.is_some() { 0 } else { after };
+    for base in decision.sets.clone() {
+        if let Some(reason) = sets::incomplete(&base, record, &posts, quarantine, since) {
+            decision.leave(&base, Why::Incomplete(reason));
         }
     }
     Ok(decision)

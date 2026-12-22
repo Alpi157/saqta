@@ -1,5 +1,6 @@
 //! Policy, circuit-breaker accounting and bounded agent messages.
 use crate::{
+    classify::{Left, Why},
     database, journal, paths,
     regenerable::{Rebuilt, Regenerable},
 };
@@ -624,6 +625,20 @@ pub enum Rule {
     R6,
 }
 
+/// What a hold's message says beyond the files that a rule named.
+#[derive(Default)]
+pub struct Beyond {
+    /// Other names of held files that the hold put back too (decision 0048).
+    pub also: BTreeSet<String>,
+    /// The other files of held databases. The hold returned them to their
+    /// state before the command: put back, or removed when the command made
+    /// them (decision 0065).
+    pub rest: BTreeSet<String>,
+    /// What stays as the command left it, in sentences that start with a
+    /// space. See `left_as_it_is`.
+    pub left: String,
+}
+
 impl Rule {
     pub fn message(
         self,
@@ -632,7 +647,7 @@ impl Rule {
         project: &Path,
         mixed: bool,
         breaker: &Breaker,
-        also: &BTreeSet<String>,
+        beyond: &Beyond,
     ) -> String {
         let count = names.len();
         let files = if count == 1 { "file" } else { "files" };
@@ -680,6 +695,10 @@ impl Rule {
         }
         if count > 0 {
             listed.insert_str(0, "\n  ");
+            if !beyond.rest.is_empty() {
+                listed.push_str("; to keep each database whole, also put back or removed: ");
+                listed.push_str(&listed_names(&beyond.rest, project));
+            }
         }
         let advice: &str = match self {
             Self::R1 if breaker.mostly_dirty() => "\n  To set changes aside, use: git stash -u",
@@ -709,11 +728,33 @@ impl Rule {
                 "\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay."
             }
         };
-        let also = also_put_back(also, project);
+        let also = also_put_back(&beyond.also, project);
+        let left = &beyond.left;
         format!(
-            "[saqta {id}] {title}{listed}{advice}{ran}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
+            "[saqta {id}] {title}{listed}{advice}{ran}{left}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
+}
+
+/// The databases that a rule named and that stay as the command left them
+/// (decision 0065), in sentences that each start with a space. Empty when
+/// there are none.
+pub fn left_as_it_is(id: u64, left: &[Left], project: &Path) -> String {
+    let named = |incomplete: bool| -> BTreeSet<PathBuf> {
+        left.iter()
+            .filter(|l| matches!(l.why, Why::Incomplete(_)) == incomplete)
+            .map(|l| l.base.clone())
+            .collect()
+    };
+    let mut text = String::new();
+    let incomplete = named(true);
+    if !incomplete.is_empty() {
+        text.push_str(&format!(
+            " Not put back: {}. Saqta can't put back every file of this database, so it left all of them as the command left them (see saqta show {id}).",
+            listed(&incomplete, project)
+        ));
+    }
+    text
 }
 
 /// Up to three names relative to the project, then how many more.
@@ -736,7 +777,13 @@ fn also_put_back(also: &BTreeSet<String>, project: &Path) -> String {
     if also.is_empty() {
         return String::new();
     }
-    let mut listed = also
+    let listed = listed_names(also, project);
+    format!("  Also put back, as other names of the same files: {listed}\n")
+}
+
+/// Up to three recorded names relative to the project, then how many more.
+fn listed_names(names: &BTreeSet<String>, project: &Path) -> String {
+    let mut listed = names
         .iter()
         .take(3)
         .map(|name| {
@@ -745,10 +792,10 @@ fn also_put_back(also: &BTreeSet<String>, project: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    if also.len() > 3 {
-        listed.push_str(&format!(" (+{} more)", also.len() - 3));
+    if names.len() > 3 {
+        listed.push_str(&format!(" (+{} more)", names.len() - 3));
     }
-    format!("  Also put back, as other names of the same files: {listed}\n")
+    listed
 }
 
 fn message_path(path: &Path) -> String {
@@ -773,8 +820,8 @@ fn message_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Breaker, Limit, Policy, Rule, Settings};
-    use std::{collections::BTreeSet, path::Path};
+    use super::{Beyond, Breaker, Limit, Policy, Rule, Settings};
+    use std::path::Path;
 
     #[test]
     fn a_pattern_for_a_database_covers_its_companions() {
@@ -817,7 +864,7 @@ mod tests {
     #[test]
     fn r1_never_announces_an_empty_list() {
         let project = Path::new("/p");
-        let (breaker, also) = (Breaker::default(), BTreeSet::new());
+        let (breaker, also) = (Breaker::default(), Beyond::default());
         let message = |names: &[&str]| {
             let names = names.iter().map(Into::into).collect();
             Rule::R1.message(1, &names, project, false, &breaker, &also)

@@ -1,0 +1,113 @@
+//! Database sets in an assessment (decision 0065): which of the changed
+//! files belong to a database, and which databases a hold couldn't put back
+//! whole.
+use super::{Change, Ends};
+use crate::{
+    database,
+    journal::{self, PostStates, Record},
+};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// A database that a rule named and that stays as the command left it.
+pub struct Left {
+    pub base: PathBuf,
+    /// The files of it that a rule named.
+    pub names: BTreeSet<PathBuf>,
+    pub why: Why,
+}
+
+pub enum Why {
+    /// Saqta can't put back every file of it. The reason, for `saqta show`.
+    Incomplete(String),
+}
+
+/// A file was at `path` before the command, or one is there now.
+fn file(path: &Path, changes: &[Change<'_>], ends: &Ends<'_>) -> bool {
+    changes.iter().any(|c| c.path == path)
+        || ends
+            .state(path)
+            .is_ok_and(|s| s.is_some_and(|s| s.mode & libc::S_IFMT == libc::S_IFREG))
+}
+
+/// The databases that `names` belong to. A companion's name counts beside a
+/// file of the database's name. A file is a database when it has a
+/// companion, starts like one or is named like one.
+pub(super) fn named(
+    names: &BTreeSet<PathBuf>,
+    changes: &[Change<'_>],
+    ends: &Ends<'_>,
+    record: &Record,
+) -> BTreeSet<PathBuf> {
+    let touched = |path: &Path| {
+        let name = journal::display(path);
+        record
+            .effects
+            .iter()
+            .any(|e| e.path == name || e.path2 == name)
+    };
+    let database = |path: &Path| {
+        database::named_like_one(path)
+            || database::members(path)[1..]
+                .iter()
+                .any(|beside| touched(beside) || ends.state(beside).is_ok_and(|s| s.is_some()))
+            || database::starts_like_one(path)
+            || changes
+                .iter()
+                .any(|c| c.kept && c.path == path && database::starts_like_one(&c.retained))
+    };
+    names
+        .iter()
+        .filter_map(|name| match database::base(name) {
+            Some((base, _)) if file(&base, changes, ends) => Some(base),
+            _ => database(name).then(|| name.clone()),
+        })
+        .collect()
+}
+
+/// Why a hold can't return every file of the database `base` to its state
+/// before the command, if it can't. `since` is the last effect that an
+/// earlier assessment covered.
+pub(super) fn incomplete(
+    base: &Path,
+    record: &Record,
+    posts: &PostStates,
+    quarantine: &Path,
+    since: u64,
+) -> Option<String> {
+    let names = database::members(base).map(|p| journal::display(&p));
+    if let Some((name, reason)) = names
+        .iter()
+        .find_map(|name| Some((name, posts.unknown.get(name)?)))
+    {
+        return Some(format!(
+            "what the command left at {name} is unknown ({reason})"
+        ));
+    }
+    for e in record.effects.iter().filter(|e| e.seq > since) {
+        let outcome = record.outcomes.get(&e.seq);
+        if !(names.contains(&e.path) || names.contains(&e.path2))
+            || matches!(e.op.as_str(), "blocked" | "expired")
+            || outcome == Some(&false)
+        {
+            continue;
+        }
+        if e.op == "not protected" {
+            return Some(format!("Saqta has no kept version of {}", e.replaced().0));
+        }
+        if outcome.is_none() {
+            return Some(format!(
+                "Saqta can't tell whether a change to {} happened",
+                e.path
+            ));
+        }
+        if !e.quarantine.is_empty() && fs::symlink_metadata(quarantine.join(&e.quarantine)).is_err()
+        {
+            return Some(format!("the kept version of {} is gone", e.path));
+        }
+    }
+    None
+}

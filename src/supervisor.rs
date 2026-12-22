@@ -7,7 +7,7 @@ use crate::{
     sys,
 };
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     ffi::{CStr, CString, OsStr},
     fs, io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -566,24 +566,47 @@ fn evaluate(
                 .effects
                 .iter()
                 .any(|e| e.op == "not protected" && record.outcomes.get(&e.seq) != Some(&false));
-            let also = match hold::start(j, record, &decision, detached, after)? {
-                hold::Outcome::Held(also) => also,
+            let (left, why) = not_whole(&decision);
+            let mut beyond = match hold::start(j, record, &decision, detached, after)? {
+                hold::Outcome::Held(beyond) => beyond,
                 hold::Outcome::FailedBefore(reason) => {
-                    return Ok(Some(failed_before(capture, &decision, &reason, detached)));
+                    let mut names = decision.names();
+                    names.extend(left);
+                    let reason = [reason, why].join("; ");
+                    return Ok(Some(failed_before(
+                        capture,
+                        &names,
+                        reason.trim_end_matches("; "),
+                        detached,
+                    )));
                 }
                 hold::Outcome::FailedPartway(reason) => {
                     return Ok(Some(failed_partway(capture, &reason, detached)));
                 }
             };
+            if !left.is_empty() {
+                // The hold is open for the other files. `saqta show` says
+                // what it left out and why.
+                let all: Vec<String> = left.iter().map(|p| crate::journal::display(p)).collect();
+                let _ = std::fs::write(
+                    j.folder.join("rules-error"),
+                    format!(
+                        "the automatic restore left a database as the command left it: {why}. Not put back: {}. Restore them with saqta undo {id} in your own terminal.",
+                        all.join(", ")
+                    ),
+                );
+            }
+            beyond.left = crate::rules::left_as_it_is(id, &decision.left, &policy.project);
             let mut message = rule.message(
                 id,
                 &decision.names(),
                 &policy.project,
                 decision.groups.len() > 1,
                 &capture.breaker,
-                &also,
+                &beyond,
             );
-            if not_protected {
+            // What stays behind already points to `saqta show`.
+            if not_protected && beyond.left.is_empty() {
                 message.push_str(&format!(
                     "  Some effects could not be protected. See: saqta show {id}\n"
                 ));
@@ -594,6 +617,12 @@ fn evaluate(
         // restore until its final post-state has been captured.
         crate::journal::json_write(&j.folder.join("defer-rules"), &true)?;
         return Ok(None);
+    }
+    // No hold: a database that a rule named and Saqta can't put back whole is
+    // said like a restore that could not start (decision 0065).
+    let (left, why) = not_whole(&decision);
+    if !left.is_empty() {
+        return Ok(Some(failed_before(capture, &left, &why, detached)));
     }
     if detached {
         return Ok(None);
@@ -627,13 +656,12 @@ fn old_versions(count: usize) -> String {
 /// files back. Returns whether Saqta intervened (R1 stopped the command).
 fn failed_before(
     capture: &Capture,
-    decision: &classify::Decision,
+    names: &BTreeSet<PathBuf>,
     reason: &str,
     detached: bool,
 ) -> (bool, String) {
     let j = &capture.journal;
     let id = j.meta.id;
-    let names = decision.names();
     let all: Vec<String> = names.iter().map(|p| crate::journal::display(p)).collect();
     let _ = std::fs::write(
         j.folder.join("rules-error"),
@@ -654,9 +682,22 @@ fn failed_before(
         capture.tripped(),
         format!(
             "[saqta {id}] Saqta could not put back {count} {noun} this command discarded:\n  {}\n  Nothing was restored. The user can restore them with saqta undo {id} in their own terminal. Details: saqta show {id}\n",
-            crate::rules::listed(&names, &project)
+            crate::rules::listed(names, &project)
         ),
     )
+}
+
+/// The files that a rule named in databases Saqta can't put back whole, and
+/// why (decision 0065).
+fn not_whole(decision: &classify::Decision) -> (BTreeSet<PathBuf>, String) {
+    let mut names = BTreeSet::new();
+    let mut reasons = Vec::new();
+    for left in &decision.left {
+        let classify::Why::Incomplete(reason) = &left.why;
+        names.extend(left.names.iter().cloned());
+        reasons.push(reason.as_str());
+    }
+    (names, reasons.join("; "))
 }
 
 /// An automatic restore that stopped once its first step began, so it may

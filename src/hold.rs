@@ -1,10 +1,11 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
 use crate::{
     classify::{self, Decision},
+    database,
     journal::{self, Detail, Effect, Journal, Record, State},
     paths,
     restore::{self, Apply},
-    rules::Rule,
+    rules::{Beyond, Rule},
     sys,
 };
 use anyhow::{Context, Result, bail};
@@ -406,6 +407,13 @@ fn select(
 ) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
     let all = decision.rule() == Some(Rule::R1);
     let mut paths = decision.names();
+    // Every file of a held database goes back, or none (decision 0065).
+    paths.extend(
+        decision
+            .sets
+            .iter()
+            .flat_map(|base| database::members(base)),
+    );
     let mut selected = BTreeSet::new();
     let mut by_file = BTreeSet::new();
     let mut subtrees = BTreeSet::new();
@@ -529,8 +537,8 @@ fn names(record: &Record, effects: &BTreeSet<u64>) -> BTreeSet<String> {
 
 /// How an automatic restore ended (decision 0050).
 pub enum Outcome {
-    /// The hold is open. Other names of held files it also put back.
-    Held(BTreeSet<String>),
+    /// The hold is open.
+    Held(Beyond),
     /// It stopped before changing any file and left no hold.
     FailedBefore(String),
     /// It stopped after changing files. The hold is pending, and
@@ -546,18 +554,18 @@ pub fn start(
     after: u64,
 ) -> Result<Outcome> {
     if decision.rule().is_none() {
-        return Ok(Outcome::Held(BTreeSet::new()));
+        return Ok(Outcome::Held(Beyond::default()));
     }
     let lock = journal::private_file(&j.folder.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true)?;
-    let also = match prepare(j, &record, decision, detached, after) {
-        Ok(also) => also,
+    let beyond = match prepare(j, &record, decision, detached, after) {
+        Ok(beyond) => beyond,
         Err(e) => return Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
     };
     #[cfg(debug_assertions)]
     race_for_test(&j.home, j.meta.id);
     match resume_tracked(&j.home, record, false) {
-        (Ok(()), _) => Ok(Outcome::Held(also)),
+        (Ok(()), _) => Ok(Outcome::Held(beyond)),
         (Err(e), false) => Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
         (Err(e), true) => Ok(Outcome::FailedPartway(format!("{e:#}"))),
     }
@@ -610,9 +618,9 @@ fn prepare(
     decision: &Decision,
     detached: bool,
     after: u64,
-) -> Result<BTreeSet<String>> {
+) -> Result<Beyond> {
     let Some(rule) = decision.rule() else {
-        return Ok(BTreeSet::new());
+        return Ok(Beyond::default());
     };
     let (mut effects, by_file) = select(record, decision, after)?;
     let agent_names = names(record, &effects);
@@ -624,6 +632,14 @@ fn prepare(
     let also: BTreeSet<String> = names(record, &by_file)
         .difference(&ruled)
         .cloned()
+        .collect();
+    let members = decision
+        .sets
+        .iter()
+        .flat_map(|base| database::members(base));
+    let rest: BTreeSet<String> = members
+        .map(|member| journal::display(&member))
+        .filter(|name| agent_names.contains(name) && !ruled.contains(name))
         .collect();
     // the index. The undo engine keeps the locks in the recovery directory.
     let interrupted_locks = names(record, &decision.interrupted_locks);
@@ -692,7 +708,11 @@ fn prepare(
             also: also.clone(),
         },
     )?;
-    Ok(also)
+    Ok(Beyond {
+        also,
+        rest,
+        left: String::new(),
+    })
 }
 
 /// Finish a pending automatic restore. With `force`, a newer version on a

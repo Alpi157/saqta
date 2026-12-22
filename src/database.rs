@@ -5,7 +5,9 @@
 //! puts back all of them or none.
 use std::{
     ffi::OsStr,
-    os::unix::ffi::OsStrExt,
+    fs,
+    io::Read,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -33,6 +35,46 @@ pub fn base(path: &Path) -> Option<(PathBuf, Companion)> {
     })
 }
 
+/// The database `base` and the names of its companions.
+pub fn members(base: &Path) -> [PathBuf; 4] {
+    let beside = |suffix: &[u8]| {
+        let mut name = base.as_os_str().to_owned();
+        name.push(OsStr::from_bytes(suffix));
+        PathBuf::from(name)
+    };
+    [
+        base.to_owned(),
+        beside(SUFFIXES[0].0),
+        beside(SUFFIXES[1].0),
+        beside(SUFFIXES[2].0),
+    ]
+}
+
+/// A name that the default patterns take for a database: `*.db` or
+/// `*.sqlite*`. A companion's name is not one.
+pub fn named_like_one(path: &Path) -> bool {
+    base(path).is_none()
+        && path.file_name().is_some_and(|name| {
+            let name = name.as_bytes();
+            name.ends_with(b".db") || name.windows(7).any(|part| part == b".sqlite")
+        })
+}
+
+/// Whether the regular file at `path` starts like a SQLite database. An
+/// encrypted one doesn't.
+pub fn starts_like_one(path: &Path) -> bool {
+    let mut start = [0; 16];
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .is_ok_and(|mut file| {
+            file.metadata().is_ok_and(|m| m.is_file())
+                && file.read_exact(&mut start).is_ok()
+                && start == *b"SQLite format 3\0"
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +93,25 @@ mod tests {
         );
         for other in ["/p/dev.db", "/p/-wal", "/p/dev.db-wal2", "/p/x-wal/dev.db"] {
             assert_eq!(of(other), None, "{other}");
+        }
+        assert_eq!(
+            members(Path::new("/p/dev.db")).map(|p| p.to_string_lossy().into_owned()),
+            [
+                "/p/dev.db",
+                "/p/dev.db-wal",
+                "/p/dev.db-shm",
+                "/p/dev.db-journal"
+            ]
+        );
+    }
+
+    #[test]
+    fn default_database_names_are_recognized() {
+        for name in ["dev.db", "a.sqlite", "a.sqlite3", "a.sqlite3.bak"] {
+            assert!(named_like_one(Path::new(name)), "{name}");
+        }
+        for name in ["dev.db-wal", "a.sqlite3-shm", "db", "notes.txt", "sqlite"] {
+            assert!(!named_like_one(Path::new(name)), "{name}");
         }
     }
 }

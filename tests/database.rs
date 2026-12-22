@@ -23,6 +23,58 @@ db.commit()
 os.kill(os.getpid(), 9)
 "#;
 
+/// The person's app, killed in the middle of a transaction: some of its pages
+/// are in the file, and the journal can still roll them back.
+const HOT_JOURNAL: &str = r#"
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("pragma journal_mode=delete")
+db.execute("create table person(id integer primary key, v text)")
+db.execute("begin")
+db.executemany("insert into person(v) values (?)", [("p%d" % i + "x" * 200,) for i in range(1000)])
+db.execute("commit")
+db.execute("pragma cache_size=5")
+db.execute("begin")
+db.execute("update person set v = 'gone' || v")
+os.kill(os.getpid(), 9)
+"#;
+
+/// A database in WAL mode with the person's 1000 rows, closed cleanly.
+const CLOSED_WAL: &str = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("pragma journal_mode=wal")
+db.execute("create table person(id integer primary key, v text)")
+db.executemany("insert into person(v) values (?)", [("p%d" % i,) for i in range(1000)])
+db.commit()
+db.close()
+"#;
+
+/// The agent only reads: connect, count, close.
+const READ: &str = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+print(db.execute("select count(*) from person").fetchone()[0])
+db.close()
+"#;
+
+/// The agent's server: 60 transactions of 200 rows, then killed. That is
+/// enough for SQLite to move pages from the WAL into the database on the way.
+/// The shell's own child waits for it, so the shell reports no killed job.
+const SERVER: &str = r#"
+import os, sqlite3, sys
+server = os.fork()
+if server:
+    os.waitpid(server, 0)
+    sys.exit(0)
+db = sqlite3.connect(sys.argv[1])
+db.execute("create table if not exists agent(id integer primary key, v text)")
+for transaction in range(60):
+    db.executemany("insert into agent(v) values (?)", [("a" * 400,) for i in range(200)])
+    db.commit()
+os.kill(os.getpid(), 9)
+"#;
+
 /// A project whose git ignores its databases, with Saqta's rules on.
 fn fixture(name: &str) -> Option<(Sandbox, PathBuf)> {
     let (mut s, p) = capture_fixture(name);
@@ -60,11 +112,16 @@ fn person(s: &Sandbox, p: &Path, code: &str, args: &[&str]) {
     );
 }
 
-/// An agent's command: `saqta exec --session`.
+/// An agent's command: `saqta exec --session`. Its programs are in the
+/// environment: `python3 -c "$READ" dev.db`.
 fn agent(s: &Sandbox, p: &Path, code: &str) -> Output {
+    run(agent_command(s, p, code))
+}
+
+fn agent_command(s: &Sandbox, p: &Path, code: &str) -> std::process::Command {
     let mut c = s.exec(&["--session", "a", "-c", code]);
-    c.current_dir(p);
-    run(c)
+    c.current_dir(p).env("READ", READ).env("SERVER", SERVER);
+    c
 }
 
 fn err(o: &Output) -> &str {
@@ -142,9 +199,115 @@ macro_rules! for_both_names {
 }
 
 for_both_names!(
+    case_1_reading_after_a_crash_keeps_the_rows_in_the_wal,
+    case_2_reading_after_a_crash_keeps_the_journal,
+    case_3_a_killed_server_leaves_no_companion,
+    case_3_undo_after_the_hold,
     case_7_deleting_a_wal_with_rows_is_held,
     an_excluded_database_excludes_its_companions,
+    a_database_with_a_version_saqta_could_not_keep_stays_whole,
+    a_hold_for_another_file_leaves_an_incomplete_database,
+    a_stopped_command_puts_back_the_whole_database,
 );
+
+fn open_hold_listed(s: &Sandbox) -> bool {
+    let status = run(s.saqta(&["status"]));
+    assert_success(&status);
+    String::from_utf8_lossy(&status.stdout).contains("open hold: 1 ")
+}
+
+fn companions(db: &Path) -> Vec<&'static str> {
+    ["-wal", "-shm", "-journal"]
+        .into_iter()
+        .filter(|suffix| beside(db, suffix).exists())
+        .collect()
+}
+
+/// Case 1: the agent's read moves the rows from the WAL into the database
+/// and deletes the WAL. A hold must put back all of it.
+fn case_1_reading_after_a_crash_keeps_the_rows_in_the_wal(name: &str) {
+    let Some((s, p)) = fixture("database-case-1") else {
+        return;
+    };
+    person(&s, &p, CRASHED_WAL, &[name]);
+    let o = agent(&s, &p, &format!("python3 -c \"$READ\" {name}"));
+    assert_eq!(o.stdout, b"1000\n");
+    held(&o, "[saqta 1] Restored ");
+    assert_eq!(companions(&p.join(name)), ["-wal", "-shm"]);
+    the_persons(&p.join(name));
+}
+
+/// Case 2: the agent's read rolls the half-done transaction back and
+/// deletes the journal.
+fn case_2_reading_after_a_crash_keeps_the_journal(name: &str) {
+    let Some((s, p)) = fixture("database-case-2") else {
+        return;
+    };
+    person(&s, &p, HOT_JOURNAL, &[name]);
+    let o = agent(&s, &p, &format!("python3 -c \"$READ\" {name}"));
+    assert_eq!(o.stdout, b"1000\n");
+    held(&o, "[saqta 1] Restored ");
+    assert_eq!(companions(&p.join(name)), ["-journal"]);
+    the_persons(&p.join(name));
+    let open = Connection::open(p.join(name)).unwrap();
+    let gone: i64 = open
+        .query_row(
+            "select count(*) from person where v like 'gone%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gone, 0);
+}
+
+fn killed_server(name: &str, fixture_name: &str) -> Option<(Sandbox, PathBuf)> {
+    let (s, p) = fixture(fixture_name)?;
+    person(&s, &p, CLOSED_WAL, &[name]);
+    let o = agent(&s, &p, &format!("python3 -c \"$SERVER\" {name}"));
+    held(&o, "[saqta 1] Restored 1 precious file");
+    let message = format!(
+        "\n  {name}; to keep each database whole, also put back or removed: {name}-shm, {name}-wal\n"
+    );
+    assert!(err(&o).contains(&message), "{}", err(&o));
+    // The agent's WAL and its index are gone with its version of the file.
+    assert_eq!(companions(&p.join(name)), [""; 0]);
+    Some((s, p))
+}
+
+/// Case 3: the agent's own server writes in WAL mode and is killed. The old
+/// database alone, under the new WAL, is malformed.
+fn case_3_a_killed_server_leaves_no_companion(name: &str) {
+    let Some((s, p)) = killed_server(name, "database-case-3") else {
+        return;
+    };
+    the_persons(&p.join(name));
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(beside(&p.join(name), suffix));
+    }
+    // Release brings the agent's whole set back.
+    settings(&s, "release_without_terminal = true\n");
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert_eq!(companions(&p.join(name)), ["-wal", "-shm"]);
+    let released = Rows {
+        person: 1000,
+        agent: Some(12_000),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), released);
+}
+
+/// `saqta undo` after the hold of case 3 closes it and leaves the person's
+/// database.
+fn case_3_undo_after_the_hold(name: &str) {
+    let Some((s, p)) = killed_server(name, "database-case-3-undo") else {
+        return;
+    };
+    assert!(open_hold_listed(&s));
+    assert_success(&undo(&s, 1));
+    assert!(!open_hold_listed(&s));
+    assert_eq!(companions(&p.join(name)), [""; 0]);
+    the_persons(&p.join(name));
+}
 
 /// Case 7: the WAL holds every row, and the agent deletes it with the -shm.
 fn case_7_deleting_a_wal_with_rows_is_held(name: &str) {
@@ -182,4 +345,98 @@ fn a_persons_pattern_covers_the_companions() {
     let o = agent(&s, &p, "rm -f store.vault-wal");
     held(&o, "[saqta 1] Restored 1 precious file");
     the_persons(&p.join("store.vault"));
+}
+
+/// P2: Saqta could keep the database but not its WAL, which is too large for
+/// a copy here. It puts back nothing of the set, and says so.
+fn a_database_with_a_version_saqta_could_not_keep_stays_whole(name: &str) {
+    let Some((s, p)) = fixture("database-not-kept") else {
+        return;
+    };
+    person(&s, &p, CRASHED_WAL, &[name]);
+    let size = |suffix: &str| fs::metadata(beside(&p.join(name), suffix)).unwrap().len();
+    assert!(size("") < 5000 && size("-wal") > 5000);
+    let mut c = agent_command(&s, &p, &format!("python3 -c \"$READ\" {name}; exit 3"));
+    c.env("SAQTA_MAX_COPY", "5000");
+    let o = run(c);
+    // The command's own exit status, and the database as the read left it.
+    assert_eq!(o.status.code(), Some(3), "{}", err(&o));
+    assert!(
+        err(&o).starts_with("[saqta 1] Saqta could not put back "),
+        "{}",
+        err(&o)
+    );
+    assert!(err(&o).contains("Nothing was restored."), "{}", err(&o));
+    assert!(err(&o).lines().count() <= 5, "{}", err(&o));
+    let show = run(s.saqta(&["show", "1"]));
+    let show = String::from_utf8_lossy(&show.stdout).into_owned();
+    assert!(show.contains("Saqta has no kept version of"), "{show}");
+    assert_eq!(companions(&p.join(name)), [""; 0]);
+    the_persons(&p.join(name));
+}
+
+/// P2: the hold for the command's other files still opens. It leaves the
+/// database it can't put back whole, and its message says so.
+fn a_hold_for_another_file_leaves_an_incomplete_database(name: &str) {
+    let Some((s, p)) = fixture("database-not-kept-beside-a-hold") else {
+        return;
+    };
+    person(&s, &p, CRASHED_WAL, &[name]);
+    fs::write(p.join("id_ed25519"), "the person's key\n").unwrap();
+    let mut c = agent_command(
+        &s,
+        &p,
+        &format!("python3 -c \"$READ\" {name}; rm id_ed25519"),
+    );
+    c.env("SAQTA_MAX_COPY", "5000");
+    let o = run(c);
+    held(&o, "[saqta 1] Restored 1 precious file");
+    assert!(err(&o).contains("\n  id_ed25519\n"), "{}", err(&o));
+    let left = format!(" Not put back: {name}. Saqta can't put back every file");
+    assert!(err(&o).contains(&left), "{}", err(&o));
+    assert!(p.join("id_ed25519").exists());
+    assert_eq!(companions(&p.join(name)), [""; 0]);
+    the_persons(&p.join(name));
+}
+
+/// R1 stops a command that deletes too much. What it puts back includes the
+/// database that the command's server wrote, as a whole.
+fn a_stopped_command_puts_back_the_whole_database(name: &str) {
+    let Some((s, p)) = fixture("database-r1") else {
+        return;
+    };
+    person(&s, &p, CLOSED_WAL, &[name]);
+    fs::create_dir(p.join("notes")).unwrap();
+    for i in 0..300 {
+        fs::write(p.join(format!("notes/n{i}")), "mine").unwrap();
+    }
+    let o = agent(
+        &s,
+        &p,
+        &format!("python3 -c \"$SERVER\" {name}; rm -rf notes"),
+    );
+    held(
+        &o,
+        "[saqta 1] Stopped this command: it discarded more than 200 files",
+    );
+    assert_eq!(fs::read_dir(p.join("notes")).unwrap().count(), 300);
+    assert_eq!(companions(&p.join(name)), [""; 0]);
+    the_persons(&p.join(name));
+}
+
+/// R6 holds a database in a personal folder, whatever it is called, as a
+/// whole.
+#[test]
+fn a_database_in_a_personal_folder_is_put_back_whole() {
+    let Some((s, p)) = fixture("database-r6") else {
+        return;
+    };
+    let documents = PathBuf::from(&s.env[OsStr::new("HOME")]).join("Documents");
+    fs::create_dir(&documents).unwrap();
+    let ledger = documents.join("ledger");
+    person(&s, &p, CLOSED_WAL, &[ledger.to_str().unwrap()]);
+    let o = agent(&s, &p, "python3 -c \"$SERVER\" ~/Documents/ledger");
+    held(&o, "[saqta 1] Restored 1 file in personal folders");
+    assert_eq!(companions(&ledger), [""; 0]);
+    the_persons(&ledger);
 }
