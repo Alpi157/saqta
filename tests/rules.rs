@@ -847,7 +847,7 @@ fn benign_build_outputs_and_tracked_atomic_saves_are_silent() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 5] kept 1 edited file (undo: saqta undo 5)\n"
+        "[saqta 5] kept the old version of 1 file (undo: saqta undo 5)\n"
     );
 }
 
@@ -907,7 +907,7 @@ fn background_hold_keeps_foreground_changes_on_the_same_path() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 1] kept 1 edited file (undo: saqta undo 1)\n"
+        "[saqta 1] kept the old version of 1 file (undo: saqta undo 1)\n"
     );
     let marker = PathBuf::from(&s.env[OsStr::new("SAQTA_HOME")]).join("holds/1/ready");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1209,7 +1209,7 @@ fn index_and_head_copies_prevent_a_hold() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 1] kept 1 edited file (undo: saqta undo 1)\n"
+        "[saqta 1] kept the old version of 1 file (undo: saqta undo 1)\n"
     );
     assert_eq!(
         git(&s, &p, &["show", ":src/app.ts"]).stdout,
@@ -1527,7 +1527,7 @@ fn rewriting_untracked_user_files_does_not_trigger_r3() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 1] kept 3 edited files (undo: saqta undo 1)\n"
+        "[saqta 1] kept the old versions of 3 files (undo: saqta undo 1)\n"
     );
     for name in ["one", "two", "three"] {
         assert_eq!(fs::read(p.join(name)).unwrap(), b"updated\n");
@@ -2214,7 +2214,7 @@ fn editing_bashrc_still_prints_kept_notice() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 1] kept 2 edited files (undo: saqta undo 1)\n"
+        "[saqta 1] kept the old versions of 2 files (undo: saqta undo 1)\n"
     );
 }
 

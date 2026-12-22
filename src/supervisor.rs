@@ -589,13 +589,24 @@ fn evaluate(
     }
     if decision.valuable != 0 && !detached {
         let count = decision.valuable;
-        let noun = if count == 1 { "file" } else { "files" };
         return Ok(Some((
             false,
-            format!("[saqta {id}] kept {count} edited {noun} (undo: saqta undo {id})\n"),
+            format!(
+                "[saqta {id}] kept the {} (undo: saqta undo {id})\n",
+                old_versions(count)
+            ),
         )));
     }
     Ok(None)
+}
+
+/// "old version of 1 file", "old versions of 2 files".
+fn old_versions(count: usize) -> String {
+    if count == 1 {
+        "old version of 1 file".into()
+    } else {
+        format!("old versions of {count} files")
+    }
 }
 
 /// An automatic restore that stopped before changing any file. No hold is
