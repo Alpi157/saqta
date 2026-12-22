@@ -4,7 +4,7 @@
 
 ```console
 $ saqta --version
-saqta 0.1.0-alpha.2
+saqta 0.1.0-alpha.3
 ```
 
 ## Upgrade
@@ -14,7 +14,7 @@ Each release has its own install line, on the
 for example:
 
 ```sh
-curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.2/install.sh | sh
+curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.3/install.sh | sh
 ```
 
 The script replaces `~/.local/bin/saqta` in one step, so a command that is
@@ -22,7 +22,7 @@ running keeps working. Your kept versions, holds and settings stay as they are.
 Afterwards, run `saqta doctor` in each protected project. If it tells
 you to run `saqta init`, do that there.
 
-The script also takes a version, as in `sh install.sh 0.1.0-alpha.2`, and
+The script also takes a version, as in `sh install.sh 0.1.0-alpha.3`, and
 `SAQTA_INSTALL_DIR=FOLDER` installs somewhere other than `~/.local/bin`.
 
 ## Check a download yourself

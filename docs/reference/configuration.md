@@ -117,6 +117,6 @@ Variables that start with `SAQTA_TEST_` work only in test builds.
 
 ## Install settings
 
-The install script takes a version, as in `sh install.sh 0.1.0-alpha.2` or
-`SAQTA_VERSION=0.1.0-alpha.2`, and `SAQTA_INSTALL_DIR=FOLDER` installs
+The install script takes a version, as in `sh install.sh 0.1.0-alpha.3` or
+`SAQTA_VERSION=0.1.0-alpha.3`, and `SAQTA_INSTALL_DIR=FOLDER` installs
 somewhere other than `~/.local/bin`.

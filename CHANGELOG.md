@@ -3,6 +3,24 @@
 Notable changes to Saqta. Versions follow [Semantic Versioning](https://semver.org);
 alpha releases may change behavior between versions.
 
+## 0.1.0-alpha.3 (2026-12-23)
+
+- Git can update the agent settings a team commits, such as
+  `.claude/settings.json`, so `git pull` and `git checkout` work on them. Saqta
+  still refuses every other program, and any change to its own setup in
+  `.claude/settings.local.json`.
+- A project's `.saqta.toml` can only make the rules stricter: lower a limit or
+  add precious files. Settings that would loosen a rule have no effect, and
+  `saqta doctor` names them.
+- A file that git tracks in a folder such as `build` or `dist` is treated like
+  any other file. The rules put back your uncommitted edits there, and its old
+  versions stay for 7 days, not one.
+- Files that git doesn't track in those folders, such as `node_modules` and
+  build output, are still never held.
+- `saqta log`, `saqta show` and `saqta status` work inside an agent's command,
+  where they only read the store. `undo`, `gc`, `release` and `dismiss` still
+  refuse there.
+
 ## 0.1.0-alpha.2 (2026-12-22)
 
 - Rewrote the README and the documentation: a quick start, guides, reference
