@@ -334,6 +334,15 @@ pub struct Effect {
     pub note: Detail,
 }
 impl Effect {
+    /// The path whose entry the call replaces or removes, and what was there.
+    /// A call with two paths replaces the second.
+    pub fn replaced(&self) -> (&str, Option<&State>) {
+        if self.path2.is_empty() {
+            (&self.path, self.note.before.as_ref())
+        } else {
+            (&self.path2, self.note.before2.as_ref())
+        }
+    }
     pub fn line(&self) -> io::Result<String> {
         Ok(format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -846,6 +855,9 @@ pub struct Record {
     pub hold_also: BTreeSet<String>,
     pub released: bool,
     pub dismissed: bool,
+    /// Undoing the command closed its open hold (decision 0058).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hold_closed_by_undo: bool,
     pub rules_error: Option<String>,
     pub effects: Vec<Effect>,
     /// `cmd/N/error`: the effect log itself may be incomplete.
@@ -1196,6 +1208,7 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
         hold_also: crate::hold::also_restored(home, id)?,
         released: crate::hold::directory(home, id).join("released").exists(),
         dismissed: crate::hold::directory(home, id).join("dismissed").exists(),
+        hold_closed_by_undo: crate::hold::closed_by_undo(home, id),
         rules_error: fs::read_to_string(folder.join("rules-error")).ok(),
         effects,
         warning: fs::read_to_string(folder.join("error")).ok(),
@@ -1479,6 +1492,21 @@ fn count(v: &serde_json::Value, name: &str) -> String {
         .as_u64()
         .map_or_else(|| "-".into(), |n| n.to_string())
 }
+/// The one word for a command's state, from its summary: the log's STATUS
+/// column and the first line of show.
+fn status_word(v: &serde_json::Value) -> &str {
+    if v["status"] == "damaged" {
+        "damaged"
+    } else if v["undone"] == true {
+        "undone"
+    } else if v["held"] == true && v["released"] != true && v["dismissed"] != true {
+        "held"
+    } else if v["dismissed"] == true {
+        "dismissed"
+    } else {
+        v["status"].as_str().unwrap_or("")
+    }
+}
 pub fn log(n: usize, json: bool) -> Result<i32> {
     let home = paths::home()?;
     let values: Vec<_> = import(&home)?.into_iter().take(n).collect();
@@ -1514,17 +1542,7 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
                 .as_u64()
                 .map(|ns| format!("{:.1} s", ns as f64 / 1e9))
                 .unwrap_or_else(|| "-".into());
-            let status = if v["status"] == "damaged" {
-                "damaged"
-            } else if v["held"] == true && v["released"] != true && v["dismissed"] != true {
-                "held"
-            } else if v["undone"] == true {
-                "undone"
-            } else if v["dismissed"] == true {
-                "dismissed"
-            } else {
-                v["status"].as_str().unwrap_or("")
-            };
+            let status = status_word(&v);
             let exit = v["exit_status"]
                 .as_i64()
                 .map(|v| v.to_string())
@@ -1583,16 +1601,18 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
         let count = |op: &str| r.effects.iter().filter(|e| e.op == op).count();
+        let mut state = summary(&r);
+        // The log can't index such a path, so it calls the record damaged.
+        if r.effects
+            .iter()
+            .any(|e| decode(&e.path).is_err() || decode(&e.path2).is_err())
+        {
+            state["status"] = "damaged".into();
+        }
         println!(
             "{id}: {} ({}) | {} effects, {} kept, {} blocked, {} not protected",
             one_line(&display_command(&r.meta.command), 60),
-            if r.held && !r.released && !r.dismissed {
-                "held"
-            } else if r.dismissed && !r.undone {
-                "dismissed"
-            } else {
-                &r.status
-            },
+            status_word(&state),
             r.effects.len(),
             r.effects
                 .iter()
@@ -1615,6 +1635,8 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
             }
             if r.dismissed {
                 println!("hold dismissed: the files were left as they were");
+            } else if r.hold_closed_by_undo {
+                println!("hold closed: the command was undone");
             } else if !r.released {
                 println!(
                     "open hold: run saqta release {id} to apply the held versions, or saqta dismiss {id} to keep your files and close it, in your own terminal"

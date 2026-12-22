@@ -2145,10 +2145,7 @@ fn init_repairs_an_old_install() {
     let o = c.init();
     assert_success(&o);
     let out = String::from_utf8_lossy(&o.stdout);
-    let repairing = format!(
-        "Repairing {}: its Claude Code settings are from another saqta binary or an older version",
-        c.project.display()
-    );
+    let repairing = format!("Repairing {}: out of date: hooks 2/10", c.project.display());
     assert!(out.lines().any(|l| l == repairing), "{out}");
     assert!(out.contains("Restart Claude Code in this project"), "{out}");
     let status = String::from_utf8_lossy(&c.saqta(&["status"]).stdout).into_owned();

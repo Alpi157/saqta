@@ -69,6 +69,9 @@ impl Birth {
 struct Change<'a> {
     path: PathBuf,
     effect: &'a Effect,
+    /// Saqta kept the old version, in `retained`. Without one the change can
+    /// only be counted: no rule can put the file back.
+    kept: bool,
     retained: PathBuf,
     removed: bool,
     replaced: bool,
@@ -84,9 +87,31 @@ struct Change<'a> {
     in_stash: bool,
 }
 
+impl Change<'_> {
+    /// The change is to an old version that a person may miss: not one that
+    /// tools rebuild, the agent's own, or one Git still has.
+    fn matters(&self, policy: &Policy) -> bool {
+        // An ignored file is usually output. Without a kept version no rule
+        // can speak for a precious one, so the notice does.
+        let wanted = !self.ignored
+            || policy.config_file(&self.path)
+            || (!self.kept && policy.precious(&self.path));
+        !self.effect.note.regenerable
+            && !policy.regenerable(&self.path)
+            && !self.agent
+            && !self.in_stash
+            && !git_database(&self.path)
+            && !self.clean
+            && wanted
+    }
+}
+
 pub struct Decision {
     pub groups: BTreeMap<Rule, BTreeSet<PathBuf>>,
     pub valuable: usize,
+    /// Files like the `valuable` ones, but whose old version Saqta couldn't
+    /// keep.
+    pub not_kept: usize,
     pub interrupted_locks: BTreeSet<u64>,
     /// Changes exempted as the agent's, with the test that decided each.
     pub agent_changes: Vec<AgentChange>,
@@ -208,7 +233,21 @@ pub fn evaluate(
         .copied()
         .filter(|e| matches!(e.op.as_str(), "rename" | "exchange"))
         .collect::<Vec<_>>();
-    let mut seen = BTreeSet::new();
+    // Where the entry at `name` was when the command started, and is now.
+    let trace = |name: &str, seq: u64| -> io::Result<(PathBuf, PathBuf)> {
+        let path = journal::path(name)?;
+        let mut original = path.clone();
+        for m in moves.iter().rev().filter(|m| m.seq < seq) {
+            move_name(&mut original, m, true)?;
+        }
+        let mut current = path;
+        for m in moves.iter().filter(|m| m.seq > seq) {
+            move_name(&mut current, m, false)?;
+        }
+        Ok((original, current))
+    };
+    // Each path's first kept version, by effect number.
+    let mut seen: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut unclassified: Vec<(String, String, &Effect)> = Vec::new();
     let root = crate::sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
     let mut changes = Vec::new();
@@ -222,21 +261,9 @@ pub fn evaluate(
         {
             continue;
         }
-        let names = (|| -> io::Result<(PathBuf, PathBuf)> {
-            let path = journal::path(&e.path)?;
-            let mut original = path.clone();
-            for m in moves.iter().rev().filter(|m| m.seq < e.seq) {
-                move_name(&mut original, m, true)?;
-            }
-            let mut current = path;
-            for m in moves.iter().filter(|m| m.seq > e.seq) {
-                move_name(&mut current, m, false)?;
-            }
-            Ok((original, current))
-        })();
         // One change Saqta can't check never costs the others: it is not
         // held, and the kept notice counts it (decision 0050).
-        let (original, current) = match names {
+        let (original, current) = match trace(&e.path, e.seq) {
             Ok(names) => names,
             Err(error) => {
                 if e.seq > after || breaker.is_some() {
@@ -245,9 +272,10 @@ pub fn evaluate(
                 continue;
             }
         };
-        if e.seq <= after && breaker.is_none() || !seen.insert(original.clone()) {
+        if e.seq <= after && breaker.is_none() || seen.contains_key(&original) {
             continue;
         }
+        seen.insert(original.clone(), e.seq);
         let retained = quarantine.join(&e.quarantine);
         let left = journal::display(&current);
         let new = if let Some(reason) = posts.unknown.get(&left) {
@@ -279,6 +307,7 @@ pub fn evaluate(
         changes.push(Change {
             path: original,
             effect: e,
+            kept: true,
             retained,
             removed: new.is_none(),
             current: new.map(|state| (current, state)),
@@ -293,9 +322,67 @@ pub fn evaluate(
             in_stash: false,
         });
     }
+    // Versions Saqta couldn't keep. A hold's message has its own line for
+    // them, so a stopped command needs no count.
+    let gaps = record.effects.iter().filter(|e| {
+        breaker.is_none()
+            && e.seq > after
+            && e.op == "not protected"
+            && record.outcomes.get(&e.seq) != Some(&false)
+    });
+    let mut not_kept = BTreeSet::new();
+    for e in gaps {
+        let (name, Some(before)) = e.replaced() else {
+            continue;
+        };
+        if before.directory() {
+            continue;
+        }
+        let Ok((original, current)) = trace(name, e.seq) else {
+            continue;
+        };
+        // The version from before the command is what counts: a later one
+        // that Saqta missed changes nothing about undo.
+        if seen.get(&original).is_some_and(|&first| first < e.seq)
+            || !not_kept.insert(original.clone())
+        {
+            continue;
+        }
+        let left = journal::display(&current);
+        let new = match posts.known.get(&left) {
+            Some(state) => state.clone(),
+            None => crate::restore::current_secure(root.as_raw_fd(), &current).unwrap_or(None),
+        };
+        // Opened for writing, but not written.
+        if !posts.unknown.contains_key(&left)
+            && new
+                .as_ref()
+                .is_some_and(|new| ownership::same_version(before, new) && before.mode == new.mode)
+        {
+            continue;
+        }
+        changes.push(Change {
+            path: original,
+            effect: e,
+            kept: false,
+            retained: PathBuf::new(),
+            removed: new.is_none(),
+            current: new.map(|state| (current, state)),
+            replaced: true,
+            git_post_matches: false,
+            agent: e.note.agent_created,
+            tracked: false,
+            classified: false,
+            ignored: false,
+            clean: false,
+            git_has: None,
+            in_stash: false,
+        });
+    }
     let mut decision = Decision {
         groups: BTreeMap::new(),
         valuable: 0,
+        not_kept: 0,
         interrupted_locks: BTreeSet::new(),
         agent_changes: Vec::new(),
         unclassified: Vec::new(),
@@ -347,7 +434,8 @@ pub fn evaluate(
     let untracked = changes
         .iter()
         .filter(|c| {
-            c.git_has == Some(false)
+            c.kept
+                && c.git_has == Some(false)
                 && !c.tracked
                 && !c.ignored
                 && c.removed
@@ -356,7 +444,13 @@ pub fn evaluate(
                 && !policy.regenerable(&c.path)
         })
         .count();
-    for c in changes {
+    let not_kept: BTreeSet<PathBuf> = changes
+        .iter()
+        .filter(|c| !c.kept && c.matters(policy))
+        .map(|c| c.path.clone())
+        .collect();
+    decision.not_kept = not_kept.len();
+    for c in changes.into_iter().filter(|c| c.kept) {
         let regenerable = c.effect.note.regenerable || policy.regenerable(&c.path);
         if regenerable {
             continue;
@@ -403,12 +497,7 @@ pub fn evaluate(
             }
         } else if let Some(rule) = rule {
             decision.groups.entry(rule).or_default().insert(c.path);
-        } else if !c.agent
-            && !c.in_stash
-            && !database
-            && !c.clean
-            && (!c.ignored || policy.config_file(&c.path))
-        {
+        } else if c.matters(policy) && !not_kept.contains(&c.path) {
             decision.valuable += 1;
         }
     }
@@ -664,7 +753,8 @@ fn git_classify(
         let stat_match = initial
             .and_then(|v| v.entry(name))
             .filter(|v| v.stat_matches(before));
-        let old = if stat_match.is_some() {
+        let matched = stat_match.is_some();
+        let old = if matched || !c.kept {
             None
         } else {
             Some(batch.add(&c.retained, before, attributes)?)
@@ -677,27 +767,27 @@ fn git_classify(
             .as_ref()
             .filter(|(_, s)| {
                 tracked
-                    && stat_match.is_none()
+                    && !matched
+                    && c.kept
                     && matches!(s.mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK)
             })
             .map(|(p, s)| batch.add(p, s, attributes))
             .transpose()?;
-        queries.push((old, new));
+        queries.push((matched, old, new));
     }
     let hashes = batch.run(root)?;
     let names: Vec<_> = names.into_iter().map(<[u8]>::to_vec).collect();
-    for ((&i, name), (old, new)) in entries.iter().zip(names).zip(queries) {
+    for ((&i, name), (matched, old, new)) in entries.iter().zip(names).zip(queries) {
         let name = name.as_slice();
         let head = head.get(name);
         let indexed = index.get(name);
         let previous = initial.and_then(|index| index.entry(name));
         let current = &mut changes[i];
         current.tracked = previous.is_some() || indexed.is_some() || head.is_some();
-        let mut old_hashes = old.iter().flat_map(|query| query.hashes(&hashes)).chain(
-            previous
-                .filter(|_| old.is_none())
-                .map(|v| v.hash.as_slice()),
-        );
+        let mut old_hashes = old
+            .iter()
+            .flat_map(|query| query.hashes(&hashes))
+            .chain(previous.filter(|_| matched).map(|v| v.hash.as_slice()));
         let previous_clean = old_hashes
             .clone()
             .any(|hash| initial.is_some_and(|v| v.has_at(name, hash)));
@@ -1095,6 +1185,7 @@ mod tests {
         Change {
             path: PathBuf::from(path),
             effect,
+            kept: true,
             retained: PathBuf::new(),
             removed: true,
             replaced: true,

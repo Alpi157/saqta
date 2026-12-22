@@ -240,6 +240,7 @@ impl Store {
                 "by_rule": {"R1": 0, "R2": 0, "R3": 0, "R4": 0, "R5": 0, "R6": 0},
                 "released": 1,
                 "dismissed": 1,
+                "undone": 0,
                 "open": 1,
             },
             "undos": {
@@ -310,7 +311,7 @@ fn every_count() {
         "  other: 6".into(),
         format!("  by Saqta version: {VERSION} 10, not recorded 1"),
         "holds: 3".into(),
-        "  by outcome: released 1, dismissed 1, still open 1".into(),
+        "  by outcome: released 1, dismissed 1, undone 0, still open 1".into(),
         "undos finished: 3 (with --force: 1, resumed: 1)".into(),
         "undos refused: 1".into(),
         "  commands with \"not protected\" entries: 1".into(),

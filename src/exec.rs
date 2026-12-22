@@ -167,6 +167,9 @@ pub fn supervise(launch: Launch) -> Result<i32> {
                     b" is read-only (inside Codex, run `saqta init --codex` in this project; elsewhere, make it writable)\n",
                 );
                 sys::write(2, &message);
+                if strict {
+                    sys::exit(125);
+                }
                 p.execute();
             }
             if crate::sys::probe(&crate::filter::program())

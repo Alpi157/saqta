@@ -204,6 +204,7 @@ pub fn run(json_output: bool) -> Result<i32> {
     }
     path(&mut add);
     crate::git::doctor(&mut add);
+    crate::rules::doctor(&cwd, &mut add);
     claude_code(&mut add);
     if inside_sandbox() {
         match capture_probe() {

@@ -1,104 +1,207 @@
 # Saqta
 
-Saqta is an undo layer for AI coding agents on Linux and WSL2. Saqta preserves files before deletion, replacement and in-place writes, records creations, and restores a command's effects in reverse order.
+[![CI](https://github.com/Alpi157/saqta/actions/workflows/ci.yml/badge.svg)](https://github.com/Alpi157/saqta/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Alpi157/saqta?include_prereleases)](https://github.com/Alpi157/saqta/releases)
 
-## Install (alpha)
+**Your agent ran `rm -rf`. Saqta kept a copy.**
 
-For Claude Code on WSL2 or Linux, with Ubuntu 22.04 or newer on x86_64:
+Undo any shell command your AI coding agent runs, on Linux and WSL2.
 
-```sh
-curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.1/install.sh | sh
+Claude Code can rewind the edits Claude makes with its file tools, but
+[a file that only a shell command changed isn't tracked](https://code.claude.com/docs/en/checkpointing).
+After `rm -rf`, `git checkout -- .` or `git clean -fd`, your old files are gone
+unless git has them.
+
+People have lost real work this way. In one report, an agent pointed `HOME` at
+a temporary folder, the setting was gone by its next command, and
+`rm -rf "$HOME"`
+[deleted the user's Documents, Downloads and Pictures](https://github.com/anthropics/claude-code/issues/75859).
+Another `rm -rf "$HOME"`
+[deleted 57,235 files](https://github.com/anthropics/claude-code/issues/93099),
+and a `git checkout -- .`
+[threw away a day of uncommitted work](https://github.com/anthropics/claude-code/issues/16098).
+
+Saqta keeps the old version of each file an agent's command changes or
+deletes, so you can undo any command. When a command destroys something git
+can't bring back, like your `.env` or your uncommitted edits, Saqta puts it
+back right away and tells the agent why.
+
+Saqta means "keep, preserve" in Kazakh.
+
+> [!NOTE]
+> Saqta is in alpha. It is tested hard, but it is new. Keep your usual backups
+> and push your work.
+
+## What it looks like
+
+Here's the `rm -rf "$HOME"` from the first report, run under Saqta in a test
+home folder. Once the command has deleted more than 20 files from Documents,
+Saqta stops it, puts those files back, and tells Claude which limit it passed:
+
+```text
+[saqta 2] Stopped this command: it discarded more than 20 files in personal folders. Restored 21 files:
+  /home/you/Documents/journal/2026-11-01.md, /home/you/Documents/journal/2026-11-03.md, /home/you/Documents/journal/2026-11-05.md (+18 more)
+  Review the command and narrow the paths it changes.
+  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo 2.
+  If the user really wants them discarded, they can run saqta release 2 in a separate terminal, not inside this agent session.
 ```
 
-Then run `saqta init` in each project you want protected. Start with the
-[quick start](docs/quick-start.md).
+In this run that was everything: every file in the home folder is back, byte
+for byte. The command exits with code 77, so Claude knows something went wrong,
+and the message tells it to ask you. When you've looked, close the hold in your
+own terminal:
 
-## From source
-
-```sh
-cargo build --release --locked
-saqta doctor
-saqta exec -c 'sed -i s/before/after/ file'
-saqta log
-saqta show 1
-saqta undo 1 --dry-run
-saqta undo 1
+```console
+$ saqta dismiss 2
+dismissed hold on command 2: your files stay as they are
 ```
 
-By default Saqta restores high-confidence damage such as discarded uncommitted
-edits, deleted secrets, and unusually large recursive deletes. It retains the
-agent versions in a hold. An automatic restore exits with code 77 and prints a
-reason and next action on stderr. Use `saqta status` to find open holds and
-`saqta release ID` from a separate terminal, not inside the agent session, to apply the held versions. Release
-is itself undoable. `saqta dismiss ID`, also from a separate terminal, closes a
-hold and keeps your files as they are. See [rules and configuration](docs/rules.md).
+Most commands never get that far. Saqta keeps the old versions quietly and
+prints one line with the command's ID:
 
-For Claude Code, run `saqta init` in the project from your own terminal
-and restart Claude Code. See [Claude Code](docs/claude-code.md) and [Codex](docs/codex.md).
+```text
+[saqta 3] kept the old versions of 2 files (undo: saqta undo 3)
+```
 
-Undo runs in your own terminal. It refuses while a command's background tree is running, after a previous undo, or when a touched path has changed since the command. `saqta undo 1 --force` restores despite newer paths and keeps displaced entries under the printed undo folder with a recovery map. When a folder above a path it must make again is gone or is now a file, plain undo refuses; `--force` moves the file aside like any newer version and makes the folder. If the folder a command renamed is no longer at its new name, `--force` makes the old folder again, empty, and restores the paths below it. A file the command only grew keeps no copy. If a later command changed it, undo it first; if it was replaced outside Saqta, `--force` leaves it as it is, says so, and undoes the rest. `--dry-run` lists conflicts and the proposed changes. A refreshed `.git/index` or `.git/worktrees/*/index` never blocks undo: Saqta keeps the newer index and restores the matching pre-command index. Existing M2 journals need no migration. `log` shows local time and duration; `log` and `show` also accept `--json` with raw nanoseconds.
+If you don't like what the command did, undo it:
 
-Undo prints category counts, elapsed time, up to ten example paths, every unprotected item and the location of displaced versions. `--verbose` lists every effect, including with `--dry-run`. Closing stdout, for example with `saqta undo 1 | head -1`, silences further output and lets the full restore finish.
+```console
+$ saqta undo 3
+undoing command 3
+restored deleted files: 2
+recreated directories: 1
+elapsed: 0.003 s
+example path: /home/you/projects/app/notes
+example path: /home/you/projects/app/notes/ideas.md
+example path: /home/you/projects/app/notes/todo.md
+```
 
-An interrupted M4 undo finishes with `saqta undo 1 --resume`. Its recovery plan
-makes each move, exchange and copy safe to replay. The recovery folder retains
-both pre-command and displaced versions. A partial undo from an older release
-still needs manual inspection of its recovery map.
+## Install
 
-`saqta gc --dry-run` previews retention. `saqta gc --older-than 7d --max-size 5GB`
-collects regenerable content after one day, then old commands, then oldest
-commands until under the size limit. It protects the newest three commands,
-commands that may still run, and interrupted undos. `--json` gives the plan
-and byte totals. Durations accept s, m, h, d and w; sizes accept decimal KB, MB
-and GB or binary KiB, MiB and GiB. Store size counts logical bytes in retained
-commands and versions, once per inode. Protected entries can exceed the limit.
-Undo labels collected paths as `expired (collected by gc)` and restores the rest.
-Log, show, status and undo, and every supervised command when it ends, can
-start GC in the background, at most once per day, so collection runs while an
-agent works even if nobody uses the CLI. After a command that created or kept
-files under a disk-backed `/tmp`, the same background collector expires copies
-of temp files that earlier agent commands created (see
-[temp rotation](docs/decisions/0040-temp-rotation.md)). A retained pre-image
-whose metadata changed keeps only its own commands until they reach the age
-limit. `saqta status` shows retained size, the last successful GC and any
-commands it kept.
+You need:
 
-The default store is `$XDG_DATA_HOME/saqta` or `$HOME/.local/share/saqta`. `SAQTA_HOME` overrides it. `SAQTA_MAX_COPY` limits individual copies in bytes, defaulting to 256 MiB. Hard-linked captures have no size limit. The journal reports uncaptured changes that could need undo as `not protected`. Saqta skips kernel and volatile filesystems, including tmpfs. When system `/tmp` is on a disk filesystem, its files are captured and classified as regenerable. A tmpfs `/tmp` is skipped like any other tmpfs. Append opens are captured too.
+- Linux on x86_64 with glibc 2.35 or newer (Ubuntu 22.04 or newer) and kernel
+  5.6 or newer. Kernel 6.6 or newer is faster. On Windows, use WSL2 with
+  Ubuntu 22.04 or newer.
+- git, and Claude Code installed in the same system as your projects. On
+  Windows, that means inside WSL.
+- Projects on the same filesystem as your home folder. In WSL, keep them under
+  `~`, not under `/mnt/c`.
 
-Two hard links modified in place may return as separate files. Capture does not promise power-loss durability or protect against hostile filesystem races. Status: alpha. Keep your usual backups.
+```sh
+curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.2/install.sh | sh
+```
 
-Rename-over capture can exceed the 25 µs added-cost target, especially when the
-command and supervisor share two SMT threads of one core. On the Ryzen 9 9900X
-under WSL2, the release build with synchronous wake-up added 88.75 µs with
-`taskset -c 0,1`, compared with 25.31 µs on unrestricted CPUs. These are medians
-of three runs of 20,000 operations. Review accepted this performance limit;
-capture and undo guarantees remain unchanged. See the M5 review bundle for the full measurement.
+The script installs `~/.local/bin/saqta` without sudo, checks the download
+against its checksum, and runs `saqta doctor` to check your machine. If it
+says `~/.local/bin` isn't on your PATH, open a new terminal. To build from
+source instead, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Run `cargo test --locked` and `SAQTA_FORCE_PROC_MEM=1 cargo test --locked --test capture` for the normal and forced memory fallback suites. `scripts/overhead.sh` measures a release build on fresh disposable fixtures. Its defaults are 20,000 operations and three repetitions; `N` and `REPS` override them. It is not run in CI.
+## Protect a project
 
-The design is described in [capture](docs/decisions/0004-capture.md), [journaling](docs/decisions/0005-journal.md), and [undo safety](docs/decisions/0006-undo-safety.md).
+```sh
+cd ~/my-project
+saqta init
+```
 
-The model harness runs 64 cases per property in `cargo test --locked`.
-`SAQTA_HARNESS_CASES=5000 cargo test --locked --test harness` runs the nightly
-workload. Saved seeds in `tests/harness.proptest-regressions` replay automatically.
-Ordinary runs replay the same cases every time: the properties use one fixed
-seed, `DEFAULT_SEED` in `tests/harness.rs` ([decision 0049](docs/decisions/0049-ordinary-runs-replay-a-fixed-seed.md)).
-`PROPTEST_RNG_SEED` overrides it; never set it to an empty string. The nightly
-workflow draws a fresh seed each night and prints it at the top of its log, in
-the job summary and in `harness-seed.txt` in the failure artifact. Replay a
-seed with the nightly case counts:
-`PROPTEST_RNG_SEED=<seed> SAQTA_HARNESS_CASES=5000 SAQTA_HARNESS_RULES_CASES=2000 PROPTEST_MAX_SHRINK_ITERS=20000 cargo test --locked --test harness`.
-A manual run of the harness workflow with no input replays the default seed
-(the merge check); its `seed` input takes a number or `random`.
-Failures keep fixtures, JSON operations, syscall results and journals under
-`target/saqta-tests/harness-*`. The harness uses `SAQTA_RULES=off` for explicit undo.
-One property, `holds_release_and_undo_keep_every_version`, runs with rules on in
-a Git project: agent commands under one session, with hand edits, release, undo
-of a release, dismiss and `undo --force` between them. It runs 8 cases by
-default and 2,000 nightly; `SAQTA_HARNESS_RULES_CASES` sets its count. The nightly and manual GitHub workflow uploads them
-on failure. The fixed-namespace syscall helper and `SAQTA_TEST_ABORT_AFTER` undo
-hook exist only in debug builds. Metadata-only changes are outside the model.
+Restart Claude Code in that folder, and ask Claude to run `saqta doctor`. It
+should say `this command runs under the shell prefix and a supervisor`.
 
-M4 decisions cover [resuming undo](docs/decisions/0009-resumable-undo.md),
-[retention](docs/decisions/0010-retention.md) and the
-[incremental index](docs/decisions/0011-incremental-index.md).
+Saqta protects only the projects you set up this way. `saqta init` adds
+Saqta's settings to `.claude/settings.local.json` and keeps that file out of
+git. `saqta uninstall` takes them out again. The
+[quick start](docs/quick-start.md) walks you through a safe first try.
+
+## When Saqta steps in
+
+Most commands just run. Saqta steps in only when a command destroys something
+you would almost certainly want back:
+
+| What the command did | What Saqta does |
+| --- | --- |
+| Deleted more than 200 files or 1 GB that git can't bring back, or more than 20 files in personal folders like Documents | Stops the command and puts back what git can't |
+| Threw away uncommitted edits that git doesn't have | Puts them back |
+| Deleted more than two untracked files that git doesn't ignore | Puts them back |
+| Deleted or replaced a precious file: `.env*`, `*.pem`, `*.key`, `id_*`, `*.db`, `*.sqlite*`, `*.kdbx` | Puts it back |
+| Deleted or replaced files inside `.git` without using git | Puts them back |
+| Deleted or replaced files in your Documents, Desktop, Downloads, Pictures or similar folders | Puts them back |
+| Anything else | Keeps the old versions for `saqta undo` and prints the ID |
+
+When Saqta puts files back, the command exits with code 77. Outside
+`.git` and personal folders, the agent's own work from the same session isn't
+held: Saqta doesn't stop an agent from cleaning up what it made itself. Commands
+you type yourself with `!` in Claude Code are kept for undo but never held.
+
+`saqta dismiss` and `saqta release` work only from your own terminal, so an
+agent can't approve its own command. The limits and file patterns are
+configurable: see [the rules](docs/reference/rules.md).
+
+## What Saqta is not
+
+- **Not a sandbox.** Commands run with your permissions. Saqta doesn't stop
+  network access, reading your files or using your secrets. It keeps versions
+  of files and puts them back.
+- **Built for a careless agent, not a hostile one.** A program that sets out
+  to get around Saqta can.
+- **It can't undo what leaves your machine:** a `git push`, a deploy, an API
+  call, a change to a remote database.
+- **It doesn't keep everything.** Saqta doesn't record memory-backed
+  filesystems such as `/dev/shm`, or changes made by processes outside the
+  command, such as the Docker daemon. An in-place change to a file larger than
+  256 MiB isn't copied. The line after the command says so, and
+  `saqta show ID` lists it as "not protected".
+- **It isn't a backup.** Kept versions last 7 days, and the oldest go first
+  once the store passes 5 GB. Copies of files that tools rebuild, such as
+  `node_modules` and build output, go after a day.
+- **sudo doesn't work inside protected commands.** Run commands that need sudo
+  yourself.
+
+More in [Safety and limits](docs/explanation/safety-and-limits.md).
+
+## How it works
+
+After `saqta init`, Claude Code starts each shell command through Saqta.
+Saqta runs the command under a small supervisor that uses Linux's seccomp to
+pause each system call that could destroy data: deleting a file, renaming over
+one, truncating it or opening it for writing. Before the call goes on, Saqta
+keeps the old version, as a hard link when it can and a copy when it must,
+and writes a line in the command's journal. Claude's own file edits are
+recorded too, through Claude Code's hooks.
+
+After the command, a few rules compare what was lost with what git still has.
+`saqta undo` plays a command's journal backwards and refuses rather than
+overwrite newer work. More in [How Saqta works](docs/explanation/how-it-works.md).
+
+## Status
+
+Alpha, version 0.1.0-alpha.2. Saqta has been tested with Claude Code on WSL2,
+in scripted sessions of real work and of deliberate accidents. Codex works
+through its project hooks ([guide](docs/guides/use-with-codex.md)). Support for
+more agents, such as Hermes, is planned.
+
+Every pull request runs about 660 tests on a real kernel. Among them is a
+model-based harness that plays random sequences of file changes, commands and
+undos, and checks that no version is ever lost. Each night it plays thousands
+more, from a fresh seed.
+
+## Documentation
+
+| Page | What's in it |
+| --- | --- |
+| [Quick start](docs/quick-start.md) | Install, protect a project, and see Saqta work, step by step |
+| [Guides](docs/guides/) | Undo a command, handle a hold, set up and remove projects, troubleshoot |
+| [Reference](docs/reference/) | Every command, the rules, configuration, where files live |
+| [How Saqta works](docs/explanation/how-it-works.md) | The supervisor, the journal and undo |
+| [Safety and limits](docs/explanation/safety-and-limits.md) | What Saqta protects you from, and what it doesn't |
+| [FAQ](docs/explanation/faq.md) | Saqta compared with git, Claude Code's checkpoints and sandboxes |
+
+## Contributing
+
+Bug reports and ideas are welcome in
+[issues](https://github.com/Alpi157/saqta/issues). To build, test or change
+Saqta, start with [CONTRIBUTING.md](CONTRIBUTING.md). Design decisions are
+recorded in [docs/decisions](docs/decisions/).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

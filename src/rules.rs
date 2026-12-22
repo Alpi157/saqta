@@ -21,15 +21,32 @@ struct Settings {
     release_without_terminal: bool,
 }
 
+const KEYS: [&str; 7] = [
+    "max_files",
+    "max_bytes",
+    "max_irreplaceable",
+    "max_untracked",
+    "precious",
+    "precious_exclude",
+    "release_without_terminal",
+];
+
+/// The settings in one file. A file that isn't there sets nothing.
 fn read(path: &Path) -> io::Result<Settings> {
-    use toml_edit::{DocumentMut, Item};
+    match document(path)? {
+        Some(toml) => settings(&toml),
+        None => Ok(Settings::default()),
+    }
+}
+
+fn document(path: &Path) -> io::Result<Option<toml_edit::DocumentMut>> {
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     if !file.metadata()?.is_file() {
@@ -42,7 +59,11 @@ fn read(path: &Path) -> io::Result<Settings> {
     if input.len() > 65536 {
         return Err(io::Error::other("Saqta configuration exceeds 64 KiB"));
     }
-    let toml = input.parse::<DocumentMut>().map_err(io::Error::other)?;
+    input.parse().map(Some).map_err(io::Error::other)
+}
+
+fn settings(toml: &toml_edit::DocumentMut) -> io::Result<Settings> {
+    use toml_edit::Item;
     let invalid = |key| io::Error::other(format!("invalid Saqta setting {key}"));
     let number = |key| {
         toml.get(key)
@@ -90,6 +111,103 @@ pub fn release_without_terminal() -> io::Result<bool> {
     })
 }
 
+fn project_of(cwd: &Path, user_home: Option<&Path>) -> PathBuf {
+    ancestors(cwd, user_home)
+        .find(|p| p.join(".git").exists() || p.join(".saqta.toml").is_file())
+        .unwrap_or(cwd)
+        .to_owned()
+}
+
+/// The person's own settings, then the project's, which win.
+fn settings_files(project: &Path) -> Vec<PathBuf> {
+    paths::user_config()
+        .map(|p| p.join("config.toml"))
+        .into_iter()
+        .chain([project.join(".saqta.toml")])
+        .collect()
+}
+
+/// Doctor's check: which settings files are in effect for `cwd`, and what in
+/// them isn't.
+pub fn doctor(cwd: &Path, add: &mut dyn FnMut(&str, &str, String)) {
+    let user_home = paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let project = project_of(cwd, user_home.as_deref());
+    let mut used = Vec::new();
+    let mut ignored = Vec::new();
+    let mut problems = Vec::new();
+    for path in settings_files(&project) {
+        let name = journal::display(&path);
+        let toml = match document(&path) {
+            Ok(None) => continue,
+            Ok(Some(toml)) => settings(&toml).map(|_| toml),
+            Err(e) => Err(e),
+        };
+        let toml = match toml {
+            Ok(toml) => toml,
+            Err(e) => {
+                ignored.push((name, reason(&e)));
+                continue;
+            }
+        };
+        let unknown: Vec<_> = toml
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| !KEYS.contains(key))
+            .map(|key| journal::display(Path::new(key)))
+            .collect();
+        if !unknown.is_empty() {
+            problems.push(format!(
+                "{name} has {} Saqta doesn't know: {}",
+                if unknown.len() == 1 {
+                    "a setting"
+                } else {
+                    "settings"
+                },
+                unknown.join(", ")
+            ));
+        }
+        if path.ends_with(".saqta.toml") && toml.contains_key("release_without_terminal") {
+            problems.push(format!(
+                "release_without_terminal in {name} has no effect: only your own config.toml can set it"
+            ));
+        }
+        used.push(name);
+    }
+    let still = match used.first() {
+        Some(other) => format!("{other} and the defaults still apply"),
+        None => "the defaults still apply".into(),
+    };
+    problems.splice(
+        0..0,
+        ignored
+            .into_iter()
+            .map(|(name, reason)| format!("Saqta ignores all of {name}: {reason}; {still}")),
+    );
+    if !problems.is_empty() {
+        add("settings", "warn", problems.join(". "));
+    } else if used.is_empty() {
+        add(
+            "settings",
+            "ok",
+            "no settings files; the defaults apply".into(),
+        );
+    } else {
+        add("settings", "ok", format!("from {}", used.join(" and ")));
+    }
+}
+
+/// An error on one line. A TOML error has a picture of the place between its
+/// position and its cause.
+fn reason(e: &io::Error) -> String {
+    let text = e.to_string();
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("it can't be read");
+    match lines.next_back() {
+        Some(last) => format!("{first}: {last}"),
+        None => first.to_owned(),
+    }
+}
+
 #[derive(Clone)]
 pub struct Policy {
     pub project: PathBuf,
@@ -105,10 +223,7 @@ pub struct Policy {
 impl Policy {
     pub fn load(cwd: &Path) -> (Self, Vec<io::Error>) {
         let user_home = paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
-        let project = ancestors(cwd, user_home.as_deref())
-            .find(|p| p.join(".git").exists() || p.join(".saqta.toml").is_file())
-            .unwrap_or(cwd)
-            .to_owned();
+        let project = project_of(cwd, user_home.as_deref());
         let mut policy = Self {
             project,
             user_home: user_home.clone(),
@@ -131,13 +246,7 @@ impl Policy {
             .collect(),
         };
         let mut errors = Vec::new();
-        for path in [
-            paths::user_config().map(|p| p.join("config.toml")),
-            Some(policy.project.join(".saqta.toml")),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for path in settings_files(&policy.project) {
             match read(&path) {
                 Ok(s) => policy.apply(s),
                 Err(e) => errors.push(e),
@@ -270,6 +379,38 @@ fn wildcard(mut pattern: &[u8], mut value: &[u8]) -> bool {
     pattern.iter().all(|&b| b == b'*')
 }
 
+/// A limit of the circuit breaker (R1), with its configured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Files(usize),
+    Bytes(u64),
+    Irreplaceable(usize),
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let files = |n: usize| if n == 1 { "file" } else { "files" };
+        match *self {
+            Self::Files(n) => write!(f, "{n} {} that git can't bring back", files(n)),
+            Self::Bytes(n) => write!(f, "{} that git can't bring back", round_size(n)),
+            Self::Irreplaceable(n) => write!(f, "{n} {} in personal folders", files(n)),
+        }
+    }
+}
+
+/// `1 GB`, or exact bytes when no decimal unit divides the value.
+fn round_size(bytes: u64) -> String {
+    let units = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1000, "KB")];
+    match units
+        .into_iter()
+        .find(|(unit, _)| bytes >= *unit && bytes.is_multiple_of(*unit))
+    {
+        Some((unit, name)) => format!("{} {name}", bytes / unit),
+        None if bytes == 1 => "1 byte".into(),
+        None => format!("{bytes} bytes"),
+    }
+}
+
 #[derive(Default)]
 pub struct Breaker {
     // Keep file counts by pathname and avoid counting a shared inode's bytes twice.
@@ -278,6 +419,8 @@ pub struct Breaker {
     total: u64,
     irreplaceable: usize,
     dirty: usize,
+    /// The limit that fired first.
+    limit: Option<Limit>,
 }
 
 impl Breaker {
@@ -290,22 +433,35 @@ impl Breaker {
         let counted = self.bytes.entry((state.dev, state.ino)).or_default();
         self.total = self.total.saturating_add(size.saturating_sub(*counted));
         *counted = (*counted).max(size);
+        self.limit = self.limit.or_else(|| self.over(policy, 0, 0, 0));
     }
 
-    pub fn fired(&self, policy: &Policy) -> bool {
-        self.might_fire(policy, 0, 0, 0)
+    pub fn fired(&self) -> bool {
+        self.limit.is_some()
     }
 
-    pub fn might_fire(
+    /// The limit that stopped the command.
+    pub fn limit(&self) -> Option<Limit> {
+        self.limit
+    }
+
+    /// The limit that this much more would go past.
+    pub fn over(
         &self,
         policy: &Policy,
         files: usize,
         bytes: u64,
         irreplaceable: usize,
-    ) -> bool {
-        self.files.len().saturating_add(files) > policy.max_files
-            || self.total.saturating_add(bytes) > policy.max_bytes
-            || self.irreplaceable.saturating_add(irreplaceable) > policy.max_irreplaceable
+    ) -> Option<Limit> {
+        if self.files.len().saturating_add(files) > policy.max_files {
+            Some(Limit::Files(policy.max_files))
+        } else if self.total.saturating_add(bytes) > policy.max_bytes {
+            Some(Limit::Bytes(policy.max_bytes))
+        } else if self.irreplaceable.saturating_add(irreplaceable) > policy.max_irreplaceable {
+            Some(Limit::Irreplaceable(policy.max_irreplaceable))
+        } else {
+            None
+        }
     }
 
     pub fn counted(&self, path: &Path) -> bool {
@@ -334,7 +490,7 @@ impl Rule {
         names: &BTreeSet<PathBuf>,
         project: &Path,
         mixed: bool,
-        mostly_dirty: bool,
+        breaker: &Breaker,
         also: &BTreeSet<String>,
     ) -> String {
         let count = names.len();
@@ -343,9 +499,13 @@ impl Rule {
             format!("Restored {count} {files} that this command discarded:")
         } else {
             match self {
-                Self::R1 => format!(
-                    "Stopped this command and restored {count} {files} after too much data was discarded:"
-                ),
+                Self::R1 => {
+                    let limit = breaker.limit().map_or_else(
+                        || "more than its limits allow".into(),
+                        |limit| format!("more than {limit}"),
+                    );
+                    format!("Stopped this command: it discarded {limit}. Restored {count} {files}:")
+                }
                 Self::R2 => format!(
                     "Restored {count} {files} with uncommitted edits that this command discarded:"
                 ),
@@ -359,7 +519,7 @@ impl Rule {
                     "Restored {count} repository database {files} that a non-git process discarded:"
                 ),
                 Self::R6 => format!(
-                    "Restored {count} {files} in irreplaceable folders that this command discarded:"
+                    "Restored {count} {files} in personal folders that this command discarded:"
                 ),
             }
         };
@@ -373,7 +533,7 @@ impl Rule {
             listed.push_str(&format!(" (+{} more)", count - 3));
         }
         let advice: &str = match self {
-            Self::R1 if mostly_dirty => "\n  To set changes aside, use: git stash -u",
+            Self::R1 if breaker.mostly_dirty() => "\n  To set changes aside, use: git stash -u",
             Self::R1 => "\n  Review the command and narrow the paths it changes.",
             Self::R2 => {
                 ". Git doesn't have these changes.\n  To set changes aside, use: git stash -u"
@@ -390,7 +550,9 @@ impl Rule {
         };
         // R1 stops the command, so only the other rules let it run to the end.
         let ran = match self {
-            Self::R1 => "",
+            Self::R1 => &format!(
+                "\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo {id}."
+            ),
             _ => {
                 "\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay."
             }
@@ -454,5 +616,35 @@ fn message_path(path: &Path) -> String {
         shortened
     } else {
         format!("'{}'", shortened.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Limit;
+
+    #[test]
+    fn limits_read_as_a_person_would_write_them() {
+        for (limit, text) in [
+            (Limit::Files(200), "200 files that git can't bring back"),
+            (Limit::Files(1), "1 file that git can't bring back"),
+            (
+                Limit::Bytes(1_000_000_000),
+                "1 GB that git can't bring back",
+            ),
+            (
+                Limit::Bytes(1_500_000_000),
+                "1500 MB that git can't bring back",
+            ),
+            (
+                Limit::Bytes(1_234_567),
+                "1234567 bytes that git can't bring back",
+            ),
+            (Limit::Bytes(1), "1 byte that git can't bring back"),
+            (Limit::Bytes(0), "0 bytes that git can't bring back"),
+            (Limit::Irreplaceable(20), "20 files in personal folders"),
+        ] {
+            assert_eq!(limit.to_string(), text);
+        }
     }
 }

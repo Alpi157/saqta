@@ -4,7 +4,7 @@ use std::{
     ffi::OsStr,
     fs,
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 fn doctor(s: &Sandbox) -> serde_json::Value {
@@ -356,4 +356,149 @@ fn doctor_fails_on_another_filesystem_than_the_store() {
             "{line}"
         );
     }
+}
+
+/// Doctor's settings check in `project`: status and advice. A warning alone
+/// never makes doctor fail.
+fn settings_check(s: &Sandbox, project: &Path) -> (String, String) {
+    let mut c = s.saqta(&["doctor", "--json"]);
+    c.current_dir(project);
+    let o = run(c);
+    assert_success(&o);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let c = check(&v, "settings").unwrap();
+    let text = |key: &str| c[key].as_str().unwrap().to_owned();
+    // The text form has the same line.
+    let mut text_form = s.saqta(&["doctor"]);
+    text_form.current_dir(project);
+    let o = run(text_form);
+    let line = format!("{}: settings: {}", text("status"), text("advice"));
+    assert!(
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l == line),
+        "{line}"
+    );
+    (text("status"), text("advice"))
+}
+
+#[test]
+fn doctor_says_which_settings_are_in_effect() {
+    let (s, p) = capture_fixture("doctor-settings");
+    init_project(&s, &p);
+    let folder = PathBuf::from(&s.env[OsStr::new("HOME")]).join(".config/saqta");
+    fs::create_dir_all(&folder).unwrap();
+    let (own, project) = (folder.join("config.toml"), p.join(".saqta.toml"));
+    let (a, b) = (own.display(), project.display());
+    let inside = p.join("src");
+    fs::create_dir(&inside).unwrap();
+    // Each case: config.toml, .saqta.toml, status, advice.
+    let cases: [(Option<&str>, Option<&str>, &str, String); 11] = [
+        (
+            None,
+            None,
+            "ok",
+            "no settings files; the defaults apply".into(),
+        ),
+        (Some("max_files = 500\n"), None, "ok", format!("from {a}")),
+        (None, Some("max_files = 500\n"), "ok", format!("from {b}")),
+        (
+            Some("release_without_terminal = true\n"),
+            Some(""),
+            "ok",
+            format!("from {a} and {b}"),
+        ),
+        // Ignored: the other file and the defaults still apply.
+        (
+            Some("max_files = \"500\"\n"),
+            None,
+            "warn",
+            format!(
+                "Saqta ignores all of {a}: invalid Saqta setting max_files; the defaults still apply"
+            ),
+        ),
+        (
+            Some("max_files = 500\n"),
+            Some("precious = \"*.csv\"\n"),
+            "warn",
+            format!(
+                "Saqta ignores all of {b}: invalid Saqta setting precious; {a} and the defaults still apply"
+            ),
+        ),
+        (
+            Some("max_files = -1\n"),
+            Some("max_bytes = 1.5\n"),
+            "warn",
+            format!(
+                "Saqta ignores all of {a}: invalid Saqta setting max_files; the defaults still apply. Saqta ignores all of {b}: invalid Saqta setting max_bytes; the defaults still apply"
+            ),
+        ),
+        // Unknown keys: the rest of the file is in effect.
+        (
+            Some("max_file = 500\n"),
+            None,
+            "warn",
+            format!("{a} has a setting Saqta doesn't know: max_file"),
+        ),
+        (
+            None,
+            Some("max_file = 500\nmax_files = 500\n[more]\nx = 1\n"),
+            "warn",
+            format!("{b} has settings Saqta doesn't know: max_file, more"),
+        ),
+        (
+            Some("max_files = \"500\"\n"),
+            Some("max_file = 5\n"),
+            "warn",
+            format!(
+                "Saqta ignores all of {a}: invalid Saqta setting max_files; {b} and the defaults still apply. {b} has a setting Saqta doesn't know: max_file"
+            ),
+        ),
+        (
+            None,
+            Some("release_without_terminal = true\n"),
+            "warn",
+            format!(
+                "release_without_terminal in {b} has no effect: only your own config.toml can set it"
+            ),
+        ),
+    ];
+    for (own_text, project_text, status, advice) in cases {
+        for (file, text) in [(&own, own_text), (&project, project_text)] {
+            let _ = fs::remove_file(file);
+            if let Some(text) = text {
+                fs::write(file, text).unwrap();
+            }
+        }
+        for place in [&p, &inside] {
+            assert_eq!(
+                settings_check(&s, place),
+                (status.to_owned(), advice.clone()),
+                "{own_text:?} {project_text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn doctor_puts_a_toml_error_on_one_line() {
+    let (s, p) = capture_fixture("doctor-settings-toml");
+    init_project(&s, &p);
+    let file = p.join(".saqta.toml");
+    fs::write(&file, "# mine\nmax_files 500\n").unwrap();
+    let (status, advice) = settings_check(&s, &p);
+    assert_eq!(status, "warn");
+    let start = format!(
+        "Saqta ignores all of {}: TOML parse error at line 2, column ",
+        file.display()
+    );
+    assert!(advice.starts_with(&start), "{advice}");
+    assert!(advice.ends_with("; the defaults still apply"), "{advice}");
+    note(advice);
+    fs::remove_file(&file).unwrap();
+    // Not a file at all.
+    fs::create_dir(&file).unwrap();
+    let (status, advice) = settings_check(&s, &p);
+    assert_eq!(status, "warn", "{advice}");
+    assert!(advice.contains("must be a regular file"), "{advice}");
 }

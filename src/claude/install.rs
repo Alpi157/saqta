@@ -84,13 +84,34 @@ pub fn deny_rules(home: &Path) -> Result<Vec<String>> {
         ]
         .map(String::from),
     );
-    for p in paths::protected_configs() {
-        let rule = absolute_rule(&p, !p.is_file())?;
-        if !rules.contains(&rule) {
-            rules.push(rule);
+    let (files, folders): (Vec<_>, Vec<_>) = paths::protected_configs()
+        .into_iter()
+        .partition(|p| p.is_file());
+    // A folder's rule covers the files in it. A config.toml that links to a
+    // file elsewhere needs its own.
+    let files = files.into_iter().filter(|file| {
+        let mut covered = folders.iter().map(PathBuf::as_path).chain([home]);
+        !covered.any(|folder| file.starts_with(folder))
+    });
+    for (paths, directory) in [(folders.clone(), true), (files.collect(), false)] {
+        for p in paths {
+            let rule = absolute_rule(&p, directory)?;
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
         }
     }
     Ok(rules)
+}
+
+/// Every deny rule that init writes, or that an older Saqta wrote: it gave a
+/// config.toml inside a covered folder a rule of its own.
+fn known_rules(home: &Path) -> Result<Vec<Value>> {
+    let mut rules = deny_rules(home)?;
+    for p in paths::protected_configs() {
+        rules.extend(absolute_rule(&p.join("config.toml"), false));
+    }
+    Ok(rules.into_iter().map(Value::from).collect())
 }
 
 fn script(binary: &Path) -> Vec<u8> {
@@ -278,10 +299,14 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
     // Every refusal, uninstall's first, comes before anything is written.
     let adopted = adopt(home, project, &mut rows, &binary_text)?;
     let configured = rows.iter().any(|r| r.project == key);
-    let repair = if configured && outdated(home, project, &binary)? {
-        plan_removal(home, &rows, &key)?
+    let reason = if configured {
+        outdated(home, project, &binary)?
     } else {
         None
+    };
+    let repair = match reason {
+        Some(reason) => plan_removal(home, &rows, &key)?.map(|plan| (plan, reason)),
+        None => None,
     };
     install::refuse_symlinks(&[&claude, &settings], "Claude Code")?;
     refuse_foreign_prefix(project, &script_text)?;
@@ -293,12 +318,7 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
             "{key} already held Saqta's settings, as a moved or copied project does; they are recorded now"
         ));
     }
-    if let Some(plan) = repair {
-        let reason = if install::missing(&settings) {
-            "its Claude Code settings file is gone"
-        } else {
-            "its Claude Code settings are from another saqta binary or an older version"
-        };
+    if let Some((plan, reason)) = repair {
         out.line(format_args!("Repairing {key}: {reason}"));
         // The prefix script stays: a running Claude Code uses it meanwhile.
         install::remove(home, &CLAUDE, &mut rows, plan, out)?;
@@ -344,16 +364,67 @@ pub fn init(home: &Path, project: &Path, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
-/// Whether a configured project needs a repair: its hooks, prefix or deny
-/// rules aren't the ones this binary writes, or the shared script runs another
-/// binary. A script that is only missing is simply written again.
-fn outdated(home: &Path, project: &Path, binary: &Path) -> Result<bool> {
+/// Why a configured project needs a repair, if it does: its hooks, prefix or
+/// deny rules aren't the ones this binary writes, or the shared script runs
+/// another binary. A script that is only missing is simply written again.
+fn outdated(home: &Path, project: &Path, binary: &Path) -> Result<Option<String>> {
+    const OTHER: &str = " (another saqta binary)";
     let c = check(home, project)?;
     let elsewhere = fs::read(script_path(home))
         .ok()
         .and_then(|b| script_binary(&b))
         .is_some_and(|b| b != binary);
-    Ok(elsewhere || !c.settings_ok())
+    if !elsewhere && c.settings_ok() {
+        return Ok(None);
+    }
+    let settings = project.join(SETTINGS);
+    let gone = install::missing(&settings);
+    let mut parts = Vec::new();
+    if !c.prefix_ok && !gone {
+        parts.push("shell prefix".into());
+    }
+    if elsewhere {
+        parts.push(format!("script{OTHER}"));
+    } else if !c.script_ok {
+        parts.push("script".into());
+    }
+    if c.hooks != c.hooks_expected && !gone {
+        let v = parse(&install::read_or_empty(&settings)?, &settings).unwrap_or(Value::Null);
+        let other = if runs_another(&v, binary) { OTHER } else { "" };
+        parts.push(format!("hooks {}/{}{other}", c.hooks, c.hooks_expected));
+    }
+    if c.rules != c.rules_expected && !gone {
+        parts.push(format!("deny rules {}/{}", c.rules, c.rules_expected));
+    }
+    let mut reasons = Vec::new();
+    if gone {
+        reasons.push("its Claude Code settings file is gone".to_owned());
+    }
+    if !parts.is_empty() {
+        reasons.push(format!("out of date: {}", parts.join(", ")));
+    }
+    Ok(Some(reasons.join("; ")))
+}
+
+/// Whether one of Saqta's hooks in these settings runs another saqta.
+fn runs_another(settings: &Value, binary: &Path) -> bool {
+    let groups = settings["hooks"].as_object().into_iter().flatten();
+    groups
+        .flat_map(|(_, groups)| groups.as_array().into_iter().flatten())
+        .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
+        .filter(|entry| is_saqta_hook(entry))
+        .any(|entry| entry["command"].as_str().map(Path::new) != Some(binary))
+}
+
+/// An exec-form entry that runs `saqta hook claude`, wherever that saqta is.
+fn is_saqta_hook(entry: &Value) -> bool {
+    let Some(command) = entry["command"].as_str() else {
+        return false;
+    };
+    let name = Path::new(command).file_name().unwrap_or_default();
+    // saqta-VERSION-TARGET is the name of a downloaded release file.
+    entry["args"] == json!(["hook", "claude"])
+        && (name == "saqta" || name.as_bytes().starts_with(b"saqta-"))
 }
 
 fn next_steps(out: &mut Out) {
@@ -495,7 +566,7 @@ fn without_ours(home: &Path, path: &Path, bytes: &[u8], binary: &str) -> Result<
     if !ours.take_out(&mut v, &nothing, path)? {
         return Ok(Part::Clean);
     }
-    let rules: Vec<Value> = deny_rules(&home)?.into_iter().map(Value::from).collect();
+    let rules = known_rules(&home)?;
     ours.rules = &rules;
     ours.take_out(&mut v, &nothing, path)?;
     left(&v, true)
@@ -513,16 +584,11 @@ struct Ours<'a> {
     rules: &'a [Value],
 }
 impl Ours<'_> {
-    /// An exec-form entry that runs `saqta hook claude`, wherever that saqta
-    /// is: a moved project may name an older one.
+    /// A moved project may name an older saqta, and the binary init used may
+    /// have another name.
     fn is_hook(&self, entry: &Value) -> bool {
-        let Some(command) = entry["command"].as_str() else {
-            return false;
-        };
-        let name = Path::new(command).file_name().unwrap_or_default();
-        // saqta-VERSION-TARGET is the name of a downloaded release file.
-        let saqta = name == "saqta" || name.as_bytes().starts_with(b"saqta-");
-        entry["args"] == json!(["hook", "claude"]) && (saqta || command == self.binary)
+        is_saqta_hook(entry)
+            || (entry["args"] == json!(["hook", "claude"]) && entry["command"] == self.binary)
     }
 
     /// Take Saqta's entries out of `v`, and what that empties unless `before`

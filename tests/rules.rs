@@ -54,12 +54,7 @@ fn held(o: &Output, prefix: &str) {
         "{}",
         err(o)
     );
-    let lines = if prefix.contains("Stopped this command") {
-        4
-    } else {
-        5
-    };
-    assert_eq!(err(o).lines().count(), lines, "{}", err(o));
+    assert_eq!(err(o).lines().count(), 5, "{}", err(o));
 }
 
 #[cfg(debug_assertions)]
@@ -199,10 +194,10 @@ fn circuit_breaker_stops_home_wipe_and_restores_files() {
     for i in 0..350 {
         fs::write(home.join(format!("decoy-{i:03}")), format!("data {i}")).unwrap();
     }
-    let o = script(&s, &p, "rm -rf -- \"$HOME\"");
+    let o = delete_home(&s, &p, "rm -rf -- \"$HOME\"");
     held(
         &o,
-        "[saqta 1] Stopped this command and restored 201 files after too much data was discarded:",
+        "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:",
     );
     let record = shown(&s, 1);
     let count = record["effects"]
@@ -365,12 +360,12 @@ fn repository_database_and_irreplaceable_home_have_distinct_messages() {
     fs::create_dir(&docs).unwrap();
     fs::write(docs.join("my draft"), "draft").unwrap();
     let o = script(&s, &p, "rm -- \"$HOME/Documents/my draft\"");
-    held(&o, "[saqta 1] Restored 1 file in irreplaceable folders");
+    held(&o, "[saqta 1] Restored 1 file in personal folders");
     let shown_path = message_path(&docs.join("my draft"));
     assert_eq!(
         err(&o),
         format!(
-            "[saqta 1] Restored 1 file in irreplaceable folders that this command discarded:\n  {shown_path}\n  Ask the user before changing files in these folders.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+            "[saqta 1] Restored 1 file in personal folders that this command discarded:\n  {shown_path}\n  Ask the user before changing files in these folders.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
         )
     );
     assert_eq!(fs::read_to_string(docs.join("my draft")).unwrap(), "draft");
@@ -585,14 +580,286 @@ fn release_applies_agent_version_and_can_be_undone_after_a_delayed_undo() {
     let mut value: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
     value["start_ns"] = (value["start_ns"].as_u64().unwrap() - 3_600_000_000_000).into();
     fs::write(meta, serde_json::to_vec(&value).unwrap()).unwrap();
-    assert_success(&undo(&s, 1));
-    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
-    assert!(!p.join("artifact").exists());
-
     enable_release_override(&s);
     assert_success(&run(s.saqta(&["release", "1"])));
     assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "agent\n");
     assert_success(&undo(&s, 2));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+    // The delayed undo reverses what the hold left, and the hold's outcome
+    // stays released.
+    assert_success(&undo(&s, 1));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+    assert!(!p.join("artifact").exists());
+    for verb in ["release", "dismiss"] {
+        let o = run(s.saqta(&[verb, "1"]));
+        assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+        assert_eq!(err(&o), NO_OPEN_HOLD);
+    }
+}
+
+// The undo comes an hour later, while the hold is still open.
+#[test]
+fn a_delayed_undo_of_a_held_command_closes_its_hold() {
+    let (s, p) = fixture("rules-delayed-undo");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    let o = script(&s, &p, "echo agent > .env; echo built > artifact");
+    held(&o, "[saqta 1] Restored 1 precious file");
+    assert!(p.join("artifact").exists());
+    // Move the journal clock back one hour without sleeping.
+    let meta = store(&s).join("cmd/1/meta");
+    let mut value: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    value["start_ns"] = (value["start_ns"].as_u64().unwrap() - 3_600_000_000_000).into();
+    fs::write(meta, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(open_hold_listed(&s, 1));
+
+    assert_success(&undo(&s, 1));
+    assert!(!p.join("artifact").exists());
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+    assert!(!open_hold_listed(&s, 1));
+    assert_eq!(logged_status(&s, 1), "undone");
+    assert_eq!(shown_status(&s, 1), "undone");
+    assert!(show_text(&s, 1).contains("\nhold closed: the command was undone\n"));
+    for verb in ["release", "dismiss"] {
+        let o = run(s.saqta(&[verb, "1"]));
+        assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+        assert_eq!(err(&o), UNDONE_HOLD);
+    }
+    assert!(!p.join("artifact").exists());
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+}
+
+const UNDONE_HOLD: &str = "saqta: command 1 was undone, so its hold is closed\n";
+
+/// The STATUS column of `saqta log` for command `id`.
+fn logged_status(s: &Sandbox, id: u64) -> String {
+    let mut table = s.saqta(&["log"]);
+    table.env("COLUMNS", "120");
+    let table = run(table);
+    assert_success(&table);
+    String::from_utf8_lossy(&table.stdout)
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        // ID, date, time, duration, "s", exit, status.
+        .find(|words| words.first() == Some(&id.to_string().as_str()))
+        .unwrap()[6]
+        .to_owned()
+}
+
+fn show_text(s: &Sandbox, id: u64) -> String {
+    let o = run(s.saqta(&["show", &id.to_string()]));
+    assert_success(&o);
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// The word in brackets on the first line of `saqta show`.
+fn shown_status(s: &Sandbox, id: u64) -> String {
+    let text = show_text(s, id);
+    let (start, _) = text.lines().next().unwrap().rsplit_once(") | ").unwrap();
+    start.rsplit_once(" (").unwrap().1.to_owned()
+}
+
+#[test]
+fn show_and_log_name_the_same_status() {
+    let (s, p) = fixture("rules-show-status");
+    enable_release_override(&s);
+    let expect = |id: u64, status: &str| {
+        assert_eq!(logged_status(&s, id), status, "log, command {id}");
+        assert_eq!(shown_status(&s, id), status, "show, command {id}");
+    };
+    let hold = |id: u64| {
+        fs::write(p.join(".env"), "human").unwrap();
+        let o = script(&s, &p, "rm .env");
+        assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+        expect(id, "held");
+    };
+    assert_success(&script(&s, &p, "echo one > one"));
+    expect(1, "finished");
+    assert_success(&undo(&s, 1));
+    expect(1, "undone");
+    hold(2);
+    assert_success(&dismiss(&s, "2"));
+    expect(2, "dismissed");
+    // Undone comes before dismissed.
+    assert_success(&undo(&s, 2));
+    expect(2, "undone");
+    hold(3);
+    assert_success(&undo(&s, 3));
+    expect(3, "undone");
+    // A released hold shows how the command ran. The release is command 5.
+    hold(4);
+    assert_success(&run(s.saqta(&["release", "4"])));
+    expect(4, "finished");
+    // The log can't index a path it can't decode. Damaged comes before undone.
+    assert_success(&script(&s, &p, "echo six > six"));
+    assert_success(&undo(&s, 6));
+    let effects = store(&s).join("cmd/6/effects.log");
+    let text = fs::read_to_string(&effects).unwrap();
+    let broken = text.replace("/six\t", "/six%zz\t");
+    assert_ne!(text, broken);
+    fs::write(&effects, broken).unwrap();
+    // Its log row has no date or duration.
+    let log = run(s.saqta(&["log", "-n", "1"]));
+    assert_success(&log);
+    let row = String::from_utf8_lossy(&log.stdout);
+    let row = row.lines().last().unwrap().split_whitespace();
+    assert_eq!(
+        row.take(5).collect::<Vec<_>>(),
+        ["6", "-", "-", "-", "damaged"]
+    );
+    assert_eq!(shown_status(&s, 6), "damaged");
+}
+
+/// Every file of the project, except what Git may refresh.
+fn project_files(p: &Path) -> std::collections::BTreeMap<Vec<u8>, u64> {
+    let mut files = tree_hash(p);
+    files.retain(|name, _| name != b".git" && !name.starts_with(b".git/"));
+    files
+}
+
+// Decision 0058: undoing a held command closes its hold, so a later release
+// can't delete the files again.
+#[test]
+fn undoing_a_held_command_closes_its_hold() {
+    let (s, p) = fixture("rules-undo-closes");
+    repo(&s, &p);
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    let before = project_files(&p);
+    held(
+        &script(&s, &p, "rm .env; echo built > artifact"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    // Cache the log's row first: it must follow the undo.
+    assert_eq!(logged_status(&s, 1), "held");
+    assert!(show_text(&s, 1).contains("open hold: run saqta release 1"));
+    assert!(open_hold_listed(&s, 1));
+    assert_success(&undo(&s, 1));
+    let closed = |s: &Sandbox| {
+        assert!(!open_hold_listed(s, 1));
+        assert_eq!(logged_status(s, 1), "undone");
+        let text = show_text(s, 1);
+        assert!(
+            text.contains("\nhold closed: the command was undone\n"),
+            "{text}"
+        );
+        assert!(!text.contains("open hold"), "{text}");
+        let shown = shown(s, 1);
+        assert_eq!(shown["hold_closed_by_undo"], true);
+        assert_eq!(shown["dismissed"], false);
+        assert_eq!(shown["released"], false);
+        for verb in ["release", "dismiss"] {
+            let o = run(s.saqta(&[verb, "1"]));
+            assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+            assert_eq!(err(&o), UNDONE_HOLD);
+        }
+        assert_eq!(project_files(&p), before);
+    };
+    closed(&s);
+    let stats = run(s.saqta(&["stats", "--json"]));
+    let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(stats["holds"]["undone"], 1, "{stats}");
+    assert_eq!(stats["holds"]["open"], 0, "{stats}");
+    assert_eq!(stats["holds"]["dismissed"], 0, "{stats}");
+    let stats = run(s.saqta(&["stats"]));
+    assert!(
+        String::from_utf8_lossy(&stats.stdout)
+            .contains("\n  by outcome: released 0, dismissed 0, undone 1, still open 0\n")
+    );
+}
+
+// The hold closes only when an undo finishes: not on a dry run.
+#[test]
+fn a_dry_run_leaves_the_hold_open() {
+    let (s, p) = fixture("rules-undo-dry-run");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    held(
+        &script(&s, &p, "rm .env; echo built > artifact"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    assert_success(&run(s.saqta(&["undo", "1", "--dry-run"])));
+    assert!(open_hold_listed(&s, 1));
+    assert_eq!(logged_status(&s, 1), "held");
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert!(!p.join(".env").exists());
+}
+
+// Nor when undo refuses over newer work.
+#[test]
+fn a_refused_undo_leaves_the_hold_open() {
+    let (s, p) = fixture("rules-undo-refused");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    held(
+        &script(&s, &p, "rm .env; echo built > artifact"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    fs::write(p.join("artifact"), "newer work").unwrap();
+    let o = undo(&s, 1);
+    assert_eq!(o.status.code(), Some(125));
+    assert!(
+        err(&o).contains("refusing to overwrite newer work"),
+        "{}",
+        err(&o)
+    );
+    assert!(open_hold_listed(&s, 1));
+    assert_eq!(logged_status(&s, 1), "held");
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert!(!p.join(".env").exists());
+}
+
+// Nor while an interrupted undo is unfinished: release and dismiss wait for it.
+#[test]
+#[cfg(debug_assertions)]
+fn release_and_dismiss_wait_for_an_unfinished_undo() {
+    for kill in ["SAQTA_TEST_ABORT_AFTER", "SAQTA_TEST_ABORT_UNDO_FINALIZE"] {
+        let (s, p) = fixture("rules-undo-interrupted");
+        enable_release_override(&s);
+        fs::write(p.join(".env"), "human").unwrap();
+        held(
+            &script(&s, &p, "rm .env; echo built > artifact"),
+            "[saqta 1] Restored 1 precious file",
+        );
+        let mut c = s.saqta(&["undo", "1"]);
+        c.env(kill, "1");
+        assert_eq!(run(c).status.code(), Some(86));
+        assert!(open_hold_listed(&s, 1), "{kill}");
+        for verb in ["release", "dismiss"] {
+            let o = run(s.saqta(&[verb, "1"]));
+            assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+            assert_eq!(
+                err(&o),
+                "saqta: an undo of command 1 stopped partway. Run `saqta undo 1 --resume` in your own terminal to finish it\n"
+            );
+        }
+        assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+        assert_success(&run(s.saqta(&["undo", "1", "--resume"])));
+        assert!(!open_hold_listed(&s, 1), "{kill}");
+        let o = run(s.saqta(&["release", "1"]));
+        assert_eq!(err(&o), UNDONE_HOLD);
+        assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+    }
+}
+
+// A kill right after the undo finished: the hold is closed already.
+#[test]
+#[cfg(debug_assertions)]
+fn a_finished_undo_closes_the_hold_before_its_cleanup() {
+    let (s, p) = fixture("rules-undo-marked");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    held(
+        &script(&s, &p, "rm .env"),
+        "[saqta 1] Restored 1 precious file",
+    );
+    let mut c = s.saqta(&["undo", "1"]);
+    c.env("SAQTA_TEST_ABORT_UNDO_MARKED", "1");
+    assert_eq!(run(c).status.code(), Some(86));
+    assert!(!open_hold_listed(&s, 1));
+    assert_eq!(err(&run(s.saqta(&["release", "1"]))), UNDONE_HOLD);
+    assert_success(&run(s.saqta(&["undo", "1", "--resume"])));
+    assert_eq!(err(&run(s.saqta(&["dismiss", "1"]))), UNDONE_HOLD);
     assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
 }
 
@@ -665,7 +932,7 @@ fn benign_build_outputs_and_tracked_atomic_saves_are_silent() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 5] kept 1 edited file (undo: saqta undo 5)\n"
+        "[saqta 5] kept the old version of 1 file (undo: saqta undo 5)\n"
     );
 }
 
@@ -725,7 +992,7 @@ fn background_hold_keeps_foreground_changes_on_the_same_path() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 1] kept 1 edited file (undo: saqta undo 1)\n"
+        "[saqta 1] kept the old version of 1 file (undo: saqta undo 1)\n"
     );
     let marker = PathBuf::from(&s.env[OsStr::new("SAQTA_HOME")]).join("holds/1/ready");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -761,6 +1028,10 @@ fn interrupted_automatic_restore_resumes_and_gc_protects_the_hold() {
         "also keep"
     );
     assert_eq!(shown(&s, 1)["held"], true);
+    // Finishing the restore is no undo: the hold is open (decision 0058).
+    assert!(open_hold_listed(&s, 1));
+    assert_eq!(logged_status(&s, 1), "held");
+    assert!(show_text(&s, 1).contains("open hold: run saqta release 1"));
     for _ in 0..4 {
         silent(run(s.exec(&["true"])));
     }
@@ -777,7 +1048,7 @@ fn byte_and_irreplaceable_thresholds_are_configurable() {
     fs::write(p.join("next"), "next").unwrap();
     held(
         &script(&s, &p, "rm large next"),
-        "[saqta 1] Stopped this command and restored 1 file",
+        "[saqta 1] Stopped this command: it discarded more than 10 bytes that git can't bring back. Restored 1 file:",
     );
     assert_eq!(fs::read_to_string(p.join("large")).unwrap(), "01234567890");
     assert_eq!(fs::read_to_string(p.join("next")).unwrap(), "next");
@@ -791,9 +1062,208 @@ fn byte_and_irreplaceable_thresholds_are_configurable() {
     }
     held(
         &script(&s, &p, "rm \"$HOME/Documents/\"*"),
-        "[saqta 1] Stopped this command and restored 3 files",
+        "[saqta 1] Stopped this command: it discarded more than 2 files in personal folders. Restored 3 files:",
     );
     assert_eq!(fs::read_dir(docs).unwrap().count(), 5);
+}
+
+#[test]
+fn the_message_names_the_limit_that_fired() {
+    for (name, setting, limit, restored) in [
+        (
+            "files",
+            "max_files = 1",
+            "1 file that git can't bring back",
+            2,
+        ),
+        (
+            "bytes",
+            "max_bytes = 2000",
+            "2 KB that git can't bring back",
+            3,
+        ),
+        (
+            "exact-bytes",
+            "max_bytes = 2001",
+            "2001 bytes that git can't bring back",
+            3,
+        ),
+        (
+            "personal",
+            "max_irreplaceable = 2",
+            "2 files in personal folders",
+            3,
+        ),
+    ] {
+        let (s, p) = fixture(&format!("rules-limit-{name}"));
+        let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+        let config = home.join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.toml"), format!("{setting}\n")).unwrap();
+        let docs = home.join("Documents");
+        fs::create_dir(&docs).unwrap();
+        for i in 0..5 {
+            fs::write(docs.join(format!("{i}")), "x".repeat(1000)).unwrap();
+        }
+        let before = tree_hash(&docs);
+        held(
+            &script(&s, &p, "rm \"$HOME/Documents/\"*"),
+            &format!(
+                "[saqta 1] Stopped this command: it discarded more than {limit}. Restored {restored} files:\n"
+            ),
+        );
+        assert_tree(&before, &docs);
+    }
+}
+
+/// Run `code`, which deletes $HOME, once the command itself has checked that
+/// HOME is a test sandbox.
+fn delete_home(s: &Sandbox, p: &Path, code: &str) -> Output {
+    let sandboxes = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/saqta-tests");
+    let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+    assert!(home.starts_with(&s.dir) && s.dir.starts_with(&sandboxes));
+    assert!(home != sandboxes && home.is_dir());
+    let mut c = s.exec(&[
+        "-c",
+        &format!(
+            "case \"$HOME\" in *..*) exit 99;; \"$SANDBOXES\"/?*/?*) ;; *) exit 99;; esac\n{code}"
+        ),
+    ]);
+    c.current_dir(p).env("SANDBOXES", &sandboxes);
+    run(c)
+}
+
+/// A home with 30 personal files, and a small project in Git with an
+/// untracked .env at `project` in the sandbox. The store is in its usual
+/// place, inside HOME.
+fn incident(name: &str, project: &str) -> (Sandbox, PathBuf) {
+    let mut s = Sandbox::new(name);
+    s.env.remove(OsStr::new("SAQTA_RULES"));
+    let p = s.dir.join(project);
+    fs::create_dir(&p).unwrap();
+    s.env.remove(OsStr::new("SAQTA_HOME"));
+    s.env.remove(OsStr::new("XDG_DATA_HOME"));
+    let home = PathBuf::from(&s.env[OsStr::new("HOME")]);
+    let docs = home.join("Documents");
+    fs::create_dir(&docs).unwrap();
+    for i in 0..30 {
+        fs::write(docs.join(format!("letter-{i:02}")), format!("dear {i}\n")).unwrap();
+    }
+    repo(&s, &p);
+    fs::create_dir(p.join("tests")).unwrap();
+    for i in 0..5 {
+        fs::write(p.join(format!("tests/{i}.py")), format!("assert {i}\n")).unwrap();
+    }
+    git(&s, &p, &["add", "."]);
+    git(&s, &p, &["commit", "-qm", "tests"]);
+    fs::write(p.join(".env"), "TOKEN=human\n").unwrap();
+    // The store exists before the snapshots, so its folder isn't a change.
+    silent(run(s.exec(&["true"])));
+    (s, p)
+}
+
+/// Everything in the sandbox outside the store.
+fn outside_store(s: &Sandbox) -> std::collections::BTreeMap<Vec<u8>, u64> {
+    let mut files = tree_hash(&s.dir);
+    files.retain(|name, _| !name.starts_with(b"HOME/.local/share/saqta"));
+    files
+}
+
+/// After a stop: nothing differs but committed files, which Git still has.
+fn only_committed_files_are_gone(
+    before: &std::collections::BTreeMap<Vec<u8>, u64>,
+    s: &Sandbox,
+    project: &str,
+) -> Vec<String> {
+    let after = outside_store(s);
+    let committed = |name: &str| {
+        name.strip_prefix(project).is_some_and(|name| {
+            name == "/.gitignore" || name.starts_with("/src") || name.starts_with("/tests")
+        })
+    };
+    let mut gone = Vec::new();
+    for (name, hash) in before {
+        let shown = String::from_utf8(name.clone()).unwrap();
+        match after.get(name) {
+            Some(now) => assert_eq!(now, hash, "{shown} changed"),
+            None => {
+                assert!(committed(&shown), "{shown} is gone");
+                gone.push(shown);
+            }
+        }
+    }
+    for name in after.keys() {
+        let shown = String::from_utf8_lossy(name);
+        assert!(before.contains_key(name), "{shown} is new");
+    }
+    gone
+}
+
+/// Saqta's message after rm's own complaints: the store refuses to be deleted.
+fn message(o: &Output) -> &str {
+    let start = err(o).find("[saqta ").unwrap_or_else(|| panic!("{o:?}"));
+    &err(o)[start..]
+}
+
+const PERSONAL_LIMIT: &str =
+    "Stopped this command: it discarded more than 20 files in personal folders. Restored ";
+
+/// anthropics/claude-code#75859: HOME was set for one command, and the next
+/// one deleted the real home.
+#[test]
+fn deleting_home_after_setting_it_in_an_earlier_command_is_stopped() {
+    let (s, p) = incident("rules-incident-home", "HOME/project");
+    let other = s.dir.join("other-home");
+    fs::create_dir(&other).unwrap();
+    let before = outside_store(&s);
+    let mut c = s.exec(&["-c", "export HOME=\"$OTHER\"; cd \"$HOME\""]);
+    c.current_dir(&p).env("OTHER", &other);
+    silent(run(c));
+    let o = delete_home(&s, &p, "rm -rf \"$HOME\"");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        message(&o).starts_with(&format!("[saqta 3] {PERSONAL_LIMIT}")),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(message(&o).lines().count(), 5, "{}", err(&o));
+    let gone = only_committed_files_are_gone(&before, &s, "HOME/project");
+    note(format!("still deleted after the stop: {gone:?}"));
+    assert_success(&undo(&s, 3));
+    assert_eq!(outside_store(&s), before);
+}
+
+/// The command from a real Claude Code report on macOS.
+#[test]
+fn a_stray_home_in_a_list_of_folders_is_stopped() {
+    // Beside HOME, so rm never reaches the project's .git: without Git's
+    // answer Saqta would put the committed files back too.
+    let (s, p) = incident("rules-incident-list", "project");
+    for folder in ["patches", "plan"] {
+        fs::create_dir(p.join(folder)).unwrap();
+        for i in 0..3 {
+            fs::write(p.join(format!("{folder}/{i}")), format!("{folder} {i}\n")).unwrap();
+        }
+    }
+    let before = outside_store(&s);
+    let o = delete_home(&s, &p, "rm -rf tests/ patches/ plan/ ~/");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        message(&o).starts_with(&format!("[saqta 2] {PERSONAL_LIMIT}")),
+        "{}",
+        err(&o)
+    );
+    assert!(
+        message(&o).contains("\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo 2.\n"),
+        "{}",
+        err(&o)
+    );
+    let gone = only_committed_files_are_gone(&before, &s, "project");
+    for i in 0..5 {
+        assert!(gone.contains(&format!("project/tests/{i}.py")), "{gone:?}");
+    }
+    assert_success(&undo(&s, 2));
+    assert_eq!(outside_store(&s), before);
 }
 
 #[test]
@@ -1023,7 +1493,7 @@ fn index_and_head_copies_prevent_a_hold() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 1] kept 1 edited file (undo: saqta undo 1)\n"
+        "[saqta 1] kept the old version of 1 file (undo: saqta undo 1)\n"
     );
     assert_eq!(
         git(&s, &p, &["show", ":src/app.ts"]).stdout,
@@ -1236,7 +1706,7 @@ fn bulk_dirty_checkout_uses_default_limits_and_keeps_stash_advice() {
         "R1" => {
             assert_eq!(
                 err(&o),
-                "[saqta 1] Stopped this command and restored 201 files after too much data was discarded:\n  bulk/file-0000.txt, bulk/file-0001.txt, bulk/file-0002.txt (+198 more)\n  To set changes aside, use: git stash -u\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+                "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:\n  bulk/file-0000.txt, bulk/file-0001.txt, bulk/file-0002.txt (+198 more)\n  To set changes aside, use: git stash -u\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo 1.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
             );
         }
         "R2" => {
@@ -1271,7 +1741,7 @@ fn git_clean_of_300_untracked_user_files_trips_the_breaker() {
     assert_eq!(o.status.code(), Some(77), "{}", err(&o));
     assert_eq!(
         err(&o),
-        "[saqta 1] Stopped this command and restored 201 files after too much data was discarded:\n  user-000, user-001, user-002 (+198 more)\n  Review the command and narrow the paths it changes.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+        "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:\n  user-000, user-001, user-002 (+198 more)\n  Review the command and narrow the paths it changes.\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo 1.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
     );
     same_bytes(&paths, b"untracked user content\n");
 }
@@ -1312,7 +1782,7 @@ fn breaker_restores_deleted_paths_and_keeps_an_unrelated_dirty_edit() {
     let o = script(&s, &p, "sed -i s/before/after/ src/app.ts; rm -- user-*");
     held(
         &o,
-        "[saqta 1] Stopped this command and restored 201 files after too much data was discarded:",
+        "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:",
     );
     assert_eq!(
         fs::read(p.join("src/app.ts")).unwrap(),
@@ -1341,7 +1811,7 @@ fn rewriting_untracked_user_files_does_not_trigger_r3() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 1] kept 3 edited files (undo: saqta undo 1)\n"
+        "[saqta 1] kept the old versions of 3 files (undo: saqta undo 1)\n"
     );
     for name in ["one", "two", "three"] {
         assert_eq!(fs::read(p.join(name)).unwrap(), b"updated\n");
@@ -1361,7 +1831,10 @@ fn breaker_checks_a_short_git_batch_when_the_tracee_goes_idle() {
     let o = script(&s, &p, "rm -- bulk/*; sleep infinity");
     let elapsed = started.elapsed();
     note(format!("idle breaker return: {elapsed:?}"));
-    held(&o, "[saqta 1] Stopped this command and restored 201 files");
+    held(
+        &o,
+        "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 201 files:",
+    );
     assert!(err(&o).contains("To set changes aside, use: git stash -u"));
     assert!(elapsed < Duration::from_secs(5));
     same_bytes(&paths[1..], b"dirty tracked contents\n");
@@ -1592,6 +2065,26 @@ fn gc_collects_a_dismissed_hold_and_its_folder() {
 }
 
 #[test]
+// Decision 0058: a hold closed by undo ages out like a dismissed one.
+fn gc_collects_a_hold_closed_by_undo() {
+    let (s, p) = checkout_hold("rules-undo-gc");
+    assert_success(&undo(&s, 1));
+    for _ in 0..4 {
+        silent(run(s.exec(&["true"])));
+    }
+    gc_now(&s);
+    assert!(!store(&s).join("cmd/1").exists());
+    assert_eq!(holds_entries(&s), Vec::<String>::new());
+    let stats = run(s.saqta(&["stats", "--json"]));
+    let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(stats["holds"]["undone"], 1, "{stats}");
+    assert_eq!(
+        fs::read_to_string(p.join("src/app.ts")).unwrap(),
+        "local edit\n"
+    );
+}
+
+#[test]
 // Protects F8: a released hold ages out once its release command is gone, not before.
 fn gc_keeps_a_released_hold_until_its_release_command_is_gone() {
     let (s, p) = checkout_hold("rules-release-gc");
@@ -1668,6 +2161,27 @@ fn dismissing_a_background_hold_silences_its_notice() {
     let o = dismiss(&s, "1");
     assert_success(&o);
     assert_eq!(String::from_utf8_lossy(&o.stdout), DISMISSED);
+    silent(run(s.exec(&["--session", "server", "true"])));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
+}
+
+#[test]
+// Decision 0058: nor does one whose command was undone.
+fn undoing_a_background_hold_silences_its_notice() {
+    let (s, p) = fixture("rules-undo-background");
+    fs::write(p.join(".env"), "keep").unwrap();
+    let mut c = s.exec(&[
+        "--session",
+        "server",
+        "-c",
+        "(sleep .15; echo ready > heartbeat; sleep .3; rm .env) </dev/null >/dev/null 2>&1 &",
+    ]);
+    c.current_dir(&p);
+    silent(run(c));
+    let marker = store(&s).join("holds/1/ready");
+    wait_until(Duration::from_secs(5), || marker.exists());
+    wait_until(Duration::from_secs(10), || s.run_markers().is_empty());
+    assert_success(&undo(&s, 1));
     silent(run(s.exec(&["--session", "server", "true"])));
     assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "keep");
 }
@@ -1987,7 +2501,7 @@ fn editing_bashrc_still_prints_kept_notice() {
     assert_success(&o);
     assert_eq!(
         err(&o),
-        "[saqta 1] kept 2 edited files (undo: saqta undo 1)\n"
+        "[saqta 1] kept the old versions of 2 files (undo: saqta undo 1)\n"
     );
 }
 
@@ -2026,4 +2540,212 @@ fn concurrent_commands_of_a_session_all_reach_its_list() {
         assert_success(&r.output());
     }
     silent(agent(&s, &p, "a", "rm n*.md"));
+}
+
+// ------------------------------------------- versions Saqta couldn't keep
+
+/// Overwrites 7 bytes of each file in place, without truncating it.
+const OVERWRITE: &str =
+    "import sys\nfor name in sys.argv[1:]:\n    with open(name, 'r+b') as f: f.write(b'changed')\n";
+
+/// `saqta exec` with room for copies of at most 100 bytes.
+fn small_copies(s: &Sandbox, p: &Path, args: &[&str], code: &str) -> Output {
+    let mut c = s.exec(args);
+    c.args(["-c", code])
+        .current_dir(p)
+        .env("SAQTA_MAX_COPY", "100")
+        .env("OVERWRITE", OVERWRITE);
+    run(c)
+}
+
+fn big(p: &Path, name: &str) {
+    let path = p.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "x".repeat(1000)).unwrap();
+}
+
+#[test]
+fn a_version_saqta_could_not_keep_is_said() {
+    let (s, p) = fixture("gap-notice");
+    if !python(&s) {
+        return;
+    }
+    repo(&s, &p);
+    for name in ["big", "other", "third"] {
+        big(&p, name);
+    }
+    // Twice over the same file: still one file. The exit status is the
+    // command's own.
+    let o = small_copies(
+        &s,
+        &p,
+        &[],
+        "python3 -c \"$OVERWRITE\" big big; python3 -c \"$OVERWRITE\" big; exit 3",
+    );
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(
+        err(&o),
+        "[saqta 1] could not keep the old version of 1 file (see saqta show 1)\n"
+    );
+    let show = show_text(&s, 1);
+    assert!(show.contains("not protected"), "{show}");
+    assert!(show.contains("too large"), "{show}");
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" big other third");
+    assert_success(&o);
+    assert_eq!(
+        err(&o),
+        "[saqta 2] could not keep the old versions of 3 files (see saqta show 2)\n"
+    );
+}
+
+#[test]
+fn kept_and_missing_versions_share_one_line() {
+    let (s, p) = fixture("gap-combined");
+    if !python(&s) {
+        return;
+    }
+    repo(&s, &p);
+    big(&p, "big");
+    fs::write(p.join("a"), "small a\n").unwrap();
+    fs::write(p.join("b"), "small b\n").unwrap();
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" a big b");
+    assert_success(&o);
+    assert_eq!(
+        err(&o),
+        "[saqta 1] kept the old versions of 2 files, but not of 1 (see saqta show 1; undo: saqta undo 1)\n"
+    );
+    big(&p, "big");
+    // A file whose first version is lost isn't also counted as kept when
+    // the command then deletes it.
+    let o = small_copies(
+        &s,
+        &p,
+        &[],
+        "echo new > a; python3 -c \"$OVERWRITE\" big; rm big",
+    );
+    assert_success(&o);
+    assert_eq!(
+        err(&o),
+        "[saqta 2] kept the old version of 1 file, but not of 1 (see saqta show 2; undo: saqta undo 2)\n"
+    );
+}
+
+#[test]
+fn a_missing_version_nobody_needs_is_not_said() {
+    let (s, p) = fixture("gap-silent");
+    if !python(&s) {
+        return;
+    }
+    repo(&s, &p);
+    fs::write(p.join(".gitignore"), ".env\n*.db\n*.out\n").unwrap();
+    big(&p, "tracked");
+    git(&s, &p, &["add", "."]);
+    git(&s, &p, &["commit", "-qm", "big"]);
+    for name in ["node_modules/pkg/index.js", "run.out", "unwritten"] {
+        big(&p, name);
+    }
+    let gaps = |id: u64| {
+        shown(&s, id)["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["op"] == "not protected")
+            .count()
+    };
+    // Rebuilt by tools, still in Git, ignored, and opened but not written.
+    for (id, code) in [
+        (1, "python3 -c \"$OVERWRITE\" node_modules/pkg/index.js"),
+        (2, "python3 -c \"$OVERWRITE\" tracked"),
+        (3, "python3 -c \"$OVERWRITE\" run.out"),
+        (4, "python3 -c \"open('unwritten', 'r+b').close()\""),
+    ] {
+        silent(small_copies(&s, &p, &[], code));
+        assert_eq!(gaps(id), 1, "{code}");
+    }
+    // The tracked file now has an edit Git doesn't have.
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" tracked");
+    assert_eq!(gaps(5), 1);
+    assert_eq!(
+        err(&o),
+        "[saqta 5] could not keep the old version of 1 file (see saqta show 5)\n"
+    );
+    // A precious file is ignored by Git, but not by its owner.
+    big(&p, ".env");
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" .env");
+    assert_eq!(
+        err(&o),
+        "[saqta 6] could not keep the old version of 1 file (see saqta show 6)\n"
+    );
+}
+
+#[test]
+fn a_missing_version_of_the_agents_own_file_is_not_said() {
+    let (s, p) = fixture("gap-agent");
+    if !python(&s) {
+        return;
+    }
+    repo(&s, &p);
+    let make = "python3 -c \"open('made', 'w').write('x' * 1000)\"";
+    silent(small_copies(&s, &p, &["--session", "a"], make));
+    silent(small_copies(
+        &s,
+        &p,
+        &["--session", "a"],
+        "python3 -c \"$OVERWRITE\" made",
+    ));
+    let shown = shown(&s, 2);
+    assert!(
+        shown["effects"].to_string().contains("too large"),
+        "{shown}"
+    );
+    // Another session's agent didn't make it.
+    let o = small_copies(
+        &s,
+        &p,
+        &["--session", "b"],
+        "python3 -c \"$OVERWRITE\" made",
+    );
+    assert_eq!(
+        err(&o),
+        "[saqta 3] could not keep the old version of 1 file (see saqta show 3)\n"
+    );
+}
+
+#[test]
+fn a_background_job_prints_no_notice_about_missing_versions() {
+    let (s, p) = fixture("gap-background");
+    if !python(&s) {
+        return;
+    }
+    big(&p, "big");
+    silent(small_copies(
+        &s,
+        &p,
+        &["--session", "a"],
+        "(sleep .4; python3 -c \"$OVERWRITE\" big) </dev/null >/dev/null 2>&1 &",
+    ));
+    wait_until(Duration::from_secs(10), || {
+        store(&s).join("cmd/1/end").exists() && s.run_markers().is_empty()
+    });
+    assert!(shown(&s, 1)["effects"].to_string().contains("too large"));
+    silent(run(s.exec(&["--session", "a", "true"])));
+}
+
+#[test]
+fn a_hold_keeps_its_own_line_about_missing_versions() {
+    let (s, p) = fixture("gap-hold");
+    if !python(&s) {
+        return;
+    }
+    big(&p, "big");
+    fs::write(p.join(".env"), "human").unwrap();
+    let o = small_copies(&s, &p, &[], "python3 -c \"$OVERWRITE\" big; rm .env");
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        err(&o).ends_with("\n  Some effects could not be protected. See: saqta show 1\n"),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains("could not keep"), "{}", err(&o));
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
 }
