@@ -393,7 +393,7 @@ fn doctor_says_which_settings_are_in_effect() {
     let inside = p.join("src");
     fs::create_dir(&inside).unwrap();
     // Each case: config.toml, .saqta.toml, status, advice.
-    let cases: [(Option<&str>, Option<&str>, &str, String); 11] = [
+    let cases: [(Option<&str>, Option<&str>, &str, String); 16] = [
         (
             None,
             None,
@@ -401,7 +401,7 @@ fn doctor_says_which_settings_are_in_effect() {
             "no settings files; the defaults apply".into(),
         ),
         (Some("max_files = 500\n"), None, "ok", format!("from {a}")),
-        (None, Some("max_files = 500\n"), "ok", format!("from {b}")),
+        (None, Some("max_files = 100\n"), "ok", format!("from {b}")),
         (
             Some("release_without_terminal = true\n"),
             Some(""),
@@ -442,7 +442,7 @@ fn doctor_says_which_settings_are_in_effect() {
         ),
         (
             None,
-            Some("max_file = 500\nmax_files = 500\n[more]\nx = 1\n"),
+            Some("max_file = 500\nmax_files = 100\n[more]\nx = 1\n"),
             "warn",
             format!("{b} has settings Saqta doesn't know: max_file, more"),
         ),
@@ -462,6 +462,48 @@ fn doctor_says_which_settings_are_in_effect() {
                 "release_without_terminal in {b} has no effect: only your own config.toml can set it"
             ),
         ),
+        // A project's file can't loosen a rule. Each such setting is named.
+        (
+            None,
+            Some("max_files = 500\nmax_untracked = 0\n"),
+            "warn",
+            format!(
+                "max_files in {b} has no effect: a project's file can only lower a limit, and this one is already 200; to raise it, set it in your own config.toml"
+            ),
+        ),
+        (
+            Some("max_bytes = 10\nmax_irreplaceable = 5\nmax_untracked = 1\n"),
+            Some("max_bytes = 11\nmax_irreplaceable = 6\nmax_untracked = 2\n"),
+            "warn",
+            [("max_bytes", 10), ("max_irreplaceable", 5), ("max_untracked", 1)]
+                .map(|(key, own)| {
+                    format!(
+                        "{key} in {b} has no effect: a project's file can only lower a limit, and this one is already {own}; to raise it, set it in your own config.toml"
+                    )
+                })
+                .join(". "),
+        ),
+        (
+            None,
+            Some("precious_exclude = [\"*\"]\n"),
+            "warn",
+            format!(
+                "precious_exclude in {b} has no effect: a project's file can only add precious files; set it in your own config.toml"
+            ),
+        ),
+        // Nothing is lost here, so there is nothing to say.
+        (
+            None,
+            Some("max_files = 200\nprecious_exclude = []\n"),
+            "ok",
+            format!("from {b}"),
+        ),
+        (
+            Some("max_files = 500\n"),
+            Some("max_files = 500\n"),
+            "ok",
+            format!("from {a} and {b}"),
+        ),
     ];
     for (own_text, project_text, status, advice) in cases {
         for (file, text) in [(&own, own_text), (&project, project_text)] {
@@ -478,6 +520,48 @@ fn doctor_says_which_settings_are_in_effect() {
             );
         }
     }
+}
+
+/// Every `.saqta.toml` from the project's root to the folder doctor runs in.
+#[test]
+fn doctor_names_every_project_settings_file() {
+    let (s, p) = capture_fixture("doctor-settings-several");
+    init_project(&s, &p);
+    let own = PathBuf::from(&s.env[OsStr::new("HOME")]).join(".config/saqta/config.toml");
+    let inside = p.join("src/app");
+    for folder in [own.parent().unwrap(), &inside] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let files = [
+        p.join(".saqta.toml"),
+        p.join("src/.saqta.toml"),
+        inside.join(".saqta.toml"),
+    ];
+    for file in files.iter().chain([&own]) {
+        fs::write(file, "max_files = 100\n").unwrap();
+    }
+    let [a, b, c] = files.each_ref().map(|p| p.display());
+    let own = own.display();
+    assert_eq!(
+        settings_check(&s, &p),
+        ("ok".into(), format!("from {own} and {a}"))
+    );
+    assert_eq!(
+        settings_check(&s, &inside),
+        ("ok".into(), format!("from {own}, {a}, {b} and {c}"))
+    );
+    // One is ignored whole, one has a setting without effect.
+    fs::write(&files[1], "max_files = \"1\"\n").unwrap();
+    fs::write(&files[2], "max_files = 101\n").unwrap();
+    assert_eq!(
+        settings_check(&s, &inside),
+        (
+            "warn".into(),
+            format!(
+                "Saqta ignores all of {b}: invalid Saqta setting max_files; {own}, {a}, {c} and the defaults still apply. max_files in {c} has no effect: a project's file can only lower a limit, and this one is already 100; to raise it, set it in your own config.toml"
+            )
+        )
+    );
 }
 
 #[test]

@@ -60,6 +60,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0054](0054-which-git-saqta-trusts.md) Which git Saqta trusts
 - [0058](0058-undo-closes-a-hold.md) Undo closes a hold
 - [0059](0059-git-updates-shared-agent-settings.md) Git updates the agent settings a team shares
+- [0060](0060-project-settings-only-tighten.md) A project's settings only make the rules stricter
 
 ## Claude Code
 

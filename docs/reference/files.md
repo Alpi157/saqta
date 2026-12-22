@@ -18,7 +18,7 @@ Everything Saqta keeps stays on your machine. Nothing is sent anywhere.
 | `.codex/hooks.json`, `.codex/config.toml` | Saqta's Codex hooks and sandbox setting, if you ran `saqta init --codex`. |
 | `.git/info/exclude` | One line per file above, so git ignores them. Files git already tracks are left out. |
 | `FILE.saqta-backup` | A copy of each of those files from before Saqta first changed it. |
-| `.saqta.toml` | Settings for this project, if someone made the file. |
+| `.saqta.toml` | Stricter settings for this project, if someone made the file. A subfolder can have one too. |
 
 `saqta uninstall` puts those files back as they were, or takes only Saqta's
 entries out if you changed them since. The backups stay.

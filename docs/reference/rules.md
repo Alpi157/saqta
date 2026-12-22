@@ -106,7 +106,7 @@ file is kept for undo unless another rule applies.
 
 A command deletes or replaces a file that is usually secret or one of a kind.
 By default these match `.env*`, `*.pem`, `*.key`, `id_*`, `*.sqlite*`, `*.db`
-and `*.kdbx`. You can add patterns and exclude files; see
+and `*.kdbx`. You can add patterns, and exclude files in your own settings; see
 [configuration](configuration.md). A copy that `git stash` keeps counts as
 safe.
 

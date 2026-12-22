@@ -20,7 +20,7 @@ line begins with a level:
 | `SAQTA_HOME` | `fail`: the project is on another filesystem than the store. `warn`: Saqta can't write there, or others can read it. | Keep projects on the same filesystem as your home folder. Run `chmod 700` on the store folder. |
 | `PATH` | `warn`: typing `saqta` runs another copy. `info`: `saqta` isn't on your PATH yet. | Remove the copy you don't use. After a fresh install, open a new terminal. |
 | `git` | `warn`: Saqta trusts no git, so its rules can't tell which files git still has, or it passed over one on your PATH. The line says which and why. | If it trusts none, install git from your system's packages, for example `sudo apt install git`. |
-| `settings` | `warn`: Saqta ignores a settings file it can't read, a setting it doesn't know, or `release_without_terminal` in a project's `.saqta.toml`. The line names the file and the reason. | Fix that file. See [Configuration](../reference/configuration.md). |
+| `settings` | `warn`: Saqta ignores a settings file it can't read, a setting it doesn't know, or one that has no effect in a project's `.saqta.toml`, such as a higher limit. The line names the file and the reason. | Fix that file. To make a rule looser, use your own `config.toml`. See [Configuration](../reference/configuration.md). |
 | `claude` | `warn`: Claude Code didn't report its version. | Check that `claude --version` works. |
 | `Claude Code commands` | `warn`: Saqta didn't recognize some of Claude's commands lately. Claude Code may have changed how it runs them. | Update Saqta, or [report it](#report-a-problem) with the output of `saqta stats`. |
 | `Claude Code` | `warn`, inside Claude Code: this project isn't set up. | Run `saqta init` in your own terminal. |

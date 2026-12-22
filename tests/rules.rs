@@ -287,9 +287,12 @@ fn install_restores_precious_and_project_overrides_apply() {
     fs::write(p.join(".env"), "secret").unwrap();
     fs::write(p.join("private.data"), "sensitive").unwrap();
     fs::write(p.join("demo.pem"), "fake").unwrap();
+    fs::write(p.join(".saqta.toml"), "precious = ['*.data']\n").unwrap();
+    let config = PathBuf::from(&s.env[OsStr::new("HOME")]).join(".config/saqta");
+    fs::create_dir_all(&config).unwrap();
     fs::write(
-        p.join(".saqta.toml"),
-        "precious = ['*.data']\nprecious_exclude = ['demo.pem']\n",
+        config.join("config.toml"),
+        "precious_exclude = ['demo.pem']\n",
     )
     .unwrap();
     let o = script(&s, &p, "echo default > .env; rm -- private.data demo.pem");
