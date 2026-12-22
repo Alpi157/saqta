@@ -53,6 +53,12 @@ alpha releases may change behavior between versions.
   from a hold and from `saqta undo`. A path where a program made a new file
   after the command is left as it is, the other files are put back, and the
   message names it. Before, one such file meant that nothing was restored.
+- One kept version that is gone from the store, or is not the file that the
+  command removed, no longer makes its command unreadable. `saqta show` and
+  `saqta log` name the entry, a hold leaves that path out, and
+  `saqta undo ID --force` brings back everything else. Before, a server that
+  renamed a file at the wrong moment could leave a command that no `undo`
+  could read, with every other kept file stuck in the store.
 
 ## 0.1.0-alpha.2 (2026-12-22)
 

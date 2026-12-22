@@ -158,6 +158,18 @@ waits for you to approve an edit, the call is `pending`, and undo refuses it.
   That file was larger than the copy limit, which is 256 MiB unless you
   [change it](../reference/configuration.md). For this example it was lowered
   to 100 bytes.
+- **A kept version that is gone or is another file.** If a file in the store
+  was removed or replaced, undo refuses and names the path:
+  ```text
+  pre-image missing for /home/you/shop/state.json: its kept version is gone from the store; nothing restored. Run `saqta undo 4 --force` to undo the rest
+  ```
+  `--force` undoes everything else. A file that it finds in the store in that
+  place goes to the undo folder. `saqta show ID` and `saqta log` name the entry.
+- **A database that its own program emptied.** If a command deleted or replaced
+  a SQLite database that an app had open, the app can empty its old file
+  afterwards or cut it short. Saqta then doesn't put that file back as if it
+  were whole: the message says that the program that had it open emptied it,
+  and `--force` undoes the rest.
 - **Commands Saqta has cleaned up**, after 7 days, or sooner once the store
   passes 5 GB. They're gone from `saqta log` too. Copies of files that tools
   rebuild go after a day and show as `expired (collected by gc)`.

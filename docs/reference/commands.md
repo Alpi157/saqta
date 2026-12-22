@@ -64,7 +64,7 @@ gives raw times in nanoseconds. Columns:
 | `ID` | The command's ID. |
 | `STARTED`, `DURATION` | Local start time and how long it ran. |
 | `EXIT` | The command's exit status. |
-| `STATUS` | `finished`, `running`, `held`, `undone`, `dismissed`, `pending` (a Claude file edit waiting for approval), `incomplete` (the record ends early) or `damaged` (the record can't be read). |
+| `STATUS` | `finished`, `running`, `held`, `undone`, `dismissed`, `pending` (a Claude file edit waiting for approval), `incomplete` (the record ends early) or `damaged` (the record can't be read). A line below a command names an entry whose kept version is gone or is another file. |
 | `DEL`, `MOD`, `NEW` | Paths deleted, modified (renames included) and created. |
 | `BLOCK` | Changes Saqta refused. |
 | `GAPS` | Changes Saqta couldn't keep a version of. |
@@ -85,6 +85,11 @@ The `KEPT` column says how Saqta kept each old version: `hard link`, `copy`,
 `copied (cross-mount)` (inside Codex's sandbox), or `-` when there was nothing
 to keep. `NOTE` gives the reason for anything `not protected`, and says
 `expired (collected by gc)` once cleanup removed a version.
+
+A `warning:` line names an entry whose kept version is gone from the store, or
+is not the file that the command removed. Nothing is put back from that entry.
+`saqta undo ID` refuses and names it, and `saqta undo ID --force` undoes the
+rest.
 
 `--json` adds detail, such as which changes counted as the agent's own.
 

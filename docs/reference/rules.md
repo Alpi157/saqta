@@ -218,7 +218,11 @@ example. One such file never stops the restore of the others.
   database, the other names of the same file, paths that the command's own
   renames tie to it, and what was below a folder that is now something else.
   The same holds when a kept version changed through another name of the
-  file, or when Saqta can't tell what the command left at a path.
+  file, when Saqta can't tell what the command left at a path, when a kept
+  version is gone from the store or is not the file that the command removed,
+  and when the program that had a database open emptied it or cut it short.
+  For the last two there is no old version to put back: `--force` undoes the
+  rest and keeps every version.
 
 The message names what was left out and why:
 
