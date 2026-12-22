@@ -131,6 +131,16 @@ impl Regenerable {
     /// count below the project root, or below the home folder outside the
     /// project.
     pub fn rebuilt(&self, path: &Path, project: &Path) -> Rebuilt {
+        self.rebuilt_where(path, project, cache_marker)
+    }
+
+    /// The same, where `marked` says which folders are marked as a cache.
+    pub fn rebuilt_where(
+        &self,
+        path: &Path,
+        project: &Path,
+        marked: impl Fn(&Path) -> bool,
+    ) -> Rebuilt {
         if self.never.iter().any(|root| path.starts_with(root)) {
             return Rebuilt::No;
         }
@@ -157,13 +167,13 @@ impl Regenerable {
         if let Some(folder) = below_named(local).and_then(|depth| path.ancestors().nth(depth)) {
             return Rebuilt::Named(folder.to_owned());
         }
-        let marked = path.file_name().is_some_and(|p| p == "CACHEDIR.TAG")
+        let cache = path.file_name().is_some_and(|p| p == "CACHEDIR.TAG")
             || path
                 .ancestors()
                 .skip(1)
                 .take(local.components().count())
-                .any(cache_marker);
-        if marked { Rebuilt::Always } else { Rebuilt::No }
+                .any(marked);
+        if cache { Rebuilt::Always } else { Rebuilt::No }
     }
 
     /// Tool state under the home folder, by whole components.

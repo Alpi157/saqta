@@ -23,7 +23,7 @@ const DAY: u64 = 86_400_000_000_000;
 /// verdict was recorded, and commands run with rules off). `tagged` are the
 /// folders whose CACHEDIR.TAG the command changed.
 fn cached(e: &journal::Effect, p: &Path, policy: &Policy, tagged: &[PathBuf]) -> bool {
-    !e.note.tracked
+    !e.note.ordinary
         && (e.note.regenerable
             || policy.regenerable(p)
             || tagged.iter().any(|dir| p.starts_with(dir)))

@@ -318,10 +318,11 @@ pub struct Detail {
     pub regenerable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_created: bool,
-    /// Git tracks this file, though a folder's name says that tools rebuild
-    /// it. The name then decides nothing (decision 0061).
+    /// Capture judged that tools don't rebuild this file, whatever its name or
+    /// its folder says later (decisions 0061 and 0064). Neither this nor
+    /// `regenerable` means that nobody judged it: then the name decides.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tracked: bool,
+    pub ordinary: bool,
     /// Start time of the process that recorded the effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_start: Option<u64>,

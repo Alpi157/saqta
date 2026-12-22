@@ -23,6 +23,13 @@ alpha releases may change behavior between versions.
   versions stay for 7 days, not one.
 - Files that git doesn't track in those folders, such as `node_modules` and
   build output, are still never held.
+- A file that a command moves is judged by the name it had when the command
+  started. Moving your files into `build` or `/tmp` and deleting them there is
+  held like deleting them. Moving `node_modules` or a committed folder aside
+  and deleting it is no longer stopped.
+- When a command moves a file aside, writes a new one in its place and deletes
+  the old one, that counts as an overwrite. Saqta no longer puts an old build
+  back over the agent's new one.
 - `saqta log`, `saqta show` and `saqta status` work inside an agent's command,
   where they only read the store. `undo`, `gc`, `release` and `dismiss` still
   refuse there.

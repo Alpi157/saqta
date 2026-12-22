@@ -813,12 +813,19 @@ pub fn release(id: u64) -> Result<i32> {
         }
         let args = [OsString::from("saqta release"), id.to_string().into()];
         let mut j = Journal::start(home.clone(), &args, &std::env::current_dir()?, -1)?;
-        // What git tracks stays so in the release's own record (decision 0061).
-        let tracked: BTreeSet<&str> = record
+        // What tools don't rebuild stays so in the release's own record. The
+        // hold put it back at its first name (decisions 0061 and 0064).
+        let renames = classify::Renames::new(
+            record
+                .effects
+                .iter()
+                .filter(|e| classify::applied(&record, e)),
+        );
+        let ordinary: BTreeSet<String> = record
             .effects
             .iter()
-            .filter(|e| e.note.tracked)
-            .map(|e| e.path.as_str())
+            .filter(|e| e.note.ordinary)
+            .filter_map(|e| Some(journal::display(&renames.trace(e, &e.path).ok()?.0)))
             .collect();
         let in_place = plan
             .agent
@@ -833,7 +840,7 @@ pub fn release(id: u64) -> Result<i32> {
             &restored,
             &in_place,
         )? {
-            e.note.tracked = tracked.contains(e.path.as_str());
+            e.note.ordinary = ordinary.contains(&e.path);
             j.append(e)?;
         }
         journal::synced_json_write(&j.folder.join("release-from"), &id)?;

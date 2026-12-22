@@ -19,6 +19,7 @@ use super::{
     repository,
 };
 use crate::{
+    capture::Moves,
     journal::{self, AgentChange, State},
     rules::Policy,
 };
@@ -53,6 +54,7 @@ pub(super) struct Context<'a> {
     pub(super) current: u64,
     pub(super) policy: &'a Policy,
     pub(super) indexes: &'a Indexes,
+    pub(super) moves: &'a Moves,
     pub(super) folder: &'a Path,
 }
 
@@ -570,7 +572,7 @@ fn git_known(
         for chain in walk.chains.iter().filter(|c| !c.reached) {
             for &n in &chain.nodes {
                 let node = &walk.nodes[n];
-                let Some(root) = repository(&node.path, ctx.policy) else {
+                let Some(root) = repository(&node.path, ctx.policy, ctx.moves) else {
                     continue;
                 };
                 let Ok(name) = node.path.strip_prefix(&root) else {
@@ -631,8 +633,9 @@ fn hash_known(
     views: &mut BTreeMap<PathBuf, GitView>,
     stats: &mut Stats,
 ) -> anyhow::Result<Vec<bool>> {
+    let place = &*ctx.moves.now(root);
     if !views.contains_key(root) {
-        let (view, processes) = GitView::load(root, ctx.folder)?;
+        let (view, processes) = GitView::load(place, ctx.folder)?;
         stats.git_processes += processes;
         views.insert(root.to_owned(), view);
     }
@@ -645,7 +648,7 @@ fn hash_known(
         .iter()
         .flat_map(|p| p.iter().copied().chain([0]))
         .collect();
-    let attributes: Vec<Attributes> = git_attributes(root, ctx.folder, &stdin, names.len())?;
+    let attributes: Vec<Attributes> = git_attributes(place, ctx.folder, &stdin, names.len())?;
     stats.git_processes += 2;
     let mut batch = HashBatch::new(ctx.folder);
     let mut queries = Vec::with_capacity(nodes.len());
@@ -658,7 +661,7 @@ fn hash_known(
         );
     }
     stats.versions_hashed += queries.iter().flatten().count();
-    let hashes = batch.run(root)?;
+    let hashes = batch.run(place)?;
     stats.git_processes += 1;
     let initial = ctx.indexes.get(root);
     let blobs = view.blobs(initial);

@@ -406,6 +406,11 @@ impl Policy {
         self.regenerable.rebuilt(path, &self.project)
     }
 
+    /// The same, where `marked` says which folders are marked as a cache.
+    pub fn rebuilt_where(&self, path: &Path, marked: impl Fn(&Path) -> bool) -> Rebuilt {
+        self.regenerable.rebuilt_where(path, &self.project, marked)
+    }
+
     pub fn precious(&self, path: &Path) -> bool {
         let Some(name) = path.file_name() else {
             return false;
@@ -634,7 +639,12 @@ impl Rule {
                         || "more than its limits allow".into(),
                         |limit| format!("more than {limit}"),
                     );
-                    format!("Stopped this command: it discarded {limit}. Restored {count} {files}:")
+                    let restored = if count == 0 {
+                        "Saqta found nothing to put back.".into()
+                    } else {
+                        format!("Restored {count} {files}:")
+                    };
+                    format!("Stopped this command: it discarded {limit}. {restored}")
                 }
                 Self::R2 => format!(
                     "Restored {count} {files} with uncommitted edits that this command discarded:"
@@ -662,6 +672,9 @@ impl Rule {
         if count > 3 {
             listed.push_str(&format!(" (+{} more)", count - 3));
         }
+        if count > 0 {
+            listed.insert_str(0, "\n  ");
+        }
         let advice: &str = match self {
             Self::R1 if breaker.mostly_dirty() => "\n  To set changes aside, use: git stash -u",
             Self::R1 => "\n  Review the command and narrow the paths it changes.",
@@ -680,6 +693,9 @@ impl Rule {
         };
         // R1 stops the command, so only the other rules let it run to the end.
         let ran = match self {
+            Self::R1 if count == 0 => &format!(
+                "\n  The command stopped partway. Anything it changed stays changed until the user runs saqta undo {id}."
+            ),
             Self::R1 => &format!(
                 "\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo {id}."
             ),
@@ -689,7 +705,7 @@ impl Rule {
         };
         let also = also_put_back(also, project);
         format!(
-            "[saqta {id}] {title}\n  {listed}{advice}{ran}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
+            "[saqta {id}] {title}{listed}{advice}{ran}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
 }
@@ -751,7 +767,25 @@ fn message_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Limit;
+    use super::{Breaker, Limit, Rule};
+    use std::{collections::BTreeSet, path::Path};
+
+    #[test]
+    fn r1_never_announces_an_empty_list() {
+        let project = Path::new("/p");
+        let (breaker, also) = (Breaker::default(), BTreeSet::new());
+        let message = |names: &[&str]| {
+            let names = names.iter().map(Into::into).collect();
+            Rule::R1.message(1, &names, project, false, &breaker, &also)
+        };
+        let some = message(&["/p/a"]);
+        assert!(some.contains("Restored 1 file:\n  a\n"), "{some}");
+        let none = message(&[]);
+        assert!(!none.contains("Restored"), "{none}");
+        assert!(none.contains("nothing to put back.\n  Review"), "{none}");
+        assert_eq!(none.lines().count(), 4, "{none}");
+        assert!(none.lines().all(|l| !l.trim().is_empty()), "{none}");
+    }
 
     #[test]
     fn limits_read_as_a_person_would_write_them() {

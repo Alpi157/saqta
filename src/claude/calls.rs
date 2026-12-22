@@ -7,7 +7,7 @@
 //! the copies no effect needs. Closing is locked and idempotent, so it journals once.
 use super::{agent_transcript, component, result_since};
 use crate::{
-    capture::{Capture, Kept},
+    capture::{Capture, Kept, Moves},
     classify::{Birth, Indexes},
     hook::{log, normalize},
     journal::{self, Detail, Effect, Journal, Origin, State},
@@ -414,7 +414,8 @@ fn note_tracked(effects: &mut [Effect], journal: &Journal) {
         if let Ok(path) = journal::path(&e.path)
             && let Rebuilt::Named(folder) = policy.rebuilt(&path)
         {
-            e.note.tracked = indexes.tracks(&path, &folder, &journal.folder, &policy);
+            let moves = Moves::default();
+            e.note.ordinary = indexes.tracks(&path, &folder, &journal.folder, &policy, &moves);
         }
     }
 }

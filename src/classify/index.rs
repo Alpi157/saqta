@@ -1,6 +1,7 @@
 //! The first index seen in each repository supplies the pre-command Git view.
 use super::{git, git_with, open_regular, repository};
 use crate::{
+    capture::Moves,
     journal::{self, State},
     regenerable,
     rules::Policy,
@@ -15,6 +16,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Repositories go by the name that their folder had when the command
+/// started. `Moves` says where the folder is now.
 #[derive(Default)]
 pub struct Indexes {
     roots: HashMap<PathBuf, Option<PathBuf>>,
@@ -36,18 +39,19 @@ impl Indexes {
         path: &Path,
         folder: &Path,
         policy: &Policy,
+        moves: &Moves,
     ) -> Option<(PathBuf, Option<&IndexEntry>)> {
         let directory = path.parent()?;
         let root = self
             .roots
             .entry(directory.to_owned())
-            .or_insert_with(|| repository(path, policy))
+            .or_insert_with(|| repository(path, policy, moves))
             .as_ref()?
             .clone();
         let index = self
             .indexes
             .entry(root.clone())
-            .or_insert_with(|| Index::load(&root, folder).ok());
+            .or_insert_with(|| Index::load(&moves.now(&root), folder).ok());
         let name = path.strip_prefix(&root).ok()?.as_os_str().as_bytes();
         let entry = index.as_ref()?.entry(name);
         Some((root, entry))
@@ -64,7 +68,14 @@ impl Indexes {
     /// Only a repository that contains that folder counts, not one inside it.
     /// Costs at most one query for each repository, however many folders, and
     /// none after `observe`. False when git can't say.
-    pub fn tracks(&mut self, path: &Path, named: &Path, folder: &Path, policy: &Policy) -> bool {
+    pub fn tracks(
+        &mut self,
+        path: &Path,
+        named: &Path,
+        folder: &Path,
+        policy: &Policy,
+        moves: &Moves,
+    ) -> bool {
         let Some(above) = named.parent() else {
             return false;
         };
@@ -72,7 +83,7 @@ impl Indexes {
         let root = self
             .roots
             .entry(above.to_owned())
-            .or_insert_with(|| repository(named, policy));
+            .or_insert_with(|| repository(named, policy, moves));
         let Some(root) = root.clone() else {
             return false;
         };
@@ -82,11 +93,11 @@ impl Indexes {
         let index = if let Some(index) = self.named.get(&root) {
             index
         } else {
-            let first = self.first_file(&root);
+            let first = self.first_file(&root, moves);
             match self.indexes.get(&root) {
                 Some(index) if first.is_none() => index,
                 _ => {
-                    let index = Index::load_named(&root, folder, first).ok();
+                    let index = Index::load_named(&moves.now(&root), folder, first).ok();
                     self.named.entry(root).or_insert(index)
                 }
             }
@@ -95,19 +106,39 @@ impl Indexes {
         index.as_ref().is_some_and(|i| i.entry(name).is_some())
     }
 
-    fn first_file(&self, root: &Path) -> Option<&PathBuf> {
+    fn first_file(&self, root: &Path, moves: &Moves) -> Option<&PathBuf> {
         if self.replaced.is_empty() {
             return None;
         }
-        self.replaced.get(&index_file(root)?)
+        self.replaced.get(&first_index(root, moves)?)
     }
 
     /// The command replaces the index file `index`, and Saqta kept the old
     /// one in `kept`. It matters when that is the only look at the first one.
-    pub fn replace(&mut self, index: &Path, kept: PathBuf) {
+    pub fn replace(&mut self, index: &Path, kept: PathBuf, moves: &Moves) {
+        let index = first_or_same(index, moves);
         let mut seen = self.indexes.keys().chain(self.named.keys());
-        if !seen.any(|root| index_file(root).as_deref() == Some(index)) {
-            self.replaced.entry(index.to_owned()).or_insert(kept);
+        if !seen.any(|root| first_index(root, moves).as_ref() == Some(&index)) {
+            self.replaced.entry(index).or_insert(kept);
+        }
+    }
+
+    /// The same for the command that goes on in the background: it starts
+    /// with everything where `moves` left it.
+    pub fn handed_over(self, moves: &Moves) -> Self {
+        fn moved<T>(map: BTreeMap<PathBuf, T>, moves: &Moves) -> BTreeMap<PathBuf, T> {
+            map.into_iter()
+                .map(|(name, value)| (moves.now(&name).into_owned(), value))
+                .collect()
+        }
+        if moves.is_empty() {
+            return self;
+        }
+        Self {
+            roots: HashMap::new(),
+            indexes: moved(self.indexes, moves),
+            named: moved(self.named, moves),
+            replaced: moved(self.replaced, moves),
         }
     }
 
@@ -239,6 +270,15 @@ impl Index {
 
 const LISTING: [&str; 3] = ["ls-files", "-sz", "--debug"];
 
+fn first_or_same(path: &Path, moves: &Moves) -> PathBuf {
+    moves.first(path).unwrap_or_else(|| path.to_owned())
+}
+
+/// The index file of `root`, by its name when the command started.
+fn first_index(root: &Path, moves: &Moves) -> Option<PathBuf> {
+    Some(first_or_same(&index_file(&moves.now(root))?, moves))
+}
+
 /// The index of the repository, linked worktree or submodule at `root`.
 fn index_file(root: &Path) -> Option<PathBuf> {
     let entry = root.join(".git");
@@ -269,4 +309,33 @@ fn split(bytes: &[u8], separator: u8) -> Result<(&[u8], &[u8])> {
         .position(|&b| b == separator)
         .ok_or_else(|| anyhow::anyhow!("incomplete Git index record"))?;
     Ok((&bytes[..at], &bytes[at + 1..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_background_command_finds_each_index_at_its_name_now() {
+        let mut moves = Moves::default();
+        moves.rename(Path::new("/p/a"), Path::new("/p/old"), false);
+        moves.rename(Path::new("/p/b"), Path::new("/p/a"), false);
+        let mut before = Indexes::default();
+        let entries = [("/p/a", "a"), ("/p/c", "c")];
+        for (root, blob) in entries {
+            let mut index = Index {
+                entries: BTreeMap::new(),
+                state: None,
+            };
+            index.entries.insert(blob.into(), Vec::new());
+            before.indexes.insert(root.into(), Some(index));
+        }
+        let after = before.handed_over(&moves);
+        let has = |root: &str, name: &str| {
+            let index = after.get(Path::new(root));
+            index.is_some_and(|i| i.entries.contains_key(name.as_bytes()))
+        };
+        assert!(has("/p/old", "a") && has("/p/c", "c"));
+        assert!(after.get(Path::new("/p/a")).is_none());
+    }
 }

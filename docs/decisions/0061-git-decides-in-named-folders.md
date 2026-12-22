@@ -6,10 +6,10 @@ A folder name such as `build` or `dist` made everything in it rebuildable. So R2
 
 ## Decision
 
-- A file that git tracked before the command changed git's index is an ordinary file, whatever its folder is called. A new name the command gave it doesn't change that.
+- A file that git tracked before the command changed git's index is an ordinary file, whatever its folder is called. A new name the command gave it doesn't change that (0064).
 - Only a repository that contains the outermost named folder counts. Names below `.git` never count.
 - R1's live count still leaves named folders out, so a committed `dist` can be deleted and rebuilt.
-- Capture records the answer as `tracked` in the effect's note, only when true. Cleanup follows it. File tools, patches and a person's own commands record it too.
+- Capture records the answer as `ordinary` in the effect's note, only when true. Cleanup follows it. File tools, patches and a person's own commands record it too.
 - One `git ls-files`, limited to the nine names, answers for a whole repository. A command that already loaded the index asks nothing.
 
 ## Alternatives considered

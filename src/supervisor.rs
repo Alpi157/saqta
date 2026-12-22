@@ -413,7 +413,8 @@ fn serve(ws: i32, sf: i32, listener: i32, child: i32, log_fd: i32, capture: &mut
                         // foreground post-state is sealed before the tree resumes.
                         let result = settle(capture, status, true, false, 0);
                         background.breaker = std::mem::take(&mut capture.breaker);
-                        background.indexes = std::mem::take(&mut capture.indexes);
+                        let indexes = std::mem::take(&mut capture.indexes);
+                        background.indexes = indexes.handed_over(capture.names().moves);
                         *capture = background;
                         foreground = 0;
                         result
@@ -518,6 +519,7 @@ fn assess(
         &j.quarantine,
         policy,
         &capture.indexes,
+        capture.names(),
         capture.tripped().then_some(&capture.breaker),
         after,
     )?;
