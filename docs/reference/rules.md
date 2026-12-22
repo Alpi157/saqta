@@ -101,6 +101,9 @@ and `*.kdbx`. You can add patterns, and exclude files in your own settings; see
 [configuration](configuration.md). A copy that `git stash` keeps counts as
 safe.
 
+A pattern that matches a database also covers the files SQLite keeps beside
+it. See [SQLite databases](#sqlite-databases).
+
 ## R5: git's database
 
 A process other than git deletes or replaces files inside `.git`, whatever a
@@ -131,6 +134,65 @@ If Saqta couldn't keep a version you may miss, the line says so:
 ```text
 [saqta 2] kept the old versions of 2 files, but not of 1 (see saqta show 2; undo: saqta undo 2)
 ```
+
+## SQLite databases
+
+A SQLite database is more than one file. Beside `dev.db` there can be
+`dev.db-wal`, with rows that are not in `dev.db` yet, `dev.db-journal`, which
+SQLite needs to finish or take back a half-done change, and `dev.db-shm`, an
+index that running programs share. Saqta treats them as one database, under
+every rule.
+
+- **One pattern.** A `precious` or `precious_exclude` pattern that matches
+  `dev.db` also covers the three files beside it.
+- **All or nothing.** When a rule puts back one file of a database, Saqta
+  returns all of them to their state before the command. Changed files get
+  their old content, deleted files come back, and files that the command made
+  and left there are taken away. The message lists them. They are kept with the
+  agent's other versions, so `saqta release` brings the agent's whole database
+  back.
+- **When that can't be done.** If Saqta has no kept version of one of the
+  files, or can't tell what the command did to it, it puts back nothing of that
+  database. The message after the command says so, and `saqta show ID` says
+  why.
+- **What is no loss.** A changed or deleted `-shm` alone gives no hold and no
+  notice: SQLite rebuilds it. Deleting an empty `-wal` or `-journal` is no loss
+  either. Deleting one with content is.
+- **A database in use.** Right before it puts anything back, Saqta looks
+  whether another program has a file of the database open. If one does, Saqta
+  changes nothing of that database. Writing old content under a running
+  program would damage it. The command keeps its exit status, and the line
+  after it says so:
+
+  ```text
+  [saqta 12] kept the old version of 1 file (undo: saqta undo 12)
+    Not put back: dev.db. Another program has this database open. Once it is closed, the user can run saqta undo 12 to bring the old version back.
+  ```
+
+  Other files of the same command are still held as usual. A server that the
+  agent started in an earlier command counts as another program. If the command
+  only deleted files of the database, Saqta links them back as before: that
+  writes into no file, and the program keeps working on the same file.
+
+Saqta takes a file for a database when it is named `*.db` or `*.sqlite*`,
+starts like a SQLite file, or has one of the three files beside it.
+
+What Saqta can't see:
+
+- Saqta looks at the open files of the processes it may inspect, as a rule
+  your own. For the others it reads the file locks. A program of another user
+  that is idle in WAL mode holds a lock and is seen. One that is idle in
+  rollback mode holds none and is not.
+- A program outside Saqta's view of the system, such as a Windows program on a
+  file under `/mnt/c` or a program in another container.
+- A program that opens the database after Saqta has looked.
+- A file that a program only has mapped into memory, with no open file.
+- On Btrfs and overlay filesystems, file locks may not be matched to the file.
+- A database that is larger than the copy limit, or whose `-wal` is: Saqta has
+  no kept version, so it puts back nothing of it.
+
+A program that only reads the database for a moment, such as a backup tool,
+also counts as having it open.
 
 ## Files that a command moves
 
@@ -211,5 +273,6 @@ rules, [0035](../decisions/0035-agent-owned-versions.md) the agent's own
 versions, [0038](../decisions/0038-tool-state-is-regenerable.md) the tool caches,
 [0054](../decisions/0054-which-git-saqta-trusts.md) which git Saqta trusts,
 [0061](../decisions/0061-git-decides-in-named-folders.md) what git tracks in
-folders that tools rebuild and
-[0064](../decisions/0064-the-first-name-counts.md) files that a command moves.
+folders that tools rebuild,
+[0064](../decisions/0064-the-first-name-counts.md) files that a command moves
+and [0065](../decisions/0065-a-database-is-one-set.md) SQLite databases.

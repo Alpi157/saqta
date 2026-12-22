@@ -33,6 +33,18 @@ alpha releases may change behavior between versions.
 - `saqta log`, `saqta show` and `saqta status` work inside an agent's command,
   where they only read the store. `undo`, `gc`, `release` and `dismiss` still
   refuse there.
+- A SQLite database and the `-wal`, `-shm` and `-journal` files beside it are
+  one database to the rules. A precious pattern or exclusion for `dev.db`
+  covers them, so `dev.db-wal` is precious by default.
+- A hold puts back every file of a database, or none of it. Before, it could
+  put back `dev.db` without its `-wal`, or under a `-wal` that the agent's
+  server left, and the database was empty or malformed.
+- A changed or deleted `-shm` alone is never held. Before, Saqta put a
+  `dev.sqlite3-shm` back under a running app, and rows were lost.
+- When another program has a database open, Saqta changes nothing of it. The
+  line after the command names the database and says that `saqta undo ID`
+  brings the old version back once that program is closed. Other files of the
+  command are still held.
 
 ## 0.1.0-alpha.2 (2026-12-22)
 
