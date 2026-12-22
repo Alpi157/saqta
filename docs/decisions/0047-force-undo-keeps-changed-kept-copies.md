@@ -6,7 +6,7 @@ A kept copy of a deleted or replaced file is a hard link to it. Another name of 
 
 ## Decision
 
-- Plain undo still refuses when a kept copy no longer matches its recorded state. It changes nothing on disk first. Its message names the path, says both versions are kept, and says what `--force` will do.
+- Plain undo still refuses when a kept copy no longer matches its recorded state. A kept file with no other name left goes back as it is (decision 0066). It changes nothing on disk first. Its message names the path, says both versions are kept, and says what `--force` will do.
 - `--force` copies the changed kept file into the undo's recovery folder, logged in recovery.log like a displaced version, and leaves that path as it is. It says so, and the summary does not count it as restored. The rest of the command is undone.
 - The undo records these effects in its recovery state, so a resumed undo skips the same ones.
 

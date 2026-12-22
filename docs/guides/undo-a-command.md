@@ -118,6 +118,19 @@ $ cat ~/.local/share/saqta/q/main/undo-2-1797921016273824390/recovery.log
 The newer `notes.txt` is entry `1` in that folder. Copy it out with `cp` if
 you want it.
 
+A file that a running program still has open is different. If command 2
+deleted `server.log` while your server was appending to it, the server goes on
+writing to the same file, and Saqta has kept that file. Undo puts it back as it
+is now, with every line written since, and says so:
+
+```text
+/home/you/shop/server.log: goes back as it is now: a program that has it open wrote to it since
+```
+
+This holds only while the file has no other name. If the kept version changed
+through a second name of the file, undo refuses with `pre-image changed`, and
+`--force` keeps both versions.
+
 ## Undo several commands
 
 Undo the newest first. If a later command changed the same files, undo of the

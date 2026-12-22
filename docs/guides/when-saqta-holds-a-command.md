@@ -122,13 +122,31 @@ only the files Saqta put back; it doesn't run the rest of the command.
 - **Files that tools rebuild**, such as caches, and `node_modules` and build
   output that git doesn't track.
 
+## When one file changed in the meantime
+
+A program of yours may have written a new file where the command deleted one,
+before Saqta could put the old one back. Saqta then leaves that path as it is
+and puts back everything else. The message has one more sentence:
+
+```text
+Not put back: data/server.log: changed after the command. The user can run saqta undo 3 --force: it puts the old versions back too and keeps every newer one. Details: saqta show 3.
+```
+
+Nothing is lost: the old version is still kept. `saqta undo 3 --force` puts it
+back and moves the newer one to the undo's folder. A file that a running
+program still has open is not left out: it goes back with what the program
+wrote. See [the rules](../reference/rules.md#files-that-changed-after-the-command).
+
 ## If the automatic restore fails
 
 This is rare. The message then says that Saqta's automatic restore stopped
 partway and may have put back only some of the files. Finish it in your own
 terminal with `saqta undo ID --resume`. Release and dismiss refuse until it's
 finished. If the message says that Saqta could not put the files back and
-nothing was restored, there is no hold: run `saqta undo ID`.
+nothing was restored, there is no hold: run `saqta undo ID`. One file that
+changed after the command doesn't cause this any more. It still happens when
+every file changed, when files keep changing while Saqta plans, or when the
+store can't be written.
 
 ## Holds and cleanup
 

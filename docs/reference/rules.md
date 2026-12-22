@@ -158,21 +158,29 @@ every rule.
 - **What is no loss.** A changed or deleted `-shm` alone gives no hold and no
   notice: SQLite rebuilds it. Deleting an empty `-wal` or `-journal` is no loss
   either. Deleting one with content is.
-- **A database in use.** Right before it puts anything back, Saqta looks
-  whether another program has a file of the database open. If one does, Saqta
-  changes nothing of that database. Writing old content under a running
-  program would damage it. The command keeps its exit status, and the line
-  after it says so:
+- **A database in use.** Saqta never writes into, cuts, replaces or removes a
+  file that another program has open. Writing old content under a running
+  program would damage the database. Right before it puts anything back, Saqta
+  looks whether a program has such a file open.
+  - The command deleted files of the database, or replaced them with new
+    ones, by a rename or by deleting and making them again. Saqta links the
+    old files back to their names. That writes into no file, and the program
+    goes on with the same file, so the rows that it wrote in the meantime are
+    there. The command's new files are taken away and kept for
+    `saqta release`.
+  - The command wrote into the database in place, or a program already has
+    the command's new files open. Saqta changes nothing of that database. The
+    command keeps its exit status, and the line after it says so:
 
-  ```text
-  [saqta 12] kept the old version of 1 file (undo: saqta undo 12)
-    Not put back: dev.db. Another program has this database open. Once it is closed, the user can run saqta undo 12 to bring the old version back.
-  ```
+    ```text
+    [saqta 12] kept the old version of 1 file (undo: saqta undo 12)
+      Not put back: dev.db. Another program has this database open. Once it is closed, the user can run saqta undo 12 to bring the old version back.
+    ```
 
   Other files of the same command are still held as usual. A server that the
-  agent started in an earlier command counts as another program. If the command
-  only deleted files of the database, Saqta links them back as before: that
-  writes into no file, and the program keeps working on the same file.
+  agent started in an earlier command counts as another program.
+  `saqta release` waits until the program has closed a database that went
+  back this way and changed since.
 
 Saqta takes a file for a database when it is named `*.db` or `*.sqlite*`,
 starts like a SQLite file, or has one of the three files beside it.
@@ -193,6 +201,43 @@ What Saqta can't see:
 
 A program that only reads the database for a moment, such as a backup tool,
 also counts as having it open.
+
+## Files that changed after the command
+
+A program of yours can go on writing while the agent's command runs and while
+Saqta puts files back: a dev server with a log or a cache in the project, for
+example. One such file never stops the restore of the others.
+
+- **A file that a program has open.** When a command deletes or replaces a
+  file, Saqta keeps the file itself. A program that has it open goes on
+  writing to that same file. Saqta puts it back as it is now, with everything
+  the program wrote. `saqta undo ID` does the same.
+- **A path with newer content.** If a program made a new file at a path after
+  the command, Saqta leaves that path as it is and puts back everything else.
+  It also leaves out what belongs to that path: the other files of the same
+  database, the other names of the same file, paths that the command's own
+  renames tie to it, and what was below a folder that is now something else.
+  The same holds when a kept version changed through another name of the
+  file, or when Saqta can't tell what the command left at a path.
+
+The message names what was left out and why:
+
+```text
+[saqta 7] Stopped this command: it discarded more than 200 files that git can't bring back. Restored 200 files:
+  data/f10, data/f100, data/f101 (+197 more)
+  Review the command and narrow the paths it changes.
+  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo 7. Not put back: data/server.log: changed after the command. The user can run saqta undo 7 --force: it puts the old versions back too and keeps every newer one. Details: saqta show 7.
+  If the user really wants them discarded, they can run saqta release 7 in a separate terminal, not inside this agent session.
+```
+
+`saqta show ID` lists every path that was left out. `saqta undo ID --force`
+puts the old versions back there too and moves each newer version to the
+undo's folder first. Release, dismiss and undo work on such a hold as on any
+other.
+
+If paths keep changing while Saqta plans, it plans again without them, three
+times at most. When nothing is left that it can put back, the message says
+that it could not put the files back, and there is no hold.
 
 ## Files that a command moves
 

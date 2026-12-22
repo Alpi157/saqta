@@ -65,6 +65,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0062](0062-reading-the-store-inside-a-command.md) show, log and status work inside an agent's command
 - [0064](0064-the-first-name-counts.md) A moved file is judged by its first name
 - [0065](0065-a-database-is-one-set.md) A SQLite database is one set of files
+- [0066](0066-one-changed-path-does-not-stop-a-restore.md) One changed path does not stop a restore
 
 ## Claude Code
 

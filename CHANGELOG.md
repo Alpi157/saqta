@@ -41,10 +41,18 @@ alpha releases may change behavior between versions.
   server left, and the database was empty or malformed.
 - A changed or deleted `-shm` alone is never held. Before, Saqta put a
   `dev.sqlite3-shm` back under a running app, and rows were lost.
-- When another program has a database open, Saqta changes nothing of it. The
-  line after the command names the database and says that `saqta undo ID`
-  brings the old version back once that program is closed. Other files of the
-  command are still held.
+- Saqta never writes into, cuts, replaces or removes a database file that
+  another program has open. A database that a command deleted or replaced
+  under a running app is linked back, and the app goes on with the same file.
+  When a command wrote into such a database in place, Saqta changes nothing of
+  it: the line after the command names the database and says that
+  `saqta undo ID` brings the old version back once that program is closed.
+  Other files of the command are still held.
+- A running program no longer stops a restore. A file that it has open, such
+  as a dev server's log, comes back with everything the program wrote since,
+  from a hold and from `saqta undo`. A path where a program made a new file
+  after the command is left as it is, the other files are put back, and the
+  message names it. Before, one such file meant that nothing was restored.
 
 ## 0.1.0-alpha.2 (2026-12-22)
 

@@ -9,7 +9,8 @@ A SQLite database is NAME plus NAME-wal, NAME-shm and NAME-journal. The rules ju
 - A pattern that matches NAME covers its three companions.
 - A hold returns every file of a database to its state before the command, or none. Files the command made there are taken away and kept for release. Without a kept version of each file it needs, Saqta puts back nothing of that database and says so.
 - A change to the `-shm` alone, or deleting an empty companion, is no loss.
-- Right before its first write, a hold looks for another program with a file of the database open: in `/proc/PID/fd`, and in `/proc/locks` for processes it may not inspect. Then that database stays as the command left it, and the message says so. Files that were only deleted are linked back.
+- A restore never writes into, cuts, replaces or removes a file that another program has open. Right before its first write, a hold looks in `/proc/PID/fd`, and in `/proc/locks` for processes it may not inspect. If it would, that database stays as the command left it, with a notice.
+- Linking a deleted or replaced file back writes into none, so that is done.
 - A file is a database by its name, its first bytes, or a companion beside it.
 
 ## Alternatives considered
@@ -20,6 +21,6 @@ A SQLite database is NAME plus NAME-wal, NAME-shm and NAME-journal. The rules ju
 
 ## Consequences
 
-- An agent's insert beside a writing app is no longer reverted.
-- A wipe of a database that another program has open gives only the notice.
+- An agent's insert beside a writing app gives only the notice.
+- A database deleted under a running app comes back with the app's later rows (0066).
 - Not seen: another user's idle rollback-mode connection, and a program that opens the file after the look.
