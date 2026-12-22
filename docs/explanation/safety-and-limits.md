@@ -77,8 +77,8 @@ An agent that could edit Saqta's settings could turn it off, so:
 - Saqta refuses every supervised command that changes its store, its settings
   or your agent settings ([R0](../reference/rules.md#r0-saqtas-own-files)).
   Git may update the settings a team commits, such as `.claude/settings.json`,
-  because Saqta's setup isn't in them. An agent can use git to change that file,
-  but not to turn Saqta off.
+  because Saqta's setup isn't in them. That file can still turn Saqta off, as
+  the next section says, and an agent can use git to change it.
 - Deny rules and a hook stop Claude's file tools from editing the same files.
 - A project's `.saqta.toml` can only make the rules stricter, because an agent
   or a repository you clone can write it
@@ -87,8 +87,20 @@ An agent that could edit Saqta's settings could turn it off, so:
   outside any agent's command, so an agent can't approve its own command.
 - `undo`, `gc` and `release` refuse to run inside an agent's command. `log`,
   `show` and `status` work there, but only read.
-- `SAQTA_OFF=1` turns Saqta off only in the environment Claude Code starts with,
-  not from inside a command.
+- `saqta init` keeps Claude Code's hooks on in the project, whatever the shared
+  file or your own `~/.claude/settings.json` says. Without hooks, Saqta takes
+  Claude's commands for yours, and never holds them.
+
+## What can still turn Saqta off
+
+- **`env` in Claude Code's settings.** `SAQTA_OFF=1` there turns Saqta off, and
+  `SAQTA_RULES=off` turns the rules off. That holds for the project's two
+  settings files and your own. Saqta doesn't block it, and `saqta doctor` shows
+  it. Setting them inside a command changes nothing for the agent's other
+  commands.
+- **Settings that win over the project's own file.** `claude --settings` and
+  managed settings can set `disableAllHooks`. Claude's commands then count as
+  yours: kept for undo, but never held. `saqta doctor` doesn't see this.
 
 ## Privacy
 

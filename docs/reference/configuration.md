@@ -97,6 +97,8 @@ warn: settings: max_files in /home/you/project/.saqta.toml has no effect: a proj
 ## Environment variables
 
 Set these in the environment you start the agent from, or for one command.
+Claude Code also passes on the `env` of its settings files, so `SAQTA_OFF` and
+`SAQTA_RULES` work there too. `saqta doctor` warns when they do.
 
 | Variable | Effect |
 | --- | --- |

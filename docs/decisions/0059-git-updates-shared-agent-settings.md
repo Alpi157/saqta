@@ -22,6 +22,6 @@ Git may also make a missing `.claude` or `.codex` as a real folder, and remove a
 
 ## Consequences
 
-- An agent can change the shared file through git, as with `git apply`. Saqta's setup isn't there, `settings.local.json` has precedence, and Saqta is not a security boundary.
+- An agent can change the shared file through git, as with `git apply`. Saqta's setup in `settings.local.json` wins (0063). Its `env` can still turn Saqta off: doctor warns.
 - Git can finish or abort a conflict there. Editing it is the person's job.
 - `git clean -fdx` still leaves `settings.local.json` and exits with 1.

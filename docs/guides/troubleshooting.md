@@ -25,7 +25,8 @@ line begins with a level:
 | `Claude Code commands` | `warn`: Saqta didn't recognize some of Claude's commands lately. Claude Code may have changed how it runs them. | Update Saqta, or [report it](#report-a-problem) with the output of `saqta stats`. |
 | `Claude Code` | `warn`, inside Claude Code: this project isn't set up. | Run `saqta init` in your own terminal. |
 | `Claude Code script` | `fail`: the script Claude Code runs commands through is missing or runs another `saqta`. | Run `saqta init`. |
-| `Claude Code settings` | `fail`: a setting, hook or rule is missing or out of date. | Run `saqta init`. |
+| `Claude Code settings` | `fail`: a setting, hook or rule is missing or out of date, or `disableAllHooks` is true in `.claude/settings.local.json`. | Run `saqta init`. If `disableAllHooks` is true, remove that setting first. |
+| `Claude Code env` | `warn`: `SAQTA_OFF` or `SAQTA_RULES` in one of Claude Code's settings files turns Saqta or its rules off here. The line names the file. | Remove the setting from that file, then restart Claude Code. |
 | `Claude Code shell` | `fail`: the command didn't run through Saqta. | Restart Claude Code in the project. If it still fails, run `saqta init`, then restart again. |
 | `inside Codex sandbox` | `fail`: Saqta can't record changes inside Codex's sandbox. | See [Use Saqta with Codex](use-with-codex.md). |
 
@@ -75,6 +76,14 @@ works. If git still prints this error, the file is one of these:
 
 If it's none of these, run `saqta doctor` in the project: its `git` line shows
 which git Saqta trusts.
+
+## Saqta kept Claude's command but didn't hold it
+
+If `saqta log` shows a command of Claude's with a `!` in front, Claude Code ran
+no hook for it, and Saqta took it for yours. Run `saqta doctor` in the project.
+If its `Claude Code settings` line is ok, `disableAllHooks` may be set by
+`claude --settings` or by your organization's managed settings, which Saqta
+can't override.
 
 ## sudo doesn't work inside Claude Code
 

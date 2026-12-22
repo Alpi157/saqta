@@ -20,7 +20,8 @@ curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.3/ins
 The script replaces `~/.local/bin/saqta` in one step, so a command that is
 running keeps working. Your kept versions, holds and settings stay as they are.
 Afterwards, run `saqta doctor` in each protected project. If it tells
-you to run `saqta init`, do that there.
+you to run `saqta init`, do that there. Coming from 0.1.0-alpha.1 or
+0.1.0-alpha.2, every project set up for Claude Code needs it once.
 
 The script also takes a version, as in `sh install.sh 0.1.0-alpha.3`, and
 `SAQTA_INSTALL_DIR=FOLDER` installs somewhere other than `~/.local/bin`.

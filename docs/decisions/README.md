@@ -70,6 +70,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0029](0029-reading-claude-code-invocations.md) Reading Claude Code's invocation and markers
 - [0030](0030-calls-that-never-ran.md) Calls that never ran
 - [0032](0032-claude-code-file-tools.md) Claude Code's file tools
+- [0063](0063-init-keeps-hooks-on.md) Init keeps Claude Code's hooks on
 
 ## Codex
 

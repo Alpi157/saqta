@@ -9,6 +9,12 @@ alpha releases may change behavior between versions.
   `.claude/settings.json`, so `git pull` and `git checkout` work on them. Saqta
   still refuses every other program, and any change to its own setup in
   `.claude/settings.local.json`.
+- `saqta init` keeps Claude Code's hooks on in the project. Where a settings
+  file turned them off, Saqta took Claude's commands for yours and never held
+  them. If you upgrade, run `saqta init` again in each project set up for Claude
+  Code: `saqta doctor` fails there until you do.
+- `saqta doctor` warns when the `env` in Claude Code's settings turns Saqta or
+  its rules off.
 - A project's `.saqta.toml` can only make the rules stricter: lower a limit or
   add precious files. Settings that would loosen a rule have no effect, and
   `saqta doctor` names them.

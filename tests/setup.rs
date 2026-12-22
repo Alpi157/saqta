@@ -1411,3 +1411,395 @@ fn init_refuses_a_project_on_another_filesystem() {
         err(&o)
     );
 }
+
+/// Claude Code runs no hook where this is true.
+const HOOKS: &str = "disableAllHooks";
+const ORIGINAL: &str = "{ \"model\" : \"x\",\n\n\"env\": {} }";
+
+fn write(file: &Path, text: &str) {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+fn shared(p: &Path) -> PathBuf {
+    p.join(".claude/settings.json")
+}
+/// Make this binary's setup of `p` the one that alpha.1 and alpha.2 wrote:
+/// the same without the setting that keeps hooks on, in the file and in the
+/// receipt.
+fn as_alpha_2(t: &Setup, p: &Path) {
+    let mut v = read_settings(p);
+    v.as_object_mut().unwrap().remove(HOOKS);
+    let bytes = serde_json::to_vec_pretty(&v).unwrap();
+    let bytes = [bytes, b"\n".to_vec()].concat();
+    fs::write(settings(p), &bytes).unwrap();
+    let registry = t.home.join("claude-installs.json");
+    let mut rows: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let path = encoded_path(&settings(p));
+    let changes = rows.as_array_mut().unwrap().iter_mut();
+    let change = changes
+        .flat_map(|row| row["changes"].as_array_mut().unwrap())
+        .find(|change| change["path"] == path)
+        .unwrap();
+    change["after"] = serde_json::json!(bytes);
+    fs::write(&registry, rows.to_string()).unwrap();
+}
+/// The refusal for a project whose own settings turn hooks off.
+fn hooks_refusal(p: &Path) -> String {
+    format!(
+        "saqta: {} already sets disableAllHooks to true. Saqta needs hooks to tell Claude's commands from yours. Remove that setting, then run saqta init again\n",
+        settings(p).display()
+    )
+}
+/// Doctor's lines about Claude Code's env: status and advice.
+fn env_checks(t: &Setup, p: &Path) -> Vec<(String, String)> {
+    let o = t.saqta(p, &["doctor", "--json"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let text = |check: &Value, key: &str| check[key].as_str().unwrap().to_owned();
+    v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["name"] == "Claude Code env")
+        .map(|c| (text(c, "status"), text(c, "advice")))
+        .collect()
+}
+
+/// The project's own file wins over the shared and the personal one, so false
+/// there keeps hooks on. Uninstall returns the exact bytes.
+#[test]
+fn init_keeps_claude_codes_hooks_on() {
+    for all in [false, true] {
+        let t = Setup::new("setup-hooks-on");
+        let (empty, other) = (t.project("empty"), t.project("other"));
+        write(&settings(&other), ORIGINAL);
+        for p in [&empty, &other] {
+            let o = t.saqta(p, &["init"]);
+            assert_success(&o);
+            assert!(!out(&o).contains(HOOKS), "{}", out(&o));
+            assert_eq!(read_settings(p)[HOOKS], false);
+            assert_eq!(settings_check(&t, p).0, "ok");
+            let again = out(&t.saqta(p, &["init"]));
+            assert!(again.starts_with("Already configured"), "{again}");
+        }
+        assert_eq!(read_settings(&other)["model"], "x");
+        if all {
+            assert_success(&t.saqta(&t.user, &["uninstall", "--all"]));
+        } else {
+            for p in [&empty, &other] {
+                assert_success(&t.saqta(p, &["uninstall"]));
+            }
+        }
+        assert!(!settings(&empty).exists());
+        assert_eq!(fs::read_to_string(settings(&other)).unwrap(), ORIGINAL);
+    }
+}
+
+/// After an edit, uninstall takes out only what is Saqta's.
+#[test]
+fn uninstall_takes_the_hooks_setting_out_of_edited_settings() {
+    let t = Setup::new("setup-hooks-edited");
+    let p = t.project("project");
+    assert_success(&t.saqta(&p, &["init"]));
+    let mut v = read_settings(&p);
+    assert_eq!(v[HOOKS], false);
+    v["model"] = "y".into();
+    fs::write(settings(&p), v.to_string()).unwrap();
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert_eq!(read_settings(&p), serde_json::json!({"model": "y"}));
+}
+
+#[test]
+fn init_refuses_settings_that_turn_hooks_off() {
+    let t = Setup::new("setup-hooks-refused");
+    let p = t.project("project");
+    write(&settings(&p), "{\"disableAllHooks\": true}\n");
+    let project = tree_hash(&p);
+    let o = t.saqta(&p, &["init"]);
+    assert_eq!(o.status.code(), Some(125));
+    assert_eq!(err(&o), hooks_refusal(&p));
+    assert_eq!(out(&o), "");
+    assert_tree(&project, &p);
+    assert!(!t.script().exists() && !t.home.join("claude-installs.json").exists());
+}
+
+/// The person may turn hooks off for all projects, or a team for this one.
+/// Saqta's setting wins here, and init says what that means.
+#[test]
+fn init_says_when_it_overrides_a_file_that_turns_hooks_off() {
+    let t = Setup::new("setup-hooks-overridden");
+    let personal = t.user.join(".claude/settings.json");
+    let (on, off) = (
+        "{\"disableAllHooks\": false}\n",
+        "{\"disableAllHooks\": true}\n",
+    );
+    // What each file says, and which of them had the say before.
+    for (name, team, person, named) in [
+        ("team", Some(off), None, Some("team")),
+        ("person", None, Some(off), Some("person")),
+        ("both", Some(off), Some(off), Some("team")),
+        ("team-on", Some(on), Some(off), None),
+    ] {
+        let p = t.project(name);
+        let _ = fs::remove_file(&personal);
+        for (file, text) in [(shared(&p), team), (personal.clone(), person)] {
+            if let Some(text) = text {
+                write(&file, text);
+            }
+        }
+        let o = t.saqta(&p, &["init"]);
+        assert_success(&o);
+        assert_eq!(read_settings(&p)[HOOKS], false);
+        assert_eq!(settings_check(&t, &p).0, "ok");
+        let file = match named {
+            Some("team") => shared(&p),
+            _ => personal.clone(),
+        };
+        let line = format!(
+            "{} turns hooks off (disableAllHooks), but Saqta needs them: all hooks run in this project now, your own included.",
+            file.display()
+        );
+        let lines: Vec<String> = out(&o).lines().map(str::to_owned).collect();
+        let said: Vec<_> = lines.iter().filter(|l| l.contains(HOOKS)).collect();
+        assert_eq!(said, named.map(|_| &line).into_iter().collect::<Vec<_>>());
+        for (file, text) in [(shared(&p), team), (personal.clone(), person)] {
+            assert_eq!(fs::read_to_string(file).ok().as_deref(), text, "{name}");
+        }
+    }
+}
+
+/// False that was there before Saqta is the person's.
+#[test]
+fn guard_uninstall_leaves_a_persons_own_hooks_setting() {
+    let t = Setup::new("setup-hooks-own");
+    let p = t.project("project");
+    let original = "{ \"disableAllHooks\" : false }";
+    write(&settings(&p), original);
+    // Without Saqta's entries beside it, it isn't Saqta's.
+    let o = t.saqta(&p, &["uninstall"]);
+    assert!(out(&o).contains("No Saqta installation"), "{}", out(&o));
+    assert_success(&t.saqta(&p, &["init"]));
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert_eq!(fs::read_to_string(settings(&p)).unwrap(), original);
+    // Nor after an edit, or when the person added it to an older setup.
+    assert_success(&t.saqta(&p, &["init"]));
+    let mut v = read_settings(&p);
+    v["model"] = "y".into();
+    fs::write(settings(&p), v.to_string()).unwrap();
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    let left = serde_json::json!({"disableAllHooks": false, "model": "y"});
+    assert_eq!(read_settings(&p), left);
+    fs::remove_file(settings(&p)).unwrap();
+    assert_success(&t.saqta(&p, &["init"]));
+    as_alpha_2(&t, &p);
+    let mut v = read_settings(&p);
+    v[HOOKS] = false.into();
+    fs::write(settings(&p), v.to_string()).unwrap();
+    let o = t.saqta(&p, &["init"]);
+    assert!(out(&o).starts_with("Already configured"), "{}", out(&o));
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert_eq!(
+        read_settings(&p),
+        serde_json::json!({"disableAllHooks": false})
+    );
+}
+
+/// How people on alpha.1 and alpha.2 get the setting: doctor fails, and init
+/// repairs. Uninstall still returns the bytes from before the first init.
+#[test]
+fn init_adds_the_hooks_setting_to_an_older_setup() {
+    let t = Setup::new("setup-hooks-older");
+    let p = t.project("project");
+    write(&settings(&p), ORIGINAL);
+    assert_success(&t.saqta(&p, &["init"]));
+    as_alpha_2(&t, &p);
+    let (status, advice) = settings_check(&t, &p);
+    assert_eq!(status, "fail");
+    assert!(
+        advice.ends_with("; disableAllHooks missing; run saqta init"),
+        "{advice}"
+    );
+    let status = out(&t.saqta(&p, &["status"]));
+    assert!(status.contains("; disableAllHooks missing\n"), "{status}");
+    let o = t.saqta(&p, &["init"]);
+    assert_success(&o);
+    assert_line(
+        &o,
+        &format!(
+            "Repairing {}: out of date: disableAllHooks missing",
+            p.display()
+        ),
+    );
+    assert_eq!(read_settings(&p)[HOOKS], false);
+    assert_eq!(settings_check(&t, &p).0, "ok");
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert_eq!(fs::read_to_string(settings(&p)).unwrap(), ORIGINAL);
+}
+
+/// Nobody has to repair a setup before removing it.
+#[test]
+fn guard_an_older_setup_is_removed_byte_for_byte() {
+    for all in [false, true] {
+        let t = Setup::new("setup-hooks-older-exact");
+        let (p, empty) = (t.project("project"), t.project("empty"));
+        write(&settings(&p), ORIGINAL);
+        let lines = fs::read(exclude(&p)).unwrap();
+        for project in [&p, &empty] {
+            assert_success(&t.saqta(project, &["init"]));
+            as_alpha_2(&t, project);
+        }
+        if all {
+            assert_success(&t.saqta(&t.user, &["uninstall", "--all"]));
+        } else {
+            for project in [&p, &empty] {
+                assert_success(&t.saqta(project, &["uninstall"]));
+            }
+        }
+        assert_eq!(fs::read_to_string(settings(&p)).unwrap(), ORIGINAL);
+        assert_eq!(fs::read(exclude(&p)).unwrap(), lines);
+        assert!(!settings(&empty).exists());
+    }
+}
+
+/// The person turned hooks off after init, in the file that wins.
+#[test]
+fn doctor_says_that_hooks_are_off() {
+    let t = Setup::new("setup-hooks-off");
+    let p = t.project("project");
+    assert_success(&t.saqta(&p, &["init"]));
+    let mut v = read_settings(&p);
+    v[HOOKS] = true.into();
+    fs::write(settings(&p), v.to_string()).unwrap();
+    let (status, advice) = settings_check(&t, &p);
+    assert_eq!(status, "fail");
+    let end = format!(
+        "; disableAllHooks is true, so Claude Code runs no hooks. Remove that setting from {}, then run saqta init",
+        settings(&p).display()
+    );
+    assert!(advice.ends_with(&end), "{advice}");
+    let before = tree_hash(&p);
+    let o = t.saqta(&p, &["init"]);
+    assert_eq!(err(&o), hooks_refusal(&p));
+    assert_tree(&before, &p);
+    // What the advice says works.
+    v.as_object_mut().unwrap().remove(HOOKS);
+    fs::write(settings(&p), v.to_string()).unwrap();
+    assert_success(&t.saqta(&p, &["init"]));
+    assert_eq!(settings_check(&t, &p).0, "ok");
+    assert_success(&t.saqta(&p, &["uninstall"]));
+    assert!(!settings(&p).exists());
+}
+
+/// A copy has the setting without a receipt, or an older setup without it.
+#[test]
+fn a_copied_project_keeps_hooks_on_and_gives_them_back() {
+    let t = Setup::new("setup-hooks-copied");
+    let p = t.project("project");
+    write(&settings(&p), "{\"model\": \"x\"}\n");
+    assert_success(&t.saqta(&p, &["init"]));
+    let copy = |name: &str| {
+        let to = t.user.join(name);
+        let mut cp = t.s.command("cp");
+        cp.arg("-a").arg(&p).arg(&to);
+        assert_success(&run(cp));
+        to
+    };
+    let [set_up, only_removed] = ["set-up", "only-removed"].map(&copy);
+    as_alpha_2(&t, &p);
+    let older = copy("older");
+    let o = t.saqta(&set_up, &["init"]);
+    assert_success(&o);
+    assert!(!out(&o).contains("Repairing"), "{}", out(&o));
+    let o = t.saqta(&older, &["init"]);
+    assert_success(&o);
+    assert_line(
+        &o,
+        &format!(
+            "Repairing {}: out of date: disableAllHooks missing",
+            older.display()
+        ),
+    );
+    for project in [&set_up, &only_removed, &older] {
+        assert_eq!(read_settings(project)[HOOKS], false);
+        assert_success(&t.saqta(project, &["uninstall"]));
+        assert_eq!(read_settings(project), serde_json::json!({"model": "x"}));
+    }
+}
+
+/// Claude Code gives its commands the `env` of its settings files, so that can
+/// turn Saqta off. Doctor names the file that has the say.
+#[test]
+fn doctor_warns_about_an_env_that_turns_saqta_off() {
+    let t = Setup::new("setup-env");
+    let p = t.project("project");
+    let personal = t.user.join(".claude/settings.json");
+    // Before init there is nothing to turn off.
+    write(&personal, r#"{"env":{"SAQTA_OFF":"1"}}"#);
+    assert_eq!(env_checks(&t, &p), []);
+    assert_success(&t.saqta(&p, &["init"]));
+    let local = fs::read(settings(&p)).unwrap();
+    let off = |file: &Path| {
+        let advice = format!(
+            "SAQTA_OFF=1 in {}, so Saqta is off in Claude Code here: commands run without it and its hooks do nothing. To turn it on again, remove that setting",
+            file.display()
+        );
+        ("warn".to_owned(), advice)
+    };
+    let rules = |file: &Path| {
+        let advice = format!(
+            "SAQTA_RULES=off in {}, so the rules R1 to R7 are off in Claude Code here: Saqta keeps old versions for undo, but stops nothing and puts nothing back. To turn it on again, remove that setting",
+            file.display()
+        );
+        ("warn".to_owned(), advice)
+    };
+    assert_eq!(env_checks(&t, &p), [off(&personal)]);
+    fs::remove_file(&personal).unwrap();
+    for file in [&settings(&p), &shared(&p), &personal] {
+        for (env, expected) in [
+            (r#"{"SAQTA_OFF":"1"}"#, vec![off(file)]),
+            (r#"{"SAQTA_OFF":1}"#, vec![off(file)]),
+            (r#"{"SAQTA_RULES":"off"}"#, vec![rules(file)]),
+            (
+                r#"{"SAQTA_OFF":"1","SAQTA_RULES":"off"}"#,
+                vec![off(file), rules(file)],
+            ),
+            // Saqta honors no other value.
+            (r#"{"SAQTA_OFF":"yes","SAQTA_RULES":"0"}"#, vec![]),
+        ] {
+            let mut v: Value = if file == &settings(&p) {
+                serde_json::from_slice(&local).unwrap()
+            } else {
+                serde_json::json!({"env": {}})
+            };
+            let env: Value = serde_json::from_str(env).unwrap();
+            for (name, value) in env.as_object().unwrap() {
+                v["env"][name] = value.clone();
+            }
+            write(file, &v.to_string());
+            assert_eq!(env_checks(&t, &p), expected, "{v}");
+            assert_eq!(settings_check(&t, &p).0, "ok", "{v}");
+        }
+        if file == &settings(&p) {
+            fs::write(file, &local).unwrap();
+        } else {
+            fs::remove_file(file).unwrap();
+        }
+    }
+    // The project's own file wins over the shared one, and that one over the
+    // person's.
+    write(&shared(&p), r#"{"env":{"SAQTA_OFF":"1"}}"#);
+    write(
+        &personal,
+        r#"{"env":{"SAQTA_OFF":"0","SAQTA_RULES":"off"}}"#,
+    );
+    assert_eq!(env_checks(&t, &p), [off(&shared(&p)), rules(&personal)]);
+    let mut v: Value = serde_json::from_slice(&local).unwrap();
+    v["env"]["SAQTA_OFF"] = "0".into();
+    fs::write(settings(&p), v.to_string()).unwrap();
+    assert_eq!(env_checks(&t, &p), [rules(&personal)]);
+    // A file that can't be read has no say, and is no failure of doctor's.
+    fs::write(shared(&p), "not json\n").unwrap();
+    fs::remove_file(&personal).unwrap();
+    fs::create_dir(&personal).unwrap();
+    assert_eq!(env_checks(&t, &p), []);
+    assert_eq!(settings_check(&t, &p).0, "ok");
+}
