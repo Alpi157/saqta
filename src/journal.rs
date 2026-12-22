@@ -1492,6 +1492,21 @@ fn count(v: &serde_json::Value, name: &str) -> String {
         .as_u64()
         .map_or_else(|| "-".into(), |n| n.to_string())
 }
+/// The one word for a command's state, from its summary: the log's STATUS
+/// column and the first line of show.
+fn status_word(v: &serde_json::Value) -> &str {
+    if v["status"] == "damaged" {
+        "damaged"
+    } else if v["undone"] == true {
+        "undone"
+    } else if v["held"] == true && v["released"] != true && v["dismissed"] != true {
+        "held"
+    } else if v["dismissed"] == true {
+        "dismissed"
+    } else {
+        v["status"].as_str().unwrap_or("")
+    }
+}
 pub fn log(n: usize, json: bool) -> Result<i32> {
     let home = paths::home()?;
     let values: Vec<_> = import(&home)?.into_iter().take(n).collect();
@@ -1527,17 +1542,7 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
                 .as_u64()
                 .map(|ns| format!("{:.1} s", ns as f64 / 1e9))
                 .unwrap_or_else(|| "-".into());
-            let status = if v["status"] == "damaged" {
-                "damaged"
-            } else if v["undone"] == true {
-                "undone"
-            } else if v["held"] == true && v["released"] != true && v["dismissed"] != true {
-                "held"
-            } else if v["dismissed"] == true {
-                "dismissed"
-            } else {
-                v["status"].as_str().unwrap_or("")
-            };
+            let status = status_word(&v);
             let exit = v["exit_status"]
                 .as_i64()
                 .map(|v| v.to_string())
@@ -1596,16 +1601,18 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
         let count = |op: &str| r.effects.iter().filter(|e| e.op == op).count();
+        let mut state = summary(&r);
+        // The log can't index such a path, so it calls the record damaged.
+        if r.effects
+            .iter()
+            .any(|e| decode(&e.path).is_err() || decode(&e.path2).is_err())
+        {
+            state["status"] = "damaged".into();
+        }
         println!(
             "{id}: {} ({}) | {} effects, {} kept, {} blocked, {} not protected",
             one_line(&display_command(&r.meta.command), 60),
-            if r.held && !r.released && !r.dismissed && !r.hold_closed_by_undo {
-                "held"
-            } else if r.dismissed && !r.undone {
-                "dismissed"
-            } else {
-                &r.status
-            },
+            status_word(&state),
             r.effects.len(),
             r.effects
                 .iter()

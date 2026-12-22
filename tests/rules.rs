@@ -620,6 +620,64 @@ fn show_text(s: &Sandbox, id: u64) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
+/// The word in brackets on the first line of `saqta show`.
+fn shown_status(s: &Sandbox, id: u64) -> String {
+    let text = show_text(s, id);
+    let (start, _) = text.lines().next().unwrap().rsplit_once(") | ").unwrap();
+    start.rsplit_once(" (").unwrap().1.to_owned()
+}
+
+#[test]
+fn show_and_log_name_the_same_status() {
+    let (s, p) = fixture("rules-show-status");
+    enable_release_override(&s);
+    let expect = |id: u64, status: &str| {
+        assert_eq!(logged_status(&s, id), status, "log, command {id}");
+        assert_eq!(shown_status(&s, id), status, "show, command {id}");
+    };
+    let hold = |id: u64| {
+        fs::write(p.join(".env"), "human").unwrap();
+        let o = script(&s, &p, "rm .env");
+        assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+        expect(id, "held");
+    };
+    assert_success(&script(&s, &p, "echo one > one"));
+    expect(1, "finished");
+    assert_success(&undo(&s, 1));
+    expect(1, "undone");
+    hold(2);
+    assert_success(&dismiss(&s, "2"));
+    expect(2, "dismissed");
+    // Undone comes before dismissed.
+    assert_success(&undo(&s, 2));
+    expect(2, "undone");
+    hold(3);
+    assert_success(&undo(&s, 3));
+    expect(3, "undone");
+    // A released hold shows how the command ran. The release is command 5.
+    hold(4);
+    assert_success(&run(s.saqta(&["release", "4"])));
+    expect(4, "finished");
+    // The log can't index a path it can't decode. Damaged comes before undone.
+    assert_success(&script(&s, &p, "echo six > six"));
+    assert_success(&undo(&s, 6));
+    let effects = store(&s).join("cmd/6/effects.log");
+    let text = fs::read_to_string(&effects).unwrap();
+    let broken = text.replace("/six\t", "/six%zz\t");
+    assert_ne!(text, broken);
+    fs::write(&effects, broken).unwrap();
+    // Its log row has no date or duration.
+    let log = run(s.saqta(&["log", "-n", "1"]));
+    assert_success(&log);
+    let row = String::from_utf8_lossy(&log.stdout);
+    let row = row.lines().last().unwrap().split_whitespace();
+    assert_eq!(
+        row.take(5).collect::<Vec<_>>(),
+        ["6", "-", "-", "-", "damaged"]
+    );
+    assert_eq!(shown_status(&s, 6), "damaged");
+}
+
 /// Every file of the project, except what Git may refresh.
 fn project_files(p: &Path) -> std::collections::BTreeMap<Vec<u8>, u64> {
     let mut files = tree_hash(p);
