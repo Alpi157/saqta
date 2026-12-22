@@ -360,12 +360,12 @@ fn repository_database_and_irreplaceable_home_have_distinct_messages() {
     fs::create_dir(&docs).unwrap();
     fs::write(docs.join("my draft"), "draft").unwrap();
     let o = script(&s, &p, "rm -- \"$HOME/Documents/my draft\"");
-    held(&o, "[saqta 1] Restored 1 file in irreplaceable folders");
+    held(&o, "[saqta 1] Restored 1 file in personal folders");
     let shown_path = message_path(&docs.join("my draft"));
     assert_eq!(
         err(&o),
         format!(
-            "[saqta 1] Restored 1 file in irreplaceable folders that this command discarded:\n  {shown_path}\n  Ask the user before changing files in these folders.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
+            "[saqta 1] Restored 1 file in personal folders that this command discarded:\n  {shown_path}\n  Ask the user before changing files in these folders.\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay.\n  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n"
         )
     );
     assert_eq!(fs::read_to_string(docs.join("my draft")).unwrap(), "draft");

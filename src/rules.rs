@@ -410,7 +410,7 @@ impl Rule {
                     "Restored {count} repository database {files} that a non-git process discarded:"
                 ),
                 Self::R6 => format!(
-                    "Restored {count} {files} in irreplaceable folders that this command discarded:"
+                    "Restored {count} {files} in personal folders that this command discarded:"
                 ),
             }
         };
