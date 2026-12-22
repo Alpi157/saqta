@@ -21,6 +21,8 @@ pub struct Left {
 }
 
 pub enum Why {
+    /// Another program has the database open.
+    Open,
     /// Saqta can't put back every file of it. The reason, for `saqta show`.
     Incomplete(String),
 }

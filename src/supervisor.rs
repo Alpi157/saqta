@@ -556,78 +556,73 @@ fn evaluate(
     } else {
         after
     };
-    let Some((record, decision)) = assess(capture, after)? else {
+    let Some((record, mut decision)) = assess(capture, after)? else {
         return Ok(None);
     };
     let id = j.meta.id;
-    if let Some(rule) = decision.rule() {
-        if finish {
-            let not_protected = record
-                .effects
-                .iter()
-                .any(|e| e.op == "not protected" && record.outcomes.get(&e.seq) != Some(&false));
-            let (left, why) = not_whole(&decision);
-            let mut beyond = match hold::start(j, record, &decision, detached, after)? {
-                hold::Outcome::Held(beyond) => beyond,
-                hold::Outcome::FailedBefore(reason) => {
-                    let mut names = decision.names();
-                    names.extend(left);
-                    let reason = [reason, why].join("; ");
-                    return Ok(Some(failed_before(
-                        capture,
-                        &names,
-                        reason.trim_end_matches("; "),
-                        detached,
-                    )));
-                }
-                hold::Outcome::FailedPartway(reason) => {
-                    return Ok(Some(failed_partway(capture, &reason, detached)));
-                }
-            };
-            if !left.is_empty() {
-                // The hold is open for the other files. `saqta show` says
-                // what it left out and why.
-                let all: Vec<String> = left.iter().map(|p| crate::journal::display(p)).collect();
-                let _ = std::fs::write(
-                    j.folder.join("rules-error"),
-                    format!(
-                        "the automatic restore left a database as the command left it: {why}. Not put back: {}. Restore them with saqta undo {id} in your own terminal.",
-                        all.join(", ")
-                    ),
-                );
-            }
-            beyond.left = crate::rules::left_as_it_is(id, &decision.left, &policy.project);
-            let mut message = rule.message(
-                id,
-                &decision.names(),
-                &policy.project,
-                decision.groups.len() > 1,
-                &capture.breaker,
-                &beyond,
-            );
-            // What stays behind already points to `saqta show`.
-            if not_protected && beyond.left.is_empty() {
-                message.push_str(&format!(
-                    "  Some effects could not be protected. See: saqta show {id}\n"
-                ));
-            }
-            return Ok(Some((true, message)));
+    if decision.rule().is_some() {
+        if !finish {
+            // A live background process can still modify these paths. Defer the
+            // restore until its final post-state has been captured.
+            crate::journal::json_write(&j.folder.join("defer-rules"), &true)?;
+            return Ok(None);
         }
-        // A live background process can still modify these paths. Defer the
-        // restore until its final post-state has been captured.
-        crate::journal::json_write(&j.folder.join("defer-rules"), &true)?;
-        return Ok(None);
+        let not_protected = record
+            .effects
+            .iter()
+            .any(|e| e.op == "not protected" && record.outcomes.get(&e.seq) != Some(&false));
+        match hold::start(j, record, &mut decision, detached, after)? {
+            hold::Outcome::Held(beyond) => {
+                return Ok(held(capture, &decision, beyond, not_protected));
+            }
+            // Every file that a rule named is in a database that another
+            // program has open: the notice below says so.
+            hold::Outcome::Nothing => {}
+            hold::Outcome::FailedBefore(reason) => {
+                let (left, why) = not_whole(&decision);
+                let mut names = decision.names();
+                names.extend(left);
+                let reason = [reason, why].join("; ");
+                return Ok(Some(failed_before(
+                    capture,
+                    &names,
+                    reason.trim_end_matches("; "),
+                    detached,
+                )));
+            }
+            hold::Outcome::FailedPartway(reason) => {
+                return Ok(Some(failed_partway(capture, &reason, detached)));
+            }
+        }
     }
-    // No hold: a database that a rule named and Saqta can't put back whole is
-    // said like a restore that could not start (decision 0065).
+    // No hold. A database that a rule named and Saqta can't put back whole
+    // is said like a restore that could not start (decision 0065).
+    let open = crate::rules::left_open(id, &decision.left, &policy.project);
+    let open_line = if open.is_empty() {
+        String::new()
+    } else {
+        format!(" {open}\n")
+    };
     let (left, why) = not_whole(&decision);
     if !left.is_empty() {
-        return Ok(Some(failed_before(capture, &left, &why, detached)));
+        let (intervened, message) = failed_before(capture, &left, &why, detached);
+        return Ok(Some((intervened, message + &open_line)));
     }
     if detached {
+        if !open.is_empty() {
+            // Nobody reads a notice now. The session's next command says it.
+            let _ = std::fs::write(j.folder.join("rules-error"), open.trim_start());
+            hold::failed_notice(&j.home, id, false, true);
+        }
         return Ok(None);
     }
-    let notice = match (decision.valuable, decision.not_kept) {
+    let open_names = decision
+        .left
+        .iter()
+        .filter(|left| matches!(left.why, classify::Why::Open))
+        .map(|left| left.names.len())
+        .sum::<usize>();
+    let notice = match (decision.valuable + open_names, decision.not_kept) {
         (0, 0) => return Ok(None),
         (kept, 0) => format!("kept the {} (undo: saqta undo {id})", old_versions(kept)),
         (0, lost) => format!(
@@ -639,7 +634,49 @@ fn evaluate(
             old_versions(kept)
         ),
     };
-    Ok(Some((false, format!("[saqta {id}] {notice}\n"))))
+    Ok(Some((false, format!("[saqta {id}] {notice}\n{open_line}"))))
+}
+
+/// The message of an open hold. None when the hold named no rule.
+fn held(
+    capture: &Capture,
+    decision: &classify::Decision,
+    mut beyond: crate::rules::Beyond,
+    not_protected: bool,
+) -> Option<(bool, String)> {
+    let j = &capture.journal;
+    let id = j.meta.id;
+    let policy = capture.policy.as_ref()?;
+    let rule = decision.rule()?;
+    let (left, why) = not_whole(decision);
+    if !left.is_empty() {
+        // The hold is open for the other files. `saqta show` says what it
+        // left out and why.
+        let all: Vec<String> = left.iter().map(|p| crate::journal::display(p)).collect();
+        let _ = std::fs::write(
+            j.folder.join("rules-error"),
+            format!(
+                "the automatic restore left a database as the command left it: {why}. Not put back: {}. Restore them with saqta undo {id} in your own terminal.",
+                all.join(", ")
+            ),
+        );
+    }
+    beyond.left = crate::rules::left_as_it_is(id, &decision.left, &policy.project);
+    let mut message = rule.message(
+        id,
+        &decision.names(),
+        &policy.project,
+        decision.groups.len() > 1,
+        &capture.breaker,
+        &beyond,
+    );
+    // What stays behind already points to `saqta show`.
+    if not_protected && beyond.left.is_empty() {
+        message.push_str(&format!(
+            "  Some effects could not be protected. See: saqta show {id}\n"
+        ));
+    }
+    Some((true, message))
 }
 
 /// "old version of 1 file", "old versions of 2 files".
@@ -693,9 +730,10 @@ fn not_whole(decision: &classify::Decision) -> (BTreeSet<PathBuf>, String) {
     let mut names = BTreeSet::new();
     let mut reasons = Vec::new();
     for left in &decision.left {
-        let classify::Why::Incomplete(reason) = &left.why;
-        names.extend(left.names.iter().cloned());
-        reasons.push(reason.as_str());
+        if let classify::Why::Incomplete(reason) = &left.why {
+            names.extend(left.names.iter().cloned());
+            reasons.push(reason.as_str());
+        }
     }
     (names, reasons.join("; "))
 }

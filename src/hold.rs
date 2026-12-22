@@ -14,12 +14,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CString, OsString},
     fs::{self, OpenOptions},
-    io::{self, IsTerminal},
+    io::{self, ErrorKind, IsTerminal},
     os::{
         fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, OpenOptionsExt},
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         },
     },
     path::{Path, PathBuf},
@@ -539,6 +539,9 @@ fn names(record: &Record, effects: &BTreeSet<u64>) -> BTreeSet<String> {
 pub enum Outcome {
     /// The hold is open.
     Held(Beyond),
+    /// Another program has every database open that a rule named. Nothing
+    /// was put back, and there is no hold (decision 0065).
+    Nothing,
     /// It stopped before changing any file and left no hold.
     FailedBefore(String),
     /// It stopped after changing files. The hold is pending, and
@@ -546,10 +549,12 @@ pub enum Outcome {
     FailedPartway(String),
 }
 
+/// Put back what the rules named. A database that another program has open
+/// is taken out of `decision` and stays as the command left it.
 pub fn start(
     j: &Journal,
     record: Record,
-    decision: &Decision,
+    decision: &mut Decision,
     detached: bool,
     after: u64,
 ) -> Result<Outcome> {
@@ -558,9 +563,28 @@ pub fn start(
     }
     let lock = journal::private_file(&j.folder.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true)?;
-    let beyond = match prepare(j, &record, decision, detached, after) {
-        Ok(beyond) => beyond,
-        Err(e) => return Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
+    // Once before the agent's versions are copied, then again as late as
+    // possible: right before the first write.
+    leave_open(&record, decision);
+    let beyond = loop {
+        if decision.rule().is_none() {
+            return Ok(Outcome::Nothing);
+        }
+        let beyond = match prepare(j, &record, decision, detached, after) {
+            Ok(beyond) => beyond,
+            Err(e) => return Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
+        };
+        #[cfg(debug_assertions)]
+        open_late_for_test();
+        if !leave_open(&record, decision) {
+            break beyond;
+        }
+        // A program opened a database in the meantime. Plan again without it.
+        if let Err(e) = crate::gc::remove_hold(&j.home, j.meta.id) {
+            return Ok(Outcome::FailedPartway(format!(
+                "another program opened a database, and the unapplied plan could not be removed ({e})"
+            )));
+        }
     };
     #[cfg(debug_assertions)]
     race_for_test(&j.home, j.meta.id);
@@ -568,6 +592,95 @@ pub fn start(
         (Ok(()), _) => Ok(Outcome::Held(beyond)),
         (Err(e), false) => Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
         (Err(e), true) => Ok(Outcome::FailedPartway(format!("{e:#}"))),
+    }
+}
+
+/// Take out of `decision` the databases that another program has open
+/// (decision 0065). Says whether there was one. A database that the command
+/// only deleted files of stays in: putting those back by link writes into no
+/// file, and the program keeps the file it has open.
+fn leave_open(record: &Record, decision: &mut Decision) -> bool {
+    let files: Vec<(PathBuf, BTreeSet<database::File>)> = decision
+        .sets
+        .iter()
+        .filter(|base| !only_deleted(record, base))
+        .map(|base| (base.clone(), files_of(record, base)))
+        .collect();
+    let all = files.iter().flat_map(|(_, files)| files).copied().collect();
+    let open = database::open_elsewhere(&all);
+    let mut left = false;
+    for (base, files) in files {
+        if !files.is_disjoint(&open) {
+            decision.leave(&base, classify::Why::Open);
+            left = true;
+        }
+    }
+    left
+}
+
+/// The files of the database `base`, as they are now and as the command
+/// found them. A program can still have a deleted or replaced one open.
+fn files_of(record: &Record, base: &Path) -> BTreeSet<database::File> {
+    let members = database::members(base);
+    let names = members.each_ref().map(|member| journal::display(member));
+    let now = members
+        .iter()
+        .filter_map(|member| fs::symlink_metadata(member).ok())
+        .filter(|file| file.is_file())
+        .map(|file| (file.dev(), file.ino()));
+    let before = record
+        .effects
+        .iter()
+        .filter(|e| names.contains(&e.path) || names.contains(&e.path2))
+        .flat_map(|e| [e.note.before.as_ref(), e.note.before2.as_ref()])
+        .flatten()
+        .filter(|state| !state.directory())
+        .map(|state| (state.dev, state.ino));
+    now.chain(before).collect()
+}
+
+/// All the command did to the database `base` was to delete files of it,
+/// each with a kept version and none there again.
+fn only_deleted(record: &Record, base: &Path) -> bool {
+    let members = database::members(base);
+    let names = members.each_ref().map(|member| journal::display(member));
+    let mut effects = record
+        .effects
+        .iter()
+        .filter(|e| names.contains(&e.path) || names.contains(&e.path2))
+        .filter(|e| record.outcomes.get(&e.seq) != Some(&false) && e.op != "blocked");
+    effects.all(|e| e.op == "delete" && !e.quarantine.is_empty())
+        && members.iter().all(|member| {
+            let deleted = record
+                .effects
+                .iter()
+                .any(|e| e.op == "delete" && e.path == journal::display(member));
+            !deleted
+                || matches!(fs::symlink_metadata(member), Err(e) if e.kind() == ErrorKind::NotFound)
+        })
+}
+
+/// Fault injection: a program opens a database after the hold's first look
+/// and before its restore. The test names a file to make when the hold is
+/// planned, and one to wait for.
+#[cfg(debug_assertions)]
+fn open_late_for_test() {
+    let Some(prefix) = std::env::var_os("SAQTA_TEST_HOLD_PAUSE") else {
+        return;
+    };
+    let file = |suffix: &str| {
+        let mut name = prefix.clone();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    if fs::write(file(".planned"), b"").is_err() {
+        return;
+    }
+    for _ in 0..3000 {
+        if file(".go").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 

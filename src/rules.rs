@@ -740,14 +740,12 @@ impl Rule {
 /// (decision 0065), in sentences that each start with a space. Empty when
 /// there are none.
 pub fn left_as_it_is(id: u64, left: &[Left], project: &Path) -> String {
-    let named = |incomplete: bool| -> BTreeSet<PathBuf> {
-        left.iter()
-            .filter(|l| matches!(l.why, Why::Incomplete(_)) == incomplete)
-            .map(|l| l.base.clone())
-            .collect()
-    };
-    let mut text = String::new();
-    let incomplete = named(true);
+    let mut text = left_open(id, left, project);
+    let incomplete: BTreeSet<PathBuf> = left
+        .iter()
+        .filter(|l| matches!(l.why, Why::Incomplete(_)))
+        .map(|l| l.base.clone())
+        .collect();
     if !incomplete.is_empty() {
         text.push_str(&format!(
             " Not put back: {}. Saqta can't put back every file of this database, so it left all of them as the command left them (see saqta show {id}).",
@@ -755,6 +753,23 @@ pub fn left_as_it_is(id: u64, left: &[Left], project: &Path) -> String {
         ));
     }
     text
+}
+
+/// The sentences of `left_as_it_is` for the databases that another program
+/// has open.
+pub fn left_open(id: u64, left: &[Left], project: &Path) -> String {
+    let open: BTreeSet<PathBuf> = left
+        .iter()
+        .filter(|l| matches!(l.why, Why::Open))
+        .map(|l| l.base.clone())
+        .collect();
+    if open.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Not put back: {}. Another program has this database open. Once it is closed, the user can run saqta undo {id} to bring the old version back.",
+        listed(&open, project)
+    )
 }
 
 /// Up to three names relative to the project, then how many more.

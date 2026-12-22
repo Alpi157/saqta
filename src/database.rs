@@ -4,10 +4,14 @@
 //! The rules treat them as one set: a pattern for NAME covers them, and a hold
 //! puts back all of them or none.
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs,
     io::Read,
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -90,6 +94,74 @@ pub fn starts_like_one(path: &Path) -> bool {
         })
 }
 
+/// A file by device and inode.
+pub type File = (u64, u64);
+
+/// Which of `files` a process other than this one has open, or holds a lock
+/// on. Saqta sees the open files of the processes it may inspect, its own
+/// user's as a rule. For the others, `/proc/locks` shows the locks of every
+/// process in this PID namespace: an idle connection in WAL mode holds one on
+/// the -shm. Not seen: an idle connection of another user in rollback mode, a
+/// file that is only mapped, and a program outside this PID namespace.
+pub fn open_elsewhere(files: &BTreeSet<File>) -> BTreeSet<File> {
+    let mut open = BTreeSet::new();
+    if files.is_empty() {
+        return open;
+    }
+    let own = std::process::id();
+    if !blind_for_test() {
+        for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let pid = process.file_name().to_str().and_then(|n| n.parse().ok());
+            if pid.is_none_or(|pid: u32| pid == own) {
+                continue;
+            }
+            // A process that Saqta may not inspect has no readable folder.
+            let descriptors = fs::read_dir(process.path().join("fd"));
+            for descriptor in descriptors.into_iter().flatten().flatten() {
+                // Through the link: the open file, also when it was deleted.
+                if let Ok(file) = fs::metadata(descriptor.path())
+                    && files.contains(&(file.dev(), file.ino()))
+                {
+                    open.insert((file.dev(), file.ino()));
+                }
+            }
+        }
+    }
+    let locks = fs::read("/proc/locks").unwrap_or_default();
+    open.extend(locked(&locks, own).filter_map(|lock| {
+        files
+            .iter()
+            .find(|(dev, ino)| (libc::major(*dev), libc::minor(*dev), *ino) == lock)
+            .copied()
+    }));
+    open
+}
+
+/// Fault injection: Saqta may inspect no other process, as when the program
+/// with the database open belongs to another user.
+fn blind_for_test() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SAQTA_TEST_BLIND_PROC").is_some_and(|s| s == "1")
+}
+
+/// The files that `/proc/locks` lists a lock for, as major, minor and inode,
+/// without the locks of process `own`. A line reads
+/// `1: POSIX  ADVISORY  READ 4242 08:20:131 128 128`: device numbers in hex.
+fn locked(locks: &[u8], own: u32) -> impl Iterator<Item = (u32, u32, u64)> {
+    locks.split(|&b| b == b'\n').filter_map(move |line| {
+        let line = std::str::from_utf8(line).ok()?;
+        let mut words = line.split_ascii_whitespace();
+        let file = words.by_ref().find(|word| word.matches(':').count() == 2)?;
+        let holder = line.split_ascii_whitespace().rev().nth(3)?;
+        if holder.parse() == Ok(own) {
+            return None;
+        }
+        let mut parts = file.split(':');
+        let major = u32::from_str_radix(parts.next()?, 16).ok()?;
+        let minor = u32::from_str_radix(parts.next()?, 16).ok()?;
+        Some((major, minor, parts.next()?.parse().ok()?))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +217,48 @@ mod tests {
         for name in ["dev.db-wal", "a.sqlite3-shm", "db", "notes.txt", "sqlite"] {
             assert!(!named_like_one(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn a_file_open_in_another_process_is_found() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/saqta-tests/database-unit");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("open-{}", std::process::id()));
+        fs::write(&path, b"x").unwrap();
+        let file = fs::metadata(&path).unwrap();
+        let files = BTreeSet::from([(file.dev(), file.ino())]);
+        // This process doesn't count, and nobody else has it open.
+        let own = fs::File::open(&path).unwrap();
+        assert!(open_elsewhere(&files).is_empty());
+        let mut other = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(own)
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let open = open_elsewhere(&files);
+        println!(
+            "looked at the open files of every process in {:?}",
+            start.elapsed()
+        );
+        other.kill().unwrap();
+        other.wait().unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(open, files);
+    }
+
+    #[test]
+    fn locks_are_read_with_their_file_and_holder() {
+        let locks = b"1: POSIX  ADVISORY  READ 4242 08:20:131 128 128\n\
+            2: FLOCK  ADVISORY  WRITE 77 00:1b:9 0 EOF\n\
+            2: -> FLOCK  ADVISORY  WRITE 78 00:1b:9 0 EOF\n\
+            3: OFDLCK ADVISORY  READ -1 fd:01:5 0 EOF\n\
+            4: POSIX  ADVISORY  WRITE 4000 08:20:132 0 EOF\n\
+            garbage\n";
+        let found: Vec<_> = locked(locks, 4000).collect();
+        assert_eq!(
+            found,
+            [(8, 0x20, 131), (0, 0x1b, 9), (0, 0x1b, 9), (0xfd, 1, 5)]
+        );
     }
 }

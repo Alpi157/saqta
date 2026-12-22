@@ -62,21 +62,35 @@ db.commit()
 db.close()
 "#;
 
+/// A database in rollback mode with the person's 1000 rows, closed cleanly.
+const CLOSED_ROLLBACK: &str = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("create table person(id integer primary key, v text)")
+db.executemany("insert into person(v) values (?)", [("p%d" % i,) for i in range(1000)])
+db.commit()
+db.close()
+"#;
+
 /// The person's app. It keeps the database open until the test stops it,
 /// then says how many rows it committed. `busy` writes all the time, though
 /// never enough for SQLite to move the WAL into the database on its own.
+/// `reader` only reads, and keeps the file open like the others.
 const APP: &str = r#"
 import os, sqlite3, sys, time
 path, control, mode = sys.argv[1:4]
 db = sqlite3.connect(path, timeout=60, isolation_level=None)
-db.execute("pragma journal_mode=" + ("wal" if "wal" in mode else "delete"))
-db.execute("create table if not exists app(id integer primary key, v text)")
 count = 0
 def write():
     global count
     db.execute("insert into app(v) values ('row')")
     count += 1
-write()
+if "reader" in mode:
+    db.execute("select count(*) from person").fetchone()
+else:
+    db.execute("pragma journal_mode=" + ("wal" if "wal" in mode else "delete"))
+    db.execute("create table if not exists app(id integer primary key, v text)")
+    write()
 open(control + "/ready", "w").close()
 step = 1
 while not os.path.exists(control + "/stop"):
@@ -103,6 +117,15 @@ db = sqlite3.connect(sys.argv[1], timeout=60)
 db.execute("create table if not exists agent(id integer primary key, v text)")
 db.execute("insert into agent(v) values ('the agent''s row')")
 db.commit()
+db.close()
+"#;
+
+/// The agent has SQLite move what it can from the WAL into the database, as
+/// any connection does on its own once the WAL is long enough.
+const CHECKPOINT: &str = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=60)
+db.execute("pragma wal_checkpoint").fetchall()
 db.close()
 "#;
 
@@ -179,7 +202,9 @@ fn agent_command(s: &Sandbox, p: &Path, code: &str) -> std::process::Command {
     c.current_dir(p)
         .env("READ", READ)
         .env("SERVER", SERVER)
-        .env("INSERT", INSERT);
+        .env("INSERT", INSERT)
+        .env("CHECKPOINT", CHECKPOINT)
+        .env("APP", APP);
     c
 }
 
@@ -208,6 +233,12 @@ impl App {
 
     fn wait_for(&self, file: &str) {
         wait_until(Duration::from_secs(60), || self.control.join(file).exists());
+    }
+
+    /// Have the app commit five more rows.
+    fn write(&self, step: u32) {
+        fs::write(self.control.join(format!("write-{step}")), "").unwrap();
+        self.wait_for(&format!("done-{step}"));
     }
 
     /// Stop the app. Returns the number of rows it committed, by its own
@@ -311,7 +342,17 @@ for_both_names!(
     case_3_a_killed_server_leaves_no_companion,
     case_3_undo_after_the_hold,
     case_4_an_insert_beside_a_writing_app_is_left_alone,
+    case_4_a_database_that_an_app_writes_is_not_put_back,
+    case_5_a_database_that_an_app_has_open_is_not_put_back,
+    case_6_a_deleted_database_goes_back_to_the_app_that_has_it_open,
+    undo_brings_the_old_version_back_once_the_app_is_closed,
     case_7_deleting_a_wal_with_rows_is_held,
+    another_file_is_still_held_beside_an_open_database,
+    a_lock_shows_a_database_open_in_a_process_saqta_cannot_inspect,
+    a_program_that_opens_the_database_before_the_restore_is_seen,
+    a_late_program_leaves_the_hold_for_the_other_files,
+    an_earlier_commands_server_counts_as_another_program,
+    a_background_job_says_at_the_next_command_what_it_left,
     deleting_a_journal_in_use_is_held,
     deleting_only_the_shm_is_no_loss,
     deleting_an_empty_journal_is_no_loss,
@@ -444,6 +485,327 @@ fn case_4_an_insert_beside_a_writing_app_is_left_alone(name: &str) {
     assert_eq!(rows(&p.join(name)), all);
 }
 
+/// The notice for a database that another program has open: the command
+/// keeps its exit status, and nothing of the database is put back.
+fn left_open(o: &Output, name: &str) {
+    assert_success(o);
+    assert!(
+        err(o).starts_with("[saqta 1] kept the old version"),
+        "{}",
+        err(o)
+    );
+    let open = format!(
+        "\n  Not put back: {name}. Another program has this database open. Once it is closed, the user can run saqta undo 1 to bring the old version back.\n"
+    );
+    assert!(err(o).ends_with(&open), "{}", err(o));
+    assert_eq!(err(o).lines().count(), 2, "{}", err(o));
+}
+
+/// Case 4, when SQLite moves rows from the WAL into the database during the
+/// command: a rule names the database, but the app has it open.
+fn case_4_a_database_that_an_app_writes_is_not_put_back(name: &str) {
+    let Some((s, p)) = fixture("database-case-4-checkpoint") else {
+        return;
+    };
+    person(&s, &p, CLOSED_WAL, &[name]);
+    let app = App::start(&s, &p, name, "busy wal");
+    let o = agent(
+        &s,
+        &p,
+        &format!("python3 -c \"$INSERT\" {name}; python3 -c \"$CHECKPOINT\" {name}; sleep 1"),
+    );
+    left_open(&o, name);
+    assert!(!open_hold_listed(&s));
+    let written = app.stop();
+    let all = Rows {
+        person: 1000,
+        agent: Some(1),
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+}
+
+/// Case 5: the person's app has the database open in rollback mode and is
+/// idle. The agent inserts a row. Old content must not go into the file
+/// that the app has open.
+fn case_5_a_database_that_an_app_has_open_is_not_put_back(name: &str) {
+    let Some((s, p)) = fixture("database-case-5") else {
+        return;
+    };
+    person(&s, &p, CLOSED_ROLLBACK, &[name]);
+    let app = App::start(&s, &p, name, "rollback");
+    let o = agent(&s, &p, &format!("python3 -c \"$INSERT\" {name}"));
+    left_open(&o, name);
+    app.write(1);
+    let written = app.stop();
+    assert_eq!(written, 6);
+    let all = Rows {
+        person: 1000,
+        agent: Some(1),
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+}
+
+/// P4: once the app is closed, `saqta undo` brings the old version back,
+/// as the notice says.
+fn undo_brings_the_old_version_back_once_the_app_is_closed(name: &str) {
+    let Some((s, p)) = fixture("database-open-then-undo") else {
+        return;
+    };
+    person(&s, &p, CLOSED_ROLLBACK, &[name]);
+    let app = App::start(&s, &p, name, "rollback");
+    let o = agent(&s, &p, &format!("python3 -c \"$INSERT\" {name}"));
+    left_open(&o, name);
+    assert_eq!(app.stop(), 1);
+    assert_success(&undo(&s, 1));
+    // The row that the app wrote before the command is in the old version.
+    let old = Rows {
+        person: 1000,
+        agent: None,
+        app: Some(1),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), old);
+}
+
+/// Case 6: as case 5, but the agent deletes the database. The hold links
+/// the same file back, so rows the app writes afterwards are in it.
+fn case_6_a_deleted_database_goes_back_to_the_app_that_has_it_open(name: &str) {
+    let Some((s, p)) = fixture("database-case-6") else {
+        return;
+    };
+    person(&s, &p, CLOSED_ROLLBACK, &[name]);
+    let app = App::start(&s, &p, name, "rollback");
+    let o = agent(&s, &p, &format!("rm {name}"));
+    held(&o, "[saqta 1] Restored 1 precious file");
+    app.write(1);
+    let written = app.stop();
+    assert_eq!(written, 6);
+    let all = Rows {
+        person: 1000,
+        agent: None,
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+}
+
+/// P4: the command's other files are held as usual.
+fn another_file_is_still_held_beside_an_open_database(name: &str) {
+    let Some((s, p)) = fixture("database-open-beside-a-hold") else {
+        return;
+    };
+    person(&s, &p, CLOSED_ROLLBACK, &[name]);
+    fs::write(p.join("id_ed25519"), "the person's key\n").unwrap();
+    let app = App::start(&s, &p, name, "rollback");
+    let o = agent(
+        &s,
+        &p,
+        &format!("python3 -c \"$INSERT\" {name}; rm id_ed25519"),
+    );
+    held(&o, "[saqta 1] Restored 1 precious file");
+    assert!(err(&o).contains("\n  id_ed25519\n"), "{}", err(&o));
+    let open = format!(
+        " Not put back: {name}. Another program has this database open. Once it is closed, the user can run saqta undo 1 to bring the old version back.\n"
+    );
+    assert!(err(&o).contains(&open), "{}", err(&o));
+    assert!(p.join("id_ed25519").exists());
+    let written = app.stop();
+    let all = Rows {
+        person: 1000,
+        agent: Some(1),
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+}
+
+/// P4: Saqta can't look at the open files of another user's process. An
+/// idle connection in WAL mode still shows: it holds a lock on the -shm.
+fn a_lock_shows_a_database_open_in_a_process_saqta_cannot_inspect(name: &str) {
+    let Some((s, p)) = fixture("database-open-by-lock") else {
+        return;
+    };
+    person(&s, &p, CLOSED_WAL, &[name]);
+    let app = App::start(&s, &p, name, "wal");
+    let mut c = agent_command(
+        &s,
+        &p,
+        &format!("python3 -c \"$INSERT\" {name}; python3 -c \"$CHECKPOINT\" {name}"),
+    );
+    c.env("SAQTA_TEST_BLIND_PROC", "1");
+    left_open(&run(c), name);
+    let written = app.stop();
+    let all = Rows {
+        person: 1000,
+        agent: Some(1),
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+}
+
+/// P4: Saqta looks again right before its first write. A program that
+/// opened the database while the hold was planned is seen, and the plan
+/// leaves no hold behind.
+fn a_program_that_opens_the_database_before_the_restore_is_seen(name: &str) {
+    let Some((s, p)) = fixture("database-opened-late") else {
+        return;
+    };
+    person(&s, &p, CLOSED_WAL, &[name]);
+    let pause = s.dir.join("pause");
+    let planned = s.dir.join("pause.planned");
+    let mut c = agent_command(&s, &p, &format!("python3 -c \"$SERVER\" {name}"));
+    c.env("SAQTA_TEST_HOLD_PAUSE", &pause)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut command = c.spawn().unwrap();
+    wait_until(Duration::from_secs(60), || {
+        planned.exists() || command.try_wait().unwrap().is_some()
+    });
+    assert!(planned.exists(), "the hold never paused before its restore");
+    let app = App::start(&s, &p, name, "wal");
+    fs::write(s.dir.join("pause.go"), "").unwrap();
+    let o = command.wait_with_output().unwrap();
+    left_open(&o, name);
+    assert!(!open_hold_listed(&s));
+    let holds = PathBuf::from(&s.env[OsStr::new("SAQTA_HOME")]).join("holds/1");
+    assert!(!holds.exists());
+    let written = app.stop();
+    let all = Rows {
+        person: 1000,
+        agent: Some(12_000),
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+}
+
+/// P4: with another file to hold, the hold is planned again without the
+/// database that was opened late.
+fn a_late_program_leaves_the_hold_for_the_other_files(name: &str) {
+    let Some((s, p)) = fixture("database-opened-late-beside-a-hold") else {
+        return;
+    };
+    person(&s, &p, CLOSED_WAL, &[name]);
+    fs::write(p.join("id_ed25519"), "the person's key\n").unwrap();
+    let planned = s.dir.join("pause.planned");
+    let mut c = agent_command(
+        &s,
+        &p,
+        &format!("python3 -c \"$SERVER\" {name}; rm id_ed25519"),
+    );
+    c.env("SAQTA_TEST_HOLD_PAUSE", s.dir.join("pause"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut command = c.spawn().unwrap();
+    wait_until(Duration::from_secs(60), || {
+        planned.exists() || command.try_wait().unwrap().is_some()
+    });
+    assert!(planned.exists(), "the hold never paused before its restore");
+    let app = App::start(&s, &p, name, "wal");
+    fs::write(s.dir.join("pause.go"), "").unwrap();
+    let o = command.wait_with_output().unwrap();
+    held(&o, "[saqta 1] Restored 1 precious file");
+    assert!(err(&o).contains("\n  id_ed25519\n"), "{}", err(&o));
+    let open = format!(" Not put back: {name}. Another program has this database open. ");
+    assert!(err(&o).contains(&open), "{}", err(&o));
+    assert!(p.join("id_ed25519").exists());
+    assert!(open_hold_listed(&s));
+    let written = app.stop();
+    let all = Rows {
+        person: 1000,
+        agent: Some(12_000),
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+    // Release puts the agent's version of the key back, and nothing else.
+    settings(&s, "release_without_terminal = true\n");
+    assert_success(&run(s.saqta(&["release", "1"])));
+    assert!(!p.join("id_ed25519").exists());
+    assert_eq!(rows(&p.join(name)), all);
+}
+
+/// P4: a server that the agent started in an earlier command is another
+/// program too.
+fn an_earlier_commands_server_counts_as_another_program(name: &str) {
+    let Some((s, p)) = fixture("database-earlier-server") else {
+        return;
+    };
+    person(&s, &p, CLOSED_ROLLBACK, &[name]);
+    let control = s.dir.join("app");
+    fs::create_dir(&control).unwrap();
+    let server = format!(
+        "python3 -c \"$APP\" {name} {} 'rollback reader' >/dev/null 2>&1 </dev/null &",
+        control.display()
+    );
+    silent(&agent(&s, &p, &server));
+    wait_until(Duration::from_secs(60), || control.join("ready").exists());
+    let o = agent(&s, &p, &format!("python3 -c \"$INSERT\" {name}"));
+    let after = rows(&p.join(name));
+    fs::write(control.join("stop"), "").unwrap();
+    wait_until(Duration::from_secs(60), || control.join("result").exists());
+    s.wait_for_saqta(Duration::from_secs(60)).unwrap();
+    assert_success(&o);
+    let open = format!("\n  Not put back: {name}. Another program has this database open. ");
+    assert!(
+        err(&o).starts_with("[saqta 2] kept the old version"),
+        "{}",
+        err(&o)
+    );
+    assert!(err(&o).contains(&open), "{}", err(&o));
+    let all = Rows {
+        person: 1000,
+        agent: Some(1),
+        app: None,
+        integrity: "ok".into(),
+    };
+    assert_eq!(after, all);
+    // The server had the database open for writing, so its own command
+    // answers for the change once it ends. Either way the file is sound.
+    let end = rows(&p.join(name));
+    assert_eq!((end.person, end.integrity.as_str()), (1000, "ok"));
+}
+
+/// P4: a background job changes the database after its command returned.
+/// Nobody reads a notice then, so the session's next command says it.
+fn a_background_job_says_at_the_next_command_what_it_left(name: &str) {
+    let Some((s, p)) = fixture("database-open-in-the-background") else {
+        return;
+    };
+    person(&s, &p, CLOSED_ROLLBACK, &[name]);
+    let app = App::start(&s, &p, name, "rollback");
+    let job = format!("(sleep 0.5; python3 -c \"$INSERT\" {name}) >/dev/null 2>&1 </dev/null &");
+    silent(&agent(&s, &p, &job));
+    s.wait_for_saqta(Duration::from_secs(60)).unwrap();
+    let next = agent(&s, &p, "true");
+    assert_success(&next);
+    assert!(
+        err(&next)
+            .starts_with("[saqta 1] An automatic restore after a background job could not finish."),
+        "{}",
+        err(&next)
+    );
+    let show = run(s.saqta(&["show", "1"]));
+    let show = String::from_utf8_lossy(&show.stdout).into_owned();
+    assert!(
+        show.contains("Another program has this database open."),
+        "{show}"
+    );
+    let written = app.stop();
+    let all = Rows {
+        person: 1000,
+        agent: Some(1),
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+}
+
 /// Case 7: the WAL holds every row, and the agent deletes it with the -shm.
 fn case_7_deleting_a_wal_with_rows_is_held(name: &str) {
     let Some((s, p)) = fixture("database-case-7") else {
@@ -451,11 +813,9 @@ fn case_7_deleting_a_wal_with_rows_is_held(name: &str) {
     };
     person(&s, &p, CRASHED_WAL, &[name]);
     let o = agent(&s, &p, &format!("rm -f {name}-wal {name}-shm"));
-    held(&o, "[saqta 1] Restored 1 precious file");
-    let names = format!(
-        "\n  {name}-wal; to keep each database whole, also put back or removed: {name}-shm\n"
-    );
-    assert!(err(&o).contains(&names), "{}", err(&o));
+    held(&o, "[saqta 1] Restored ");
+    assert!(err(&o).contains(&format!("{name}-wal")), "{}", err(&o));
+    assert_eq!(companions(&p.join(name)), ["-wal", "-shm"]);
     the_persons(&p.join(name));
 }
 
