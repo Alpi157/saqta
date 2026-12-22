@@ -284,3 +284,65 @@ pub(super) fn touched(j: &Journal, record: &Record, base: &Path) -> BTreeSet<dat
     );
     files
 }
+
+/// For a release: whether the change at `name` since the restore is one
+/// that a running program makes to a file the hold put back, and not newer
+/// work at the name (decision 0066). `sealed` is what the restore left at
+/// each name, and `now` reads what is there.
+///
+/// A file counts when the hold put it back by its own hard link, it is
+/// still that file, and it is a database or was already changing when it
+/// went back. Only identity can say so: its size and time move all the
+/// time. A database's -wal, -shm and -journal count with their database:
+/// SQLite makes and removes them as it likes.
+pub(super) fn moved_on(
+    record: &Record,
+    effects: &BTreeSet<u64>,
+    sealed: &Posts,
+    name: &str,
+    now: &dyn Fn(&str) -> io::Result<Option<State>>,
+) -> Result<bool> {
+    let path = journal::path(name)?;
+    if let Some((base, _)) = database::base(&path) {
+        let base = journal::display(&base);
+        if let Some(state) = sealed.get(&base) {
+            return Ok(now(&base)? == *state || same_file(record, effects, sealed, &base, now)?);
+        }
+    }
+    same_file(record, effects, sealed, name, now)
+}
+
+fn same_file(
+    record: &Record,
+    effects: &BTreeSet<u64>,
+    sealed: &Posts,
+    name: &str,
+    now: &dyn Fn(&str) -> io::Result<Option<State>>,
+) -> Result<bool> {
+    let (Some(Some(left)), Some(current)) = (sealed.get(name), now(name)?) else {
+        return Ok(false);
+    };
+    let regular = |state: &State| state.mode & libc::S_IFMT == libc::S_IFREG;
+    if !regular(left) || current.mode != left.mode || !current.same_inode(left) {
+        return Ok(false);
+    }
+    // The state that the command recorded when it deleted the file, when
+    // the hold put that very file back.
+    let before = record
+        .effects
+        .iter()
+        .filter(|e| effects.contains(&e.seq) && e.path == name)
+        .filter(|e| e.op == "delete" && e.note.kept == "hard link")
+        .filter_map(|e| e.note.before.as_ref())
+        .find(|before| before.same_inode(left));
+    let Some(before) = before else {
+        return Ok(false);
+    };
+    let path = journal::path(name)?;
+    let database = database::named_like_one(&path)
+        || database::starts_like_one(&path)
+        || database::members(&path)[1..]
+            .iter()
+            .any(|member| sealed.contains_key(&journal::display(member)));
+    Ok(database || before != left)
+}

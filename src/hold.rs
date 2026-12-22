@@ -1067,12 +1067,32 @@ pub fn release(id: u64) -> Result<i32> {
     let release_id: u64 = if release.join("id").exists() {
         read(&release.join("id"))?
     } else {
-        for (name, state) in &restored {
-            if restore::current_secure(root.as_raw_fd(), &journal::path(name)?)? != *state {
+        let sealed = restored.clone();
+        let now = |name: &str| restore::current_secure(root.as_raw_fd(), &journal::path(name)?);
+        // Files that a running program changed since the restore, and that
+        // are still the files the hold put back (decision 0066).
+        let mut moved_on = BTreeMap::new();
+        for (name, state) in &sealed {
+            let current = now(name)?;
+            if current == *state {
+                continue;
+            }
+            if !leave::moved_on(&record, &plan.effects, &sealed, name, &now)? {
                 bail!(
                     "changed after automatic restore: {name}. Hold kept. To keep your files as they are and close the hold, run saqta dismiss {id}."
                 );
             }
+            if let Some(file) = &current {
+                moved_on.insert((file.dev, file.ino), name.clone());
+            }
+            restored.insert(name.clone(), current);
+        }
+        // Release would take the file away from a program that writes to it.
+        let open = database::open_elsewhere(&moved_on.keys().copied().collect());
+        if let Some(name) = open.iter().find_map(|file| moved_on.get(file)) {
+            bail!(
+                "changed after automatic restore: {name}, and a program still has it open. Hold kept. Close that program and run saqta release {id} again, or run saqta dismiss {id} to keep your files as they are and close the hold."
+            );
         }
         let args = [OsString::from("saqta release"), id.to_string().into()];
         let mut j = Journal::start(home.clone(), &args, &std::env::current_dir()?, -1)?;
