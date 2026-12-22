@@ -28,8 +28,6 @@ use std::{
 /// - `mkdir`: as `name`, and it makes the folder again when it is gone.
 /// - `rename`: it writes its newest line to a file beside the log and
 ///   renames that over the log.
-///
-/// While the process that `pause` names is alive, the server holds still.
 const SERVER: &str = r#"
 import os, sys
 control, kind = sys.argv[1:3]
@@ -62,13 +60,6 @@ def line():
 line()
 open(control + "/ready", "w").close()
 while not os.path.exists(control + "/stop"):
-    if os.path.exists(control + "/pause"):
-        with open(control + "/pause") as f:
-            pid = f.read().strip()
-        open(control + "/paused", "w").close()
-        while os.path.exists("/proc/" + pid):
-            pass
-        os.remove(control + "/pause")
     line()
 if held:
     held.close()
@@ -161,16 +152,6 @@ impl Program {
         format!(
             "t=$(cat '{0}'); i=0; while [ \"$(cat '{0}')\" -le $((t+3)) ] && [ $i -lt 200000 ]; do i=$((i+1)); done",
             self.control.join("lines").display()
-        )
-    }
-
-    /// Shell text that makes the server hold still until the shell is
-    /// gone. The server then goes on at once, while Saqta plans and
-    /// restores.
-    fn holds_still(&self) -> String {
-        let control = self.control.display();
-        format!(
-            "echo $$ > '{control}/pause.new' && mv '{control}/pause.new' '{control}/pause'; i=0; while [ ! -e '{control}/paused' ] && [ $i -lt 200000 ]; do i=$((i+1)); done"
         )
     }
 
@@ -378,19 +359,17 @@ fn case_f(kind: &str, files: usize) {
     };
     data(&p, files);
     let mut server = Program::start(&s, &p, "server", SERVER, &[kind]);
-    let command = if kind == "rename" {
-        // Capture has a race of its own with a rename over the file that
-        // the command deletes at that moment: its record is then damaged.
-        // That is not what this test is about, so the server holds still
-        // until the command is gone.
-        format!("{}; rm data/server.log; rm -rf data", server.holds_still())
-    } else if files > 200 {
+    let command = if files > 200 {
         format!("rm data/server.log; {}; rm -rf data", server.more_lines())
     } else {
         format!("rm -rf data; {}", server.more_lines())
     };
     let o = agent(&s, &p, &command);
-    let restored = if files > 200 {
+    let restored = if kind == "rename" {
+        // The server's two files are among the first 201 deletes or not,
+        // as its renames fall. So the count of the others varies.
+        STOPPED.to_owned()
+    } else if files > 200 {
         format!("{STOPPED}200 files:")
     } else {
         format!("[saqta 1] Restored {files} untracked user files that this command discarded:")
@@ -401,7 +380,17 @@ fn case_f(kind: &str, files: usize) {
     assert!(message.starts_with(&restored), "{message}");
     assert_eq!(message.lines().count(), 5, "{message}");
     let left = not_put_back("data/server.log", "changed after the command");
-    if files > 200 {
+    if kind == "rename" {
+        // The file that the server renames from can be left out with it.
+        assert!(
+            message.contains(" Not put back: data/server.log"),
+            "{message}"
+        );
+        // The record is whole, whenever the server's rename fell (0067).
+        let shown = saqta(&s, &["show", "1"]);
+        assert_success(&shown);
+        assert!(!String::from_utf8_lossy(&shown.stdout).contains("kept version"));
+    } else if files > 200 {
         assert!(message.contains(&left), "{message}");
     } else {
         // The server may have made its new log while the command still
