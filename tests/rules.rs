@@ -597,6 +597,38 @@ fn release_applies_agent_version_and_can_be_undone_after_a_delayed_undo() {
     }
 }
 
+// The undo comes an hour later, while the hold is still open.
+#[test]
+fn a_delayed_undo_of_a_held_command_closes_its_hold() {
+    let (s, p) = fixture("rules-delayed-undo");
+    enable_release_override(&s);
+    fs::write(p.join(".env"), "human").unwrap();
+    let o = script(&s, &p, "echo agent > .env; echo built > artifact");
+    held(&o, "[saqta 1] Restored 1 precious file");
+    assert!(p.join("artifact").exists());
+    // Move the journal clock back one hour without sleeping.
+    let meta = store(&s).join("cmd/1/meta");
+    let mut value: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    value["start_ns"] = (value["start_ns"].as_u64().unwrap() - 3_600_000_000_000).into();
+    fs::write(meta, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(open_hold_listed(&s, 1));
+
+    assert_success(&undo(&s, 1));
+    assert!(!p.join("artifact").exists());
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+    assert!(!open_hold_listed(&s, 1));
+    assert_eq!(logged_status(&s, 1), "undone");
+    assert_eq!(shown_status(&s, 1), "undone");
+    assert!(show_text(&s, 1).contains("\nhold closed: the command was undone\n"));
+    for verb in ["release", "dismiss"] {
+        let o = run(s.saqta(&[verb, "1"]));
+        assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+        assert_eq!(err(&o), UNDONE_HOLD);
+    }
+    assert!(!p.join("artifact").exists());
+    assert_eq!(fs::read_to_string(p.join(".env")).unwrap(), "human");
+}
+
 const UNDONE_HOLD: &str = "saqta: command 1 was undone, so its hold is closed\n";
 
 /// The STATUS column of `saqta log` for command `id`.
