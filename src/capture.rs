@@ -112,6 +112,30 @@ fn canonical_target(path: &Path) -> PathBuf {
         }
     }
 }
+/// Fault injection: capture waits between its look at a file and its link
+/// to it, so that a test can rename another file over the name in between.
+/// `SAQTA_TEST_LINK_PAUSE` is the path, `SAQTA_TEST_LINK_PAUSE_DIR` a folder:
+/// capture makes `paused` in it and waits for `go`, ten seconds at most.
+#[cfg(debug_assertions)]
+fn pause_before_link_for_test(path: &Path) {
+    let (Some(wanted), Some(control)) = (
+        std::env::var_os("SAQTA_TEST_LINK_PAUSE"),
+        std::env::var_os("SAQTA_TEST_LINK_PAUSE_DIR"),
+    ) else {
+        return;
+    };
+    if path.as_os_str() != wanted {
+        return;
+    }
+    let control = PathBuf::from(control);
+    if fs::write(control.join("paused"), "").is_err() {
+        return;
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !control.join("go").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
 pub struct Resolved {
     pub parent: Rc<OwnedFd>,
     pub name: CString,
@@ -141,6 +165,21 @@ impl Resolved {
             state.incarnation = marker;
             state
         })
+    }
+    /// The same name with another file at it: the one that Saqta's link
+    /// holds. Another program put it there after the look at the name.
+    fn holding(&self, stat: libc::stat, birth: Option<(i64, u32)>) -> Self {
+        Self {
+            parent: Rc::clone(&self.parent),
+            name: self.name.clone(),
+            path: self.path.clone(),
+            stat: Some(stat),
+            requests: self.requests.clone(),
+            parent_dev: self.parent_dev,
+            mount: self.mount,
+            birth,
+            incarnation: std::cell::Cell::new(None),
+        }
     }
     fn proc_path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.parent.as_raw_fd()))
@@ -987,6 +1026,10 @@ impl Capture {
             self.original_links.insert((st.dev, st.ino), p.path.clone());
         }
         let mut effects = Vec::new();
+        // The file that a link really holds, when it is not the one that
+        // the look at the name found.
+        let mut held = None;
+        let mut held2 = None;
         match c.kind {
             Kind::Open => {
                 if let Some(st) = p.stat.as_ref() {
@@ -1048,7 +1091,7 @@ impl Capture {
                     .is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFDIR)
                 {
                     let mut e = self.effect(n, "delete", p, None, c.flags);
-                    self.keep_link(p, &mut e)?;
+                    held = self.keep_link(p, &mut e)?;
                     effects.push(e);
                 }
             }
@@ -1100,10 +1143,11 @@ impl Capture {
                             c.flags,
                         );
                         if !e.note.before.as_ref().is_some_and(State::directory) {
-                            self.keep_link(dest, &mut e)?;
+                            held2 = self.keep_link(dest, &mut e)?;
                         }
                         effects.push(e);
                     }
+                    let dest = held2.as_ref().unwrap_or(dest);
                     effects.push(self.effect(
                         n,
                         if c.kind == Kind::Exchange {
@@ -1118,6 +1162,8 @@ impl Capture {
                 }
             }
         }
+        let p = held.as_ref().unwrap_or(p);
+        let p2 = held2.as_ref().or(p2);
         self.note_temp(&effects);
         let mut destruction = Vec::new();
         let mut last_candidate = None;
@@ -1288,40 +1334,70 @@ impl Capture {
         }
         Ok(())
     }
-    fn keep_link(&mut self, p: &Resolved, e: &mut Effect) -> io::Result<()> {
+    /// Keep the file at `p` by a hard link in the store. Returns the file
+    /// that the link holds when it is not the one that `p` describes.
+    /// Another program can rename a new file over the name between Saqta's
+    /// look at it and the link. The record then describes the file in the
+    /// store, which is also the one that the call is about to remove
+    /// (decision 0067).
+    fn keep_link(&mut self, p: &Resolved, e: &mut Effect) -> io::Result<Option<Resolved>> {
         if self.created.contains(p.path.as_os_str())
             && p.stat.as_ref().is_none_or(|st| st.st_nlink <= 1)
         {
             e.note.kept = "created earlier".into();
             e.note.before = p.state();
-            return Ok(());
+            return Ok(None);
         }
         // A new alias can be the last recorded name of a pre-existing shared
         // inode. Undo must be able to repair through it before undoing creation.
         let q = format!("{}-{}", self.journal.next_seq(), journal::now());
-        match sys::link_at(
-            p.parent.as_raw_fd(),
-            &p.name,
-            self.qfd.as_raw_fd(),
-            &CString::new(q.as_bytes()).map_err(io::Error::other)?,
-        ) {
+        let name = CString::new(q.as_bytes()).map_err(io::Error::other)?;
+        #[cfg(debug_assertions)]
+        pause_before_link_for_test(&p.path);
+        match sys::link_at(p.parent.as_raw_fd(), &p.name, self.qfd.as_raw_fd(), &name) {
             Ok(()) => {
+                let held = self.held_by(p, &name)?;
+                let p = held.as_ref().unwrap_or(p);
                 e.quarantine = q.clone();
                 e.note.kept = "hard link".into();
                 e.note.pinned = true;
+                if held.is_some() {
+                    e.note.before = p.pinned_state();
+                }
                 if let Some(st) = p.pinned_state() {
                     self.linked.insert(q, st);
                 }
-                Ok(())
+                Ok(held)
             }
             Err(err) => {
                 self.keep_copy(p, e, false)?;
                 if err.raw_os_error() == Some(libc::EXDEV) && !e.quarantine.is_empty() {
                     e.note.kept = "copied (cross-mount)".into();
                 }
-                Ok(())
+                Ok(None)
             }
         }
+    }
+    /// The file that the new link `name` in the store holds, when it is not
+    /// the file that `p` describes: another device or inode, or another
+    /// birth time, which tells a new file that got the old one's number.
+    fn held_by(&self, p: &Resolved, name: &std::ffi::CStr) -> io::Result<Option<Resolved>> {
+        let (Some(mut linked), _, birth) = sys::stat_capture_at(self.qfd.as_raw_fd(), name)? else {
+            return Ok(None);
+        };
+        let same = p.stat.as_ref().is_some_and(|seen| {
+            seen.st_dev == linked.st_dev
+                && seen.st_ino == linked.st_ino
+                && p.birth
+                    .zip(birth)
+                    .is_none_or(|(seen, linked)| seen == linked)
+        });
+        if same {
+            return Ok(None);
+        }
+        // As the name showed it: without the link that Saqta just made.
+        linked.st_nlink = linked.st_nlink.saturating_sub(1);
+        Ok(Some(p.holding(linked, birth)))
     }
     fn copy_to(&self, p: &Resolved, q: &str) -> io::Result<()> {
         let st = p

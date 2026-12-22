@@ -5,6 +5,11 @@
 //! entry is affected: show and log say which one it is, the automatic
 //! restore leaves its path out, plain undo refuses and names `--force`, and
 //! `undo --force` brings back everything else.
+//!
+//! Capture itself no longer writes such an entry: when another program
+//! renames a new file over a name between capture's look and its link, the
+//! record describes the file that the link holds. A debug build's fault
+//! injection gives that race a fixed order: `SAQTA_TEST_LINK_PAUSE`.
 mod common;
 use common::*;
 use std::{
@@ -115,6 +120,96 @@ fn recovered(s: &Sandbox) -> Vec<String> {
         }
     }
     found
+}
+
+/// While capture waits between its look at `target` and its link to it,
+/// another program renames a new file over `target`.
+#[cfg(debug_assertions)]
+fn rename_in_the_pause(
+    c: &mut std::process::Command,
+    s: &Sandbox,
+    target: &Path,
+) -> thread::JoinHandle<()> {
+    let control = s.dir.join("pause");
+    fs::create_dir(&control).unwrap();
+    let new = s.dir.join("state.new");
+    fs::write(&new, "newer state\n").unwrap();
+    c.env("SAQTA_TEST_LINK_PAUSE", target)
+        .env("SAQTA_TEST_LINK_PAUSE_DIR", &control);
+    let target = target.to_owned();
+    thread::spawn(move || {
+        wait_until(Duration::from_secs(60), || control.join("paused").exists());
+        fs::rename(&new, &target).unwrap();
+        fs::write(control.join("go"), "").unwrap();
+    })
+}
+
+/// The record of command 1 is whole: show and log read it, and no entry
+/// has a kept version that is gone or is another file.
+#[cfg(debug_assertions)]
+fn record_is_whole(s: &Sandbox) {
+    let shown = saqta(s, &["show", "1"]);
+    assert_success(&shown);
+    assert!(!out(&shown).contains("kept version"), "{}", out(&shown));
+    let listed = newest(s);
+    assert_ne!(listed["status"], "damaged", "{listed}");
+    assert!(listed["kept_faults"].is_null(), "{listed}");
+}
+
+/// The race of a server that renames a new file over `data/state.json`
+/// while the agent deletes the folder, in a fixed order. The link holds the
+/// server's new file, and the record says so. Every file is back, and the
+/// state is the server's newest.
+#[cfg(debug_assertions)]
+#[test]
+fn a_rename_between_the_look_and_the_link_of_a_delete() {
+    let (s, p) = fixture("kept-entry-race-delete", true);
+    data(&p);
+    let mut c = agent(&s, &p, "rm -rf data");
+    let renamed = rename_in_the_pause(&mut c, &s, &p.join("data/state.json"));
+    let o = run(c);
+    renamed.join().unwrap();
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(
+        err(&o).starts_with("[saqta 1] Restored 21 untracked user files"),
+        "{}",
+        err(&o)
+    );
+    others_are_back(&p);
+    assert_eq!(
+        fs::read_to_string(p.join("data/state.json")).unwrap(),
+        "newer state\n"
+    );
+    record_is_whole(&s);
+}
+
+/// The same race for a rename over a file: the agent moves a file of its
+/// own over `data/state.json`.
+#[cfg(debug_assertions)]
+#[test]
+fn a_rename_between_the_look_and_the_link_of_a_rename_over() {
+    let (s, p) = fixture("kept-entry-race-rename", true);
+    data(&p);
+    let mut c = agent(
+        &s,
+        &p,
+        "rm data/f*; echo agent > fresh.json; mv fresh.json data/state.json",
+    );
+    let renamed = rename_in_the_pause(&mut c, &s, &p.join("data/state.json"));
+    let o = run(c);
+    renamed.join().unwrap();
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    assert!(err(&o).starts_with("[saqta 1] Restored 2"), "{}", err(&o));
+    others_are_back(&p);
+    record_is_whole(&s);
+    // Undoing the rest brings the state back that the agent's file replaced.
+    assert_success(&saqta(&s, &["undo", "1"]));
+    others_are_back(&p);
+    assert_eq!(
+        fs::read_to_string(p.join("data/state.json")).unwrap(),
+        "newer state\n"
+    );
+    assert!(!p.join("fresh.json").exists());
 }
 
 /// The agent deletes `data`. Before the command ends, the kept version of
