@@ -241,7 +241,10 @@ other.
 
 If paths keep changing while Saqta plans, it plans again without them, three
 times at most. When nothing is left that it can put back, the message says
-that it could not put the files back, and there is no hold.
+that it could not put the files back, and there is no hold. A path that
+changes while the files go back is left out the same way, if Saqta has done
+nothing for it yet and nothing that belongs to it is back already. Otherwise
+the restore stops partway, and `saqta undo ID --resume` finishes it.
 
 ## Files that a command moves
 
