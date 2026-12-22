@@ -1,6 +1,7 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
 mod checkpoints;
 pub mod dependencies;
+pub(crate) mod kept;
 mod relocate;
 mod steps;
 mod units;
@@ -1907,6 +1908,36 @@ impl std::fmt::Display for AlreadyUndone {
 }
 impl std::error::Error for AlreadyUndone {}
 
+/// An automatic restore found paths that it can't put back safely, before it
+/// changed anything. The hold plans again without them (decision 0066).
+#[derive(Debug)]
+pub struct Changed {
+    /// The recorded names of the paths.
+    pub names: Vec<String>,
+    /// The kept version changed, not the path.
+    pub kept: bool,
+}
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let visible: Vec<&str> = self.names.iter().take(10).map(String::as_str).collect();
+        if self.kept {
+            write!(
+                f,
+                "pre-image changed for {}; nothing restored",
+                visible.join(", ")
+            )
+        } else {
+            write!(
+                f,
+                "checked post-state changed for {} path(s): {}. Retained versions kept.",
+                self.names.len(),
+                visible.join(", ")
+            )
+        }
+    }
+}
+impl std::error::Error for Changed {}
+
 pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> Result<i32> {
     // An undo that fails before it changes a file was refused. Stats counts
     // those, and the command's folder counts the ones that finish.
@@ -2299,16 +2330,11 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     });
     if !conflicts.is_empty() && !force && !dry_run {
         if automatic {
-            let visible = conflicts
-                .iter()
-                .take(10)
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            bail!(
-                "checked post-state changed for {} path(s): {}. Retained versions kept.",
-                conflicts.len(),
-                visible.join(", ")
-            );
+            return Err(Changed {
+                names: conflicts,
+                kept: false,
+            }
+            .into());
         }
         bail!("{}", conflict_message(id, &conflicts, &backup_path));
     }
@@ -2335,37 +2361,43 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             continue;
         }
         if !e.quarantine.is_empty() && e.op != "expired" {
-            let name = CString::new(e.quarantine.as_bytes())?;
-            let saved = sys::stat_at(q.as_raw_fd(), &name)?.ok_or_else(|| {
-                anyhow::anyhow!(
+            match kept::now(&qpath, e, &r.effects)? {
+                None => bail!(
                     "missing pre-image {} for {}; nothing restored",
                     e.quarantine,
                     e.path
-                )
-            })?;
-            if let Some(expected) = &e.note.before
-                && (saved.st_mode != expected.mode
-                    || saved.st_size != expected.size
-                    || saved.st_mtime != expected.mtime
-                    || saved.st_mtime_nsec != expected.mtime_ns)
-            {
-                // A kept copy is a hard link: another name of the file, or an
-                // undo repairing it in place, can change it. --force keeps it
-                // in the recovery folder and leaves this path as it is.
-                if automatic {
-                    bail!("pre-image changed for {}; nothing restored", e.path);
-                }
-                if !force {
-                    bail!(
-                        "pre-image changed for {}: its kept copy changed since the command; kept both versions. Run `saqta undo {id} --force` to undo the rest; the changed copy goes to the recovery folder",
-                        e.path
-                    );
-                }
-                output.line(format_args!(
-                    "{}: left as it is: its kept copy changed since; a copy of it goes to the recovery folder",
+                ),
+                Some(kept::Kept::Same) => {}
+                // The file has no name outside the store, so only a program
+                // that has it open wrote to it. It goes back as it is now
+                // (decision 0066).
+                Some(kept::Kept::Live) => output.line(format_args!(
+                    "{}: goes back as it is now: a program that has it open wrote to it since",
                     e.path
-                ));
-                changed_preimages.insert(e.seq);
+                )),
+                Some(kept::Kept::Changed) => {
+                    // A kept copy is a hard link: another name of the file, or an
+                    // undo repairing it in place, can change it. --force keeps it
+                    // in the recovery folder and leaves this path as it is.
+                    if automatic {
+                        return Err(Changed {
+                            names: vec![e.path.clone()],
+                            kept: true,
+                        }
+                        .into());
+                    }
+                    if !force {
+                        bail!(
+                            "pre-image changed for {}: its kept copy changed since the command; kept both versions. Run `saqta undo {id} --force` to undo the rest; the changed copy goes to the recovery folder",
+                            e.path
+                        );
+                    }
+                    output.line(format_args!(
+                        "{}: left as it is: its kept copy changed since; a copy of it goes to the recovery folder",
+                        e.path
+                    ));
+                    changed_preimages.insert(e.seq);
+                }
             }
         }
     }
