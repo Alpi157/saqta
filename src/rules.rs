@@ -21,15 +21,32 @@ struct Settings {
     release_without_terminal: bool,
 }
 
+const KEYS: [&str; 7] = [
+    "max_files",
+    "max_bytes",
+    "max_irreplaceable",
+    "max_untracked",
+    "precious",
+    "precious_exclude",
+    "release_without_terminal",
+];
+
+/// The settings in one file. A file that isn't there sets nothing.
 fn read(path: &Path) -> io::Result<Settings> {
-    use toml_edit::{DocumentMut, Item};
+    match document(path)? {
+        Some(toml) => settings(&toml),
+        None => Ok(Settings::default()),
+    }
+}
+
+fn document(path: &Path) -> io::Result<Option<toml_edit::DocumentMut>> {
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     if !file.metadata()?.is_file() {
@@ -42,7 +59,11 @@ fn read(path: &Path) -> io::Result<Settings> {
     if input.len() > 65536 {
         return Err(io::Error::other("Saqta configuration exceeds 64 KiB"));
     }
-    let toml = input.parse::<DocumentMut>().map_err(io::Error::other)?;
+    input.parse().map(Some).map_err(io::Error::other)
+}
+
+fn settings(toml: &toml_edit::DocumentMut) -> io::Result<Settings> {
+    use toml_edit::Item;
     let invalid = |key| io::Error::other(format!("invalid Saqta setting {key}"));
     let number = |key| {
         toml.get(key)
@@ -90,6 +111,103 @@ pub fn release_without_terminal() -> io::Result<bool> {
     })
 }
 
+fn project_of(cwd: &Path, user_home: Option<&Path>) -> PathBuf {
+    ancestors(cwd, user_home)
+        .find(|p| p.join(".git").exists() || p.join(".saqta.toml").is_file())
+        .unwrap_or(cwd)
+        .to_owned()
+}
+
+/// The person's own settings, then the project's, which win.
+fn settings_files(project: &Path) -> Vec<PathBuf> {
+    paths::user_config()
+        .map(|p| p.join("config.toml"))
+        .into_iter()
+        .chain([project.join(".saqta.toml")])
+        .collect()
+}
+
+/// Doctor's check: which settings files are in effect for `cwd`, and what in
+/// them isn't.
+pub fn doctor(cwd: &Path, add: &mut dyn FnMut(&str, &str, String)) {
+    let user_home = paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let project = project_of(cwd, user_home.as_deref());
+    let mut used = Vec::new();
+    let mut ignored = Vec::new();
+    let mut problems = Vec::new();
+    for path in settings_files(&project) {
+        let name = journal::display(&path);
+        let toml = match document(&path) {
+            Ok(None) => continue,
+            Ok(Some(toml)) => settings(&toml).map(|_| toml),
+            Err(e) => Err(e),
+        };
+        let toml = match toml {
+            Ok(toml) => toml,
+            Err(e) => {
+                ignored.push((name, reason(&e)));
+                continue;
+            }
+        };
+        let unknown: Vec<_> = toml
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| !KEYS.contains(key))
+            .map(|key| journal::display(Path::new(key)))
+            .collect();
+        if !unknown.is_empty() {
+            problems.push(format!(
+                "{name} has {} Saqta doesn't know: {}",
+                if unknown.len() == 1 {
+                    "a setting"
+                } else {
+                    "settings"
+                },
+                unknown.join(", ")
+            ));
+        }
+        if path.ends_with(".saqta.toml") && toml.contains_key("release_without_terminal") {
+            problems.push(format!(
+                "release_without_terminal in {name} has no effect: only your own config.toml can set it"
+            ));
+        }
+        used.push(name);
+    }
+    let still = match used.first() {
+        Some(other) => format!("{other} and the defaults still apply"),
+        None => "the defaults still apply".into(),
+    };
+    problems.splice(
+        0..0,
+        ignored
+            .into_iter()
+            .map(|(name, reason)| format!("Saqta ignores all of {name}: {reason}; {still}")),
+    );
+    if !problems.is_empty() {
+        add("settings", "warn", problems.join(". "));
+    } else if used.is_empty() {
+        add(
+            "settings",
+            "ok",
+            "no settings files; the defaults apply".into(),
+        );
+    } else {
+        add("settings", "ok", format!("from {}", used.join(" and ")));
+    }
+}
+
+/// An error on one line. A TOML error has a picture of the place between its
+/// position and its cause.
+fn reason(e: &io::Error) -> String {
+    let text = e.to_string();
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("it can't be read");
+    match lines.next_back() {
+        Some(last) => format!("{first}: {last}"),
+        None => first.to_owned(),
+    }
+}
+
 #[derive(Clone)]
 pub struct Policy {
     pub project: PathBuf,
@@ -105,10 +223,7 @@ pub struct Policy {
 impl Policy {
     pub fn load(cwd: &Path) -> (Self, Vec<io::Error>) {
         let user_home = paths::user_home().map(|p| fs::canonicalize(&p).unwrap_or(p));
-        let project = ancestors(cwd, user_home.as_deref())
-            .find(|p| p.join(".git").exists() || p.join(".saqta.toml").is_file())
-            .unwrap_or(cwd)
-            .to_owned();
+        let project = project_of(cwd, user_home.as_deref());
         let mut policy = Self {
             project,
             user_home: user_home.clone(),
@@ -131,13 +246,7 @@ impl Policy {
             .collect(),
         };
         let mut errors = Vec::new();
-        for path in [
-            paths::user_config().map(|p| p.join("config.toml")),
-            Some(policy.project.join(".saqta.toml")),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for path in settings_files(&policy.project) {
             match read(&path) {
                 Ok(s) => policy.apply(s),
                 Err(e) => errors.push(e),
