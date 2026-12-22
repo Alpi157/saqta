@@ -659,10 +659,14 @@ fn attempt(
     changed: &BTreeMap<String, Skip>,
     replans: usize,
 ) -> Attempt {
+    #[cfg(debug_assertions)]
+    flicker_for_test(false);
     let prepared = match prepare(j, record, decision, detached, after, changed) {
         Ok(prepared) => prepared,
         Err(e) => return Attempt::Failed(e, false),
     };
+    #[cfg(debug_assertions)]
+    flicker_for_test(true);
     #[cfg(debug_assertions)]
     open_late_for_test();
     if leave_open(j, record, decision) {
@@ -814,6 +818,21 @@ fn race_for_test(home: &Path, id: u64, replans: usize) {
     }
 }
 
+/// Fault injection: a file that another program makes and removes again
+/// and again, at the path `SAQTA_TEST_HOLD_FLICKER`. It is gone whenever
+/// the hold plans, and there whenever the restore looks.
+#[cfg(debug_assertions)]
+fn flicker_for_test(there: bool) {
+    let Some(path) = std::env::var_os("SAQTA_TEST_HOLD_FLICKER") else {
+        return;
+    };
+    let _ = if there {
+        fs::write(&path, "newer\n")
+    } else {
+        fs::remove_file(&path)
+    };
+}
+
 /// No path is left that a hold could put back.
 #[derive(Debug)]
 struct NothingLeft {
@@ -881,12 +900,17 @@ fn prepare(
             &posts,
             &left.names,
         )?);
-        effects = all
+        let rest: BTreeSet<u64> = all
             .iter()
             .filter(|seq| !left.effects.contains(seq) && !made_again.contains(seq))
             .copied()
             .collect();
-        if known == (roots.len(), made_again.len()) {
+        // `posts` must be those of the plan's own effects. A path that an
+        // earlier plan found changed can look unchanged at this moment: it
+        // stays out, and so does its state.
+        let settled = rest == effects;
+        effects = rest;
+        if settled && known == (roots.len(), made_again.len()) {
             break (posts, left);
         }
     };

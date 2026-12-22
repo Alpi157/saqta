@@ -596,6 +596,32 @@ fn a_folder_that_was_made_again_gets_its_other_files_back() {
     assert!(recovered(&s).contains(&"newer\n".to_owned()));
 }
 
+/// A program makes a file and removes it again, over and over, as a
+/// server does with the temporary file that it renames. The file is gone
+/// whenever the hold plans and there whenever the restore looks. The hold
+/// leaves it out after the first time and puts back the other three.
+#[cfg(debug_assertions)]
+#[test]
+fn a_path_that_comes_and_goes_is_left_out() {
+    let Some((s, p)) = fixture("running-comes-and-goes", "") else {
+        return;
+    };
+    for name in ["u1.txt", "u2.txt", "u3.txt", "u4.txt"] {
+        fs::write(p.join(name), format!("{name} draft\n")).unwrap();
+    }
+    let mut c = agent_command(&s, &p, "rm u1.txt u2.txt u3.txt u4.txt");
+    c.env("SAQTA_TEST_HOLD_FLICKER", p.join("u1.txt"));
+    let o = run(c);
+    held(
+        &o,
+        "[saqta 1] Restored 3 untracked user files that this command discarded:\n  u2.txt, u3.txt, u4.txt\n",
+    );
+    let left = not_put_back("u1.txt", "changed after the command");
+    assert!(err(&o).contains(&left), "{}", err(&o));
+    newer(&p, "u1.txt");
+    drafts(&p, &["u2.txt", "u3.txt", "u4.txt"]);
+}
+
 /// After a hold with a left-out path, release applies the agent's version of
 /// the held files only. The newer file stays. Undoing the release brings
 /// the held files back.
