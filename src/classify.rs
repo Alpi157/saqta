@@ -493,6 +493,7 @@ pub fn evaluate(
             in_stash: false,
         });
     }
+    sets::drop_no_loss(&mut changes, &ends);
     let mut decision = Decision {
         groups: BTreeMap::new(),
         valuable: 0,

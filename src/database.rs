@@ -50,6 +50,21 @@ pub fn members(base: &Path) -> [PathBuf; 4] {
     ]
 }
 
+/// A change that loses nothing on its own (decision 0065). The -shm is an
+/// index that SQLite rebuilds from the -wal. A companion that was empty and
+/// is deleted held nothing. `database` says whether a file is at the name of
+/// the database: without one, `path` is a file like any other.
+pub fn no_loss(
+    path: &Path,
+    empty: bool,
+    deleted: bool,
+    database: impl FnOnce(&Path) -> bool,
+) -> bool {
+    base(path).is_some_and(|(base, kind)| {
+        (kind == Companion::Shm || (deleted && empty)) && database(&base)
+    })
+}
+
 /// A name that the default patterns take for a database: `*.db` or
 /// `*.sqlite*`. A companion's name is not one.
 pub fn named_like_one(path: &Path) -> bool {
@@ -103,6 +118,23 @@ mod tests {
                 "/p/dev.db-journal"
             ]
         );
+    }
+
+    #[test]
+    fn only_the_index_and_empty_deleted_companions_are_no_loss() {
+        let spared =
+            |name: &str, empty, deleted| no_loss(Path::new(name), empty, deleted, |_| true);
+        assert!(spared("dev.db-shm", false, false));
+        assert!(spared("dev.db-shm", false, true));
+        assert!(spared("dev.db-wal", true, true));
+        assert!(spared("dev.db-journal", true, true));
+        // Content, or an empty file that stays, is judged like any file.
+        assert!(!spared("dev.db-wal", false, true));
+        assert!(!spared("dev.db-journal", false, true));
+        assert!(!spared("dev.db-wal", true, false));
+        assert!(!spared("dev.db", true, true));
+        // Without a database beside it, the name means nothing.
+        assert!(!no_loss(Path::new("dev.db-shm"), false, true, |_| false));
     }
 
     #[test]

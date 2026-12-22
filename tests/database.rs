@@ -9,7 +9,8 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Child, Output},
+    time::Duration,
 };
 
 /// The person's app, killed with 1000 committed rows that are only in the WAL.
@@ -46,6 +47,61 @@ db = sqlite3.connect(sys.argv[1])
 db.execute("pragma journal_mode=wal")
 db.execute("create table person(id integer primary key, v text)")
 db.executemany("insert into person(v) values (?)", [("p%d" % i,) for i in range(1000)])
+db.commit()
+db.close()
+"#;
+
+/// A database in rollback mode whose last commit left an empty journal.
+const EMPTY_JOURNAL: &str = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("pragma journal_mode=truncate")
+db.execute("create table person(id integer primary key, v text)")
+db.executemany("insert into person(v) values (?)", [("p%d" % i,) for i in range(1000)])
+db.commit()
+db.close()
+"#;
+
+/// The person's app. It keeps the database open until the test stops it,
+/// then says how many rows it committed. `busy` writes all the time, though
+/// never enough for SQLite to move the WAL into the database on its own.
+const APP: &str = r#"
+import os, sqlite3, sys, time
+path, control, mode = sys.argv[1:4]
+db = sqlite3.connect(path, timeout=60, isolation_level=None)
+db.execute("pragma journal_mode=" + ("wal" if "wal" in mode else "delete"))
+db.execute("create table if not exists app(id integer primary key, v text)")
+count = 0
+def write():
+    global count
+    db.execute("insert into app(v) values ('row')")
+    count += 1
+write()
+open(control + "/ready", "w").close()
+step = 1
+while not os.path.exists(control + "/stop"):
+    if "busy" in mode and count < 300:
+        write()
+        time.sleep(0.005)
+    elif os.path.exists("%s/write-%d" % (control, step)):
+        for row in range(5):
+            write()
+        open("%s/done-%d" % (control, step), "w").close()
+        step += 1
+    else:
+        time.sleep(0.01)
+with open(control + "/result.tmp", "w") as result:
+    result.write(str(count))
+os.rename(control + "/result.tmp", control + "/result")
+db.close()
+"#;
+
+/// The agent inserts one row.
+const INSERT: &str = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=60)
+db.execute("create table if not exists agent(id integer primary key, v text)")
+db.execute("insert into agent(v) values ('the agent''s row')")
 db.commit()
 db.close()
 "#;
@@ -120,8 +176,55 @@ fn agent(s: &Sandbox, p: &Path, code: &str) -> Output {
 
 fn agent_command(s: &Sandbox, p: &Path, code: &str) -> std::process::Command {
     let mut c = s.exec(&["--session", "a", "-c", code]);
-    c.current_dir(p).env("READ", READ).env("SERVER", SERVER);
+    c.current_dir(p)
+        .env("READ", READ)
+        .env("SERVER", SERVER)
+        .env("INSERT", INSERT);
     c
+}
+
+/// The person's app, running outside Saqta with the database open.
+struct App {
+    child: Child,
+    control: PathBuf,
+}
+
+impl App {
+    fn start(s: &Sandbox, p: &Path, name: &str, mode: &str) -> Self {
+        let control = s.dir.join("app");
+        fs::create_dir(&control).unwrap();
+        let mut c = s.command("python3");
+        c.current_dir(p)
+            .args(["-c", APP, name])
+            .arg(&control)
+            .arg(mode);
+        let app = Self {
+            child: c.spawn().unwrap(),
+            control,
+        };
+        app.wait_for("ready");
+        app
+    }
+
+    fn wait_for(&self, file: &str) {
+        wait_until(Duration::from_secs(60), || self.control.join(file).exists());
+    }
+
+    /// Stop the app. Returns the number of rows it committed, by its own
+    /// count.
+    fn stop(mut self) -> i64 {
+        fs::write(self.control.join("stop"), "").unwrap();
+        assert!(self.child.wait().unwrap().success());
+        let count = fs::read_to_string(self.control.join("result")).unwrap();
+        count.parse().unwrap()
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn err(o: &Output) -> &str {
@@ -140,6 +243,8 @@ struct Rows {
     person: i64,
     /// None without the agent's table.
     agent: Option<i64>,
+    /// None without the app's table.
+    app: Option<i64>,
     integrity: String,
 }
 
@@ -156,6 +261,7 @@ fn rows(db: &Path) -> Rows {
     Rows {
         person: count("person").unwrap_or(-1),
         agent: count("agent").ok(),
+        app: count("app").ok(),
         integrity,
     }
 }
@@ -165,6 +271,7 @@ fn the_persons(db: &Path) {
     let expected = Rows {
         person: 1000,
         agent: None,
+        app: None,
         integrity: "ok".into(),
     };
     assert_eq!(rows(db), expected);
@@ -203,7 +310,11 @@ for_both_names!(
     case_2_reading_after_a_crash_keeps_the_journal,
     case_3_a_killed_server_leaves_no_companion,
     case_3_undo_after_the_hold,
+    case_4_an_insert_beside_a_writing_app_is_left_alone,
     case_7_deleting_a_wal_with_rows_is_held,
+    deleting_a_journal_in_use_is_held,
+    deleting_only_the_shm_is_no_loss,
+    deleting_an_empty_journal_is_no_loss,
     an_excluded_database_excludes_its_companions,
     a_database_with_a_version_saqta_could_not_keep_stays_whole,
     a_hold_for_another_file_leaves_an_incomplete_database,
@@ -291,6 +402,7 @@ fn case_3_a_killed_server_leaves_no_companion(name: &str) {
     let released = Rows {
         person: 1000,
         agent: Some(12_000),
+        app: None,
         integrity: "ok".into(),
     };
     assert_eq!(rows(&p.join(name)), released);
@@ -309,6 +421,29 @@ fn case_3_undo_after_the_hold(name: &str) {
     the_persons(&p.join(name));
 }
 
+/// Case 4: the person's app writes in WAL mode all the time. The agent
+/// inserts a row, and its command goes on for a second. Only the WAL grew
+/// and the -shm changed, so nothing is held: putting back the -shm alone
+/// loses rows of both.
+fn case_4_an_insert_beside_a_writing_app_is_left_alone(name: &str) {
+    let Some((s, p)) = fixture("database-case-4") else {
+        return;
+    };
+    person(&s, &p, CLOSED_WAL, &[name]);
+    let app = App::start(&s, &p, name, "busy wal");
+    let o = agent(&s, &p, &format!("python3 -c \"$INSERT\" {name}; sleep 1"));
+    silent(&o);
+    let written = app.stop();
+    note(format!("case 4, {name}: the app committed {written} rows"));
+    let all = Rows {
+        person: 1000,
+        agent: Some(1),
+        app: Some(written),
+        integrity: "ok".into(),
+    };
+    assert_eq!(rows(&p.join(name)), all);
+}
+
 /// Case 7: the WAL holds every row, and the agent deletes it with the -shm.
 fn case_7_deleting_a_wal_with_rows_is_held(name: &str) {
     let Some((s, p)) = fixture("database-case-7") else {
@@ -316,8 +451,48 @@ fn case_7_deleting_a_wal_with_rows_is_held(name: &str) {
     };
     person(&s, &p, CRASHED_WAL, &[name]);
     let o = agent(&s, &p, &format!("rm -f {name}-wal {name}-shm"));
-    held(&o, "[saqta 1] Restored ");
-    assert!(err(&o).contains(&format!("{name}-wal")), "{}", err(&o));
+    held(&o, "[saqta 1] Restored 1 precious file");
+    let names = format!(
+        "\n  {name}-wal; to keep each database whole, also put back or removed: {name}-shm\n"
+    );
+    assert!(err(&o).contains(&names), "{}", err(&o));
+    the_persons(&p.join(name));
+}
+
+/// P3: a deleted journal with content is a loss. Without it SQLite can't
+/// roll the half-done transaction back.
+fn deleting_a_journal_in_use_is_held(name: &str) {
+    let Some((s, p)) = fixture("database-hot-journal-deleted") else {
+        return;
+    };
+    person(&s, &p, HOT_JOURNAL, &[name]);
+    let o = agent(&s, &p, &format!("rm -f {name}-journal"));
+    held(&o, "[saqta 1] Restored 1 precious file");
+    assert_eq!(companions(&p.join(name)), ["-journal"]);
+    the_persons(&p.join(name));
+}
+
+/// P3: the -shm alone is never a loss. SQLite rebuilds it from the WAL.
+fn deleting_only_the_shm_is_no_loss(name: &str) {
+    let Some((s, p)) = fixture("database-shm-only") else {
+        return;
+    };
+    person(&s, &p, CRASHED_WAL, &[name]);
+    silent(&agent(&s, &p, &format!("rm -f {name}-shm")));
+    assert_eq!(companions(&p.join(name)), ["-wal"]);
+    the_persons(&p.join(name));
+}
+
+/// P3: an empty companion that is deleted is no loss.
+fn deleting_an_empty_journal_is_no_loss(name: &str) {
+    let Some((s, p)) = fixture("database-empty-journal") else {
+        return;
+    };
+    person(&s, &p, EMPTY_JOURNAL, &[name]);
+    let journal = beside(&p.join(name), "-journal");
+    assert_eq!(fs::metadata(&journal).unwrap().len(), 0);
+    silent(&agent(&s, &p, &format!("rm -f {name}-journal")));
+    assert!(!journal.exists());
     the_persons(&p.join(name));
 }
 

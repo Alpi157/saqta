@@ -1180,6 +1180,13 @@ impl Capture {
                     continue;
                 }
                 let deleted = c.kind == Kind::Delete;
+                // A database's -shm, or an empty file beside it, is no loss
+                // (decision 0065).
+                if crate::database::no_loss(&path, before.size == 0, deleted, |base| {
+                    base.symlink_metadata().is_ok_and(|m| m.is_file())
+                }) {
+                    continue;
+                }
                 let replaces_precious_or_outside = (policy.precious(&path)
                     || !path.starts_with(&policy.project))
                     && (e.op == "delete"

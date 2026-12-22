@@ -1,6 +1,6 @@
 //! Database sets in an assessment (decision 0065): which of the changed
-//! files belong to a database, and which databases a hold couldn't put back
-//! whole.
+//! files belong to a database, which changes are no loss on their own, and
+//! which databases a hold couldn't put back whole.
 use super::{Change, Ends};
 use crate::{
     database,
@@ -31,6 +31,20 @@ fn file(path: &Path, changes: &[Change<'_>], ends: &Ends<'_>) -> bool {
         || ends
             .state(path)
             .is_ok_and(|s| s.is_some_and(|s| s.mode & libc::S_IFMT == libc::S_IFREG))
+}
+
+/// Drop the changes that lose nothing on their own: a database's -shm, and
+/// an empty companion that was deleted. No rule and no notice counts them.
+pub(super) fn drop_no_loss(changes: &mut Vec<Change<'_>>, ends: &Ends<'_>) {
+    let spared: Vec<bool> = changes
+        .iter()
+        .map(|c| {
+            let empty = c.effect.replaced().1.is_some_and(|before| before.size == 0);
+            database::no_loss(&c.path, empty, c.removed, |base| file(base, changes, ends))
+        })
+        .collect();
+    let mut spared = spared.into_iter();
+    changes.retain(|_| spared.next() != Some(true));
 }
 
 /// The databases that `names` belong to. A companion's name counts beside a
