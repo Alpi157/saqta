@@ -85,7 +85,8 @@ An agent that could edit Saqta's settings could turn it off, so:
   ([configuration](../reference/configuration.md#what-a-projects-file-can-do)).
 - `saqta release` and `saqta dismiss` work only for a person in a terminal,
   outside any agent's command, so an agent can't approve its own command.
-- `undo`, `gc` and `release` refuse to run inside an agent's command.
+- `undo`, `gc` and `release` refuse to run inside an agent's command. `log`,
+  `show` and `status` work there, but only read.
 - `SAQTA_OFF=1` turns Saqta off only in the environment Claude Code starts with,
   not from inside a command.
 

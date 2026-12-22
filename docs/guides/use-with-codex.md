@@ -51,8 +51,9 @@ repository, and one on another filesystem than Saqta's store. See
   against a live Codex: if Codex ignored the denial, the patch would run.
 - **Nothing else.** Other Codex tools have no hook, so Saqta doesn't see them.
 
-Run `saqta log`, `saqta show ID` and `saqta undo ID` in your own terminal, as
-with Claude Code. See [Undo a command](undo-a-command.md).
+Run `saqta undo ID` in your own terminal, as with Claude Code. `saqta log` and
+`saqta show ID` work there and in Codex's commands. See
+[Undo a command](undo-a-command.md).
 
 ## Limits
 

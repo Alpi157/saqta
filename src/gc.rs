@@ -974,7 +974,7 @@ pub fn status(home: &Path) -> Result<()> {
             u.exit()
         );
     }
-    for (id, reason) in journal::damaged(&journal::import(home)?) {
+    for (id, reason) in journal::damaged(&journal::list(home, usize::MAX)?) {
         println!("damaged record, kept: command {id}: {reason}");
     }
     for id in restore_failures(home) {

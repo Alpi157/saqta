@@ -18,6 +18,16 @@ pub fn home() -> io::Result<PathBuf> {
     Ok(p)
 }
 
+/// `home` for log, show and status, which write nothing inside an agent's
+/// command (decision 0062).
+pub fn home_to_read() -> io::Result<PathBuf> {
+    if crate::exec::is_supervised() {
+        home_location()
+    } else {
+        home()
+    }
+}
+
 /// Where the store is, without creating it.
 pub fn home_location() -> io::Result<PathBuf> {
     let p = if let Some(p) = env::var_os("SAQTA_HOME") {

@@ -29,7 +29,8 @@ Every Bash tool call, a subagent's included, runs under Saqta, with your
 `CLAUDE_CODE_SHELL` or `SHELL` if it is bash or zsh, else `/bin/bash`. The
 [rules](rules.md) apply, and a command exits with 77 when Saqta put files back.
 `saqta log` shows the command as Claude wrote it, not Claude Code's wrapper
-around it, and keeps the first 4 KiB of a longer one.
+around it, and keeps the first 4 KiB of a longer one. Claude can run
+`saqta log`, `saqta show ID` and `saqta status` itself.
 
 If a Bash call ran but Saqta couldn't match it to Claude, you see one line
 asking you to run `saqta doctor`, and doctor counts such calls for 7 days.

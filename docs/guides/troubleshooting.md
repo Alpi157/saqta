@@ -60,6 +60,9 @@ store or settings, or your agent settings, such as
 `.claude/settings.local.json`. This is on purpose: it keeps an agent from
 turning Saqta off. Make such changes yourself, in your own terminal.
 
+If `saqta log`, `saqta show` or `saqta status` fails this way in an agent's
+command, update Saqta: they work there since 0.1.0-alpha.3.
+
 Git can update a `.claude/settings.json` that your team commits, so `git pull`
 works. If git still prints this error, the file is one of these:
 
@@ -92,7 +95,8 @@ folder to PATH once it exists. Open a new terminal.
 `saqta: run undo in your own terminal` and
 `saqta: release must be run by a person in their own terminal` mean you ran the
 command inside an agent's command, or a `!` command in Claude Code. Use a
-separate terminal.
+separate terminal. `saqta log`, `saqta show` and `saqta status` work in both
+places.
 
 ## The store keeps growing
 

@@ -62,6 +62,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0059](0059-git-updates-shared-agent-settings.md) Git updates the agent settings a team shares
 - [0060](0060-project-settings-only-tighten.md) A project's settings only make the rules stricter
 - [0061](0061-git-decides-in-named-folders.md) Git decides what is rebuilt in folders like dist
+- [0062](0062-reading-the-store-inside-a-command.md) show, log and status work inside an agent's command
 
 ## Claude Code
 

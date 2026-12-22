@@ -1,4 +1,5 @@
 //! S writes plain files. Only the CLI opens SQLite, which is a rebuildable index.
+mod reader;
 use crate::{
     liveness::{self, Life, Place},
     paths, sys,
@@ -1127,6 +1128,14 @@ fn recover_unacknowledged_tail(folder: &Path, meta: &Meta) -> Result<Vec<Effect>
     Ok(effects)
 }
 pub fn load(home: &Path, id: u64) -> Result<Record> {
+    load_with(home, id, recover_unacknowledged_tail)
+}
+/// `load`, with what to do about an effect log that ends inside a line.
+fn load_with(
+    home: &Path,
+    id: u64,
+    unacknowledged: impl FnOnce(&Path, &Meta) -> Result<Vec<Effect>>,
+) -> Result<Record> {
     let folder = home.join("cmd").join(id.to_string());
     let mut meta: Meta = read_json(&folder.join("meta")).map_err(|e| {
         let found = e.kind() != io::ErrorKind::NotFound;
@@ -1141,7 +1150,7 @@ pub fn load(home: &Path, id: u64) -> Result<Record> {
     let mut effects = match read_raw_effects(&folder) {
         Ok(effects) => effects,
         Err(_) if !ended && !folder.join("error").exists() && meta.child > 0 => {
-            recover_unacknowledged_tail(&folder, &meta)?
+            unacknowledged(&folder, &meta)?
         }
         Err(e) => return Err(e),
     };
@@ -1389,11 +1398,7 @@ pub fn import(home: &Path) -> Result<Vec<serde_json::Value>> {
                 ] {
                     tx.execute(&format!("DELETE FROM {table}=?1"), [i64::try_from(id)?])?;
                 }
-                values.push(serde_json::json!({
-                    "id": id,
-                    "status": "damaged",
-                    "damaged": format!("{e:#}"),
-                }));
+                values.push(damaged_summary(id, &e));
             }
         }
     }
@@ -1413,6 +1418,19 @@ pub fn import(home: &Path) -> Result<Vec<serde_json::Value>> {
     tx.commit()?;
     values.sort_by_key(|v| std::cmp::Reverse(v["id"].as_u64()));
     Ok(values)
+}
+
+fn damaged_summary(id: u64, reason: &anyhow::Error) -> serde_json::Value {
+    serde_json::json!({"id": id, "status": "damaged", "damaged": format!("{reason:#}")})
+}
+
+/// The newest `n` summaries, for log and status. Inside an agent's command
+/// this reads the store and never writes to it (decision 0062).
+pub fn list(home: &Path, n: usize) -> Result<Vec<serde_json::Value>> {
+    if crate::exec::is_supervised() {
+        return reader::list(home, n);
+    }
+    Ok(import(home)?.into_iter().take(n).collect())
 }
 
 /// The damaged records `import` found, as (id, reason).
@@ -1512,8 +1530,7 @@ fn status_word(v: &serde_json::Value) -> &str {
     }
 }
 pub fn log(n: usize, json: bool) -> Result<i32> {
-    let home = paths::home()?;
-    let values: Vec<_> = import(&home)?.into_iter().take(n).collect();
+    let values = list(&paths::home_to_read()?, n)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&values)?);
     } else {
@@ -1597,8 +1614,12 @@ fn one_line(text: &str, width: usize) -> String {
     value
 }
 pub fn show(id: u64, json: bool) -> Result<i32> {
-    let home = paths::home()?;
-    let mut r = refresh(&home, id)?;
+    let home = paths::home_to_read()?;
+    let mut r = if crate::exec::is_supervised() {
+        reader::record(&home, id)?
+    } else {
+        refresh(&home, id)?
+    };
     r.effects
         .retain(|e| e.op != "not protected" || r.outcomes.get(&e.seq) != Some(&false));
     if json {
