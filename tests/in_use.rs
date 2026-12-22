@@ -1,0 +1,654 @@
+//! A database that the person's app has open while the agent's command
+//! deletes or replaces it (decisions 0065 and 0066). The hold links the old
+//! file back, which writes into no file, and the app goes on with the file it
+//! has. What the app wrote in the meantime comes back with it.
+//!
+//! Each case runs for `dev.db` and `dev.sqlite3`, with an app that commits
+//! rows without a pause and with an idle one. The busy app races with the
+//! command and the restore for real. The agent's command waits until the app
+//! has tried more rows after the delete, so the race always happens.
+mod common;
+use common::*;
+use rusqlite::Connection;
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Child, Output},
+    time::Duration,
+};
+
+/// A database with the person's 1000 rows, closed cleanly, in the journal
+/// mode named by the second argument.
+const CLOSED: &str = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("pragma journal_mode=" + sys.argv[2])
+db.execute("create table person(id integer primary key, v text)")
+db.executemany("insert into person(v) values (?)", [("p%d" % i,) for i in range(1000)])
+db.commit()
+db.close()
+"#;
+
+/// The person's app. It keeps the database open until the test stops it.
+/// `busy` commits one row after the other without a pause. `idle` commits
+/// five rows when the test asks. Each row has its own number, and the app
+/// says in the end which numbers SQLite refused, so the test knows every row
+/// that the app counts as committed.
+const APP: &str = r#"
+import json, os, sqlite3, sys, time
+path, control, mode = sys.argv[1:4]
+db = sqlite3.connect(path, timeout=60, isolation_level=None)
+db.execute("pragma journal_mode=" + ("wal" if "wal" in mode else "delete"))
+db.execute("create table if not exists app(n integer primary key)")
+failed, n = [], 0
+def put(name, value):
+    with open("%s/%s.tmp" % (control, name), "w") as f:
+        f.write(str(value))
+    os.rename("%s/%s.tmp" % (control, name), "%s/%s" % (control, name))
+def write():
+    global n
+    n += 1
+    try:
+        db.execute("insert into app(n) values (?)", (n,))
+    except sqlite3.Error:
+        failed.append(n)
+    put("tried", n)
+    put("committed", n - len(failed))
+write()
+open(control + "/ready", "w").close()
+step = 1
+while not os.path.exists(control + "/stop"):
+    if "busy" in mode:
+        write()
+    elif os.path.exists("%s/write-%d" % (control, step)):
+        for row in range(5):
+            write()
+        put("done-%d" % step, n)
+        step += 1
+    else:
+        time.sleep(0.01)
+db.close()
+put("result", json.dumps({"last": n, "failed": failed}))
+"#;
+
+/// The person's app in the middle of a transaction in rollback mode: pages
+/// are in the file already, and the journal can roll them back. It commits
+/// when the test says so.
+const IN_A_TRANSACTION: &str = r#"
+import os, sqlite3, sys, time
+path, control = sys.argv[1:3]
+db = sqlite3.connect(path, timeout=60, isolation_level=None)
+db.execute("pragma cache_size=5")
+db.execute("begin")
+db.execute("update person set v = 'changed' || v || '%s'" % ("x" * 200))
+open(control + "/ready", "w").close()
+while not os.path.exists(control + "/go"):
+    time.sleep(0.01)
+try:
+    db.execute("commit")
+except sqlite3.Error:
+    pass
+open(control + "/done", "w").close()
+while not os.path.exists(control + "/stop"):
+    time.sleep(0.01)
+db.close()
+"#;
+
+/// A second program of the person. It opens the new database as soon as
+/// one is at the name, and keeps it open.
+const SECOND: &str = r#"
+import os, sqlite3, sys, time
+path, control = sys.argv[1:3]
+old = os.stat(path).st_ino
+open(control + "/watching", "w").close()
+while True:
+    try:
+        if os.stat(path).st_ino != old and os.path.getsize(path) > 0:
+            break
+    except OSError:
+        pass
+db = sqlite3.connect(path, timeout=60)
+db.execute("select count(*) from sqlite_master").fetchone()
+open(control + "/opened", "w").close()
+while not os.path.exists(control + "/stop"):
+    time.sleep(0.01)
+db.close()
+"#;
+
+/// The agent makes a new database with one row of its own.
+const NEWDB: &str = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=60)
+db.execute("create table agent(id integer primary key, v text)")
+db.execute("insert into agent(v) values ('the agent''s row')")
+db.commit()
+db.close()
+"#;
+
+/// A project whose git ignores its databases, with Saqta's rules on, and a
+/// person who may release without a terminal.
+fn fixture(name: &str) -> Option<(Sandbox, PathBuf)> {
+    let (mut s, p) = capture_fixture(name);
+    s.env.remove(OsStr::new("SAQTA_RULES"));
+    let cache = s.dir.join("XDG_CACHE_HOME");
+    fs::create_dir(&cache).unwrap();
+    s.env.insert("XDG_CACHE_HOME".into(), cache.into());
+    if !python(&s) {
+        return None;
+    }
+    let git = |args: &[&str]| {
+        let mut c = s.command("git");
+        c.current_dir(&p).arg("--no-optional-locks").args(args);
+        assert_success(&run(c));
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Saqta"]);
+    git(&["config", "user.email", "saqta@example.invalid"]);
+    fs::write(p.join(".gitignore"), "*.db*\n*.sqlite3*\nfresh\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "initial"]);
+    let config = PathBuf::from(&s.env[OsStr::new("HOME")]).join(".config/saqta");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "release_without_terminal = true\n",
+    )
+    .unwrap();
+    Some((s, p))
+}
+
+fn err(o: &Output) -> &str {
+    std::str::from_utf8(&o.stderr).unwrap()
+}
+
+fn beside(db: &Path, suffix: &str) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A program of the person, running outside Saqta, with its control folder.
+struct Program {
+    child: Child,
+    control: PathBuf,
+}
+
+impl Program {
+    fn start(s: &Sandbox, p: &Path, folder: &str, code: &str, args: &[&str], ready: &str) -> Self {
+        let control = s.dir.join(folder);
+        fs::create_dir(&control).unwrap();
+        let mut c = s.command("python3");
+        c.current_dir(p).args(["-c", code, args[0]]).arg(&control);
+        c.args(&args[1..]);
+        let program = Self {
+            child: c.spawn().unwrap(),
+            control,
+        };
+        program.wait_for(ready);
+        program
+    }
+
+    fn wait_for(&self, file: &str) {
+        wait_until(Duration::from_secs(60), || self.control.join(file).exists());
+    }
+
+    fn number(&self, file: &str) -> u64 {
+        let text = fs::read_to_string(self.control.join(file)).unwrap();
+        text.parse().unwrap()
+    }
+
+    fn stop(&mut self) {
+        fs::write(self.control.join("stop"), "").unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The rows that the app counts as committed: every number up to `last`
+/// that SQLite did not refuse.
+struct Committed {
+    last: i64,
+    failed: HashSet<i64>,
+}
+
+/// One case: a project with the person's database and their app on it.
+struct Case {
+    s: Sandbox,
+    p: PathBuf,
+    name: String,
+    app: Program,
+    busy: bool,
+    step: u32,
+}
+
+impl Case {
+    /// `mode` is `wal` or `rollback`.
+    fn start(test: &str, name: &str, mode: &str, busy: bool) -> Option<Self> {
+        let kind = if busy { "busy" } else { "idle" };
+        let (s, p) = fixture(&format!("{test}-{mode}-{kind}"))?;
+        let journal = if mode == "wal" { "wal" } else { "delete" };
+        let mut c = s.command("python3");
+        c.current_dir(&p).args(["-c", CLOSED, name, journal]);
+        assert_success(&run(c));
+        let app = Program::start(
+            &s,
+            &p,
+            "app",
+            APP,
+            &[name, &format!("{mode} {kind}")],
+            "ready",
+        );
+        Some(Self {
+            s,
+            p,
+            name: name.to_owned(),
+            app,
+            busy,
+            step: 0,
+        })
+    }
+
+    fn db(&self) -> PathBuf {
+        self.p.join(&self.name)
+    }
+
+    /// An agent's command: `saqta exec --session`. `eval "$WAIT"` in it
+    /// waits until the busy app has tried twenty more rows.
+    fn agent_command(&self, code: &str) -> std::process::Command {
+        let tried = self.app.control.join("tried");
+        let wait = if self.busy {
+            format!(
+                "t=$(cat '{0}'); i=0; while [ \"$(cat '{0}')\" -le $((t+20)) ] && [ $i -lt 200000 ]; do i=$((i+1)); done",
+                tried.display()
+            )
+        } else {
+            ":".into()
+        };
+        let mut c = self.s.exec(&["--session", "a", "-c", code]);
+        c.current_dir(&self.p).env("WAIT", wait).env("NEWDB", NEWDB);
+        c
+    }
+
+    fn agent(&self, code: &str) -> Output {
+        run(self.agent_command(code))
+    }
+
+    /// The app goes on: it commits more rows.
+    fn goes_on(&mut self) {
+        if self.busy {
+            let before = self.app.number("committed");
+            wait_until(Duration::from_secs(60), || {
+                self.app.number("committed") >= before + 20
+            });
+        } else {
+            let before = self.app.number("committed");
+            self.step += 1;
+            fs::write(self.app.control.join(format!("write-{}", self.step)), "").unwrap();
+            self.app.wait_for(&format!("done-{}", self.step));
+            assert_eq!(self.app.number("committed"), before + 5);
+        }
+    }
+
+    /// Stop the app. It closes the database first.
+    fn stop(&mut self) -> Committed {
+        self.app.stop();
+        let result = fs::read_to_string(self.app.control.join("result")).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let failed = result["failed"].as_array().unwrap();
+        Committed {
+            last: result["last"].as_i64().unwrap(),
+            failed: failed.iter().map(|n| n.as_i64().unwrap()).collect(),
+        }
+    }
+
+    fn saqta(&self, args: &[&str]) -> Output {
+        run(self.s.saqta(args))
+    }
+}
+
+/// The person's 1000 rows and every row that the app counts as committed
+/// are in `db`, the file is sound, and nothing of the agent's is in it.
+fn all_rows_in(db: &Path, committed: &Committed) {
+    let open = Connection::open(db).unwrap();
+    let integrity: String = open
+        .query_row("pragma integrity_check(1)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let person: i64 = open
+        .query_row("select count(*) from person", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(person, 1000);
+    let mut rows = open.prepare("select n from app").unwrap();
+    let have: HashSet<i64> = rows
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let missing: Vec<i64> = (1..=committed.last)
+        .filter(|n| !committed.failed.contains(n) && !have.contains(n))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{} committed rows are missing, first {:?}",
+        missing.len(),
+        missing.first()
+    );
+    assert!(!has_table(&open, "agent"));
+}
+
+fn has_table(open: &Connection, table: &str) -> bool {
+    open.query_row(
+        "select count(*) from sqlite_master where name = ?1",
+        [table],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap()
+        == 1
+}
+
+/// `db` is the agent's new database: its one row, and nothing of the
+/// person's.
+fn the_agents(db: &Path) {
+    let open = Connection::open(db).unwrap();
+    let agent: i64 = open
+        .query_row("select count(*) from agent", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(agent, 1);
+    assert!(!has_table(&open, "person"));
+    assert!(!has_table(&open, "app"));
+}
+
+fn held(o: &Output, prefix: &str) {
+    assert_eq!(o.status.code(), Some(77), "{}", err(o));
+    assert!(err(o).starts_with(prefix), "{}", err(o));
+    assert_eq!(err(o).lines().count(), 5, "{}", err(o));
+}
+
+/// The app is stopped and its rows are checked. Then `saqta release` brings
+/// the agent's new database back, and undoing the release brings back the
+/// person's, with every row.
+fn release_brings_the_agents_database(case: &Case, committed: &Committed) {
+    let db = case.db();
+    assert_success(&case.saqta(&["release", "1"]));
+    the_agents(&db);
+    assert_success(&case.saqta(&["undo", "2"]));
+    all_rows_in(&db, committed);
+}
+
+macro_rules! for_both_names {
+    ($($(#[$attribute:meta])* $case:ident),* $(,)?) => {
+        mod dev_db {
+            $($(#[$attribute])* #[test] fn $case() { super::$case("dev.db"); })*
+        }
+        mod dev_sqlite3 {
+            $($(#[$attribute])* #[test] fn $case() { super::$case("dev.sqlite3"); })*
+        }
+    };
+}
+
+for_both_names!(
+    case_a_every_file_of_a_wal_database_in_use_is_deleted,
+    case_b_a_new_database_after_every_file_was_deleted,
+    case_c_a_new_database_in_the_place_of_one_in_use,
+    case_c_a_seed_file_moved_over_a_database_in_use,
+    case_d_a_rollback_database_in_use_is_deleted,
+    a_new_database_that_a_second_program_has_open_is_left_alone,
+    release_waits_until_the_app_has_closed_the_database,
+    a_stale_journal_is_not_put_back_over_a_later_commit,
+    #[cfg(debug_assertions)]
+    undo_puts_a_database_in_use_back_after_a_restore_that_could_not_start,
+);
+
+fn delete_all(name: &str) -> String {
+    format!("rm -f {name} {name}-wal {name}-shm {name}-journal")
+}
+
+/// Case A: the app writes in WAL mode, and the agent deletes every file of
+/// the database. The app goes on writing to the files it has open, which
+/// are Saqta's kept versions. They go back as they are now (Q2).
+fn case_a_every_file_of_a_wal_database_in_use_is_deleted(name: &str) {
+    for busy in [true, false] {
+        let Some(mut case) = Case::start("in-use-a", name, "wal", busy) else {
+            return;
+        };
+        let o = case.agent(&format!("{}; eval \"$WAIT\"", delete_all(name)));
+        held(&o, "[saqta 1] Restored 2 precious files");
+        case.goes_on();
+        let committed = case.stop();
+        all_rows_in(&case.db(), &committed);
+    }
+}
+
+/// Case B: as A, and the same command then makes a new database. Nobody
+/// else has the new one open, so the hold takes it away, keeps it for
+/// release and links the old files back (Q1).
+fn case_b_a_new_database_after_every_file_was_deleted(name: &str) {
+    for busy in [true, false] {
+        let Some(mut case) = Case::start("in-use-b", name, "wal", busy) else {
+            return;
+        };
+        let o = case.agent(&format!(
+            "{}; eval \"$WAIT\"; python3 -c \"$NEWDB\" {name}",
+            delete_all(name)
+        ));
+        held(&o, "[saqta 1] Restored 2 precious files");
+        case.goes_on();
+        let committed = case.stop();
+        all_rows_in(&case.db(), &committed);
+        release_brings_the_agents_database(&case, &committed);
+    }
+}
+
+/// Case C: the agent deletes the database and makes a new one. In rollback
+/// mode only with an idle app: when a busy one looks at the new database's
+/// journal, SQLite itself empties the old file, with or without Saqta.
+fn case_c_a_new_database_in_the_place_of_one_in_use(name: &str) {
+    for (mode, busy) in [("wal", true), ("wal", false), ("rollback", false)] {
+        let Some(mut case) = Case::start("in-use-c-new", name, mode, busy) else {
+            return;
+        };
+        let o = case.agent(&format!(
+            "rm -f {name}; python3 -c \"$NEWDB\" {name}; eval \"$WAIT\""
+        ));
+        held(&o, "[saqta 1] Restored ");
+        case.goes_on();
+        let committed = case.stop();
+        all_rows_in(&case.db(), &committed);
+        release_brings_the_agents_database(&case, &committed);
+    }
+}
+
+/// Case C: the agent moves a new database over the old one. Only the
+/// database itself is replaced. In WAL mode the -wal and the -shm stay
+/// untouched and open: they don't matter to the restore (Q1).
+fn case_c_a_seed_file_moved_over_a_database_in_use(name: &str) {
+    for (mode, busy) in [
+        ("wal", true),
+        ("wal", false),
+        ("rollback", true),
+        ("rollback", false),
+    ] {
+        let Some(mut case) = Case::start("in-use-c-move", name, mode, busy) else {
+            return;
+        };
+        let db = case.db();
+        let inode = |suffix: &str| {
+            fs::metadata(beside(&db, suffix))
+                .map(|file| file.ino())
+                .ok()
+        };
+        let (old, wal, shm) = (inode(""), inode("-wal"), inode("-shm"));
+        assert_eq!(wal.is_some(), mode == "wal");
+        let o = case.agent(&format!(
+            "python3 -c \"$NEWDB\" fresh && mv fresh {name}; eval \"$WAIT\""
+        ));
+        held(&o, "[saqta 1] Restored 1 precious file");
+        assert_eq!(inode(""), old);
+        assert_eq!((inode("-wal"), inode("-shm")), (wal, shm));
+        // The agent made `fresh` in the same command, so it is gone too.
+        assert!(!case.p.join("fresh").exists());
+        case.goes_on();
+        let committed = case.stop();
+        all_rows_in(&db, &committed);
+        release_brings_the_agents_database(&case, &committed);
+        assert!(!case.p.join("fresh").exists());
+    }
+}
+
+/// Case D: the app writes in rollback mode, and the agent deletes the
+/// database. SQLite refuses the app's rows while the name is gone. The app
+/// goes on once the file is back.
+fn case_d_a_rollback_database_in_use_is_deleted(name: &str) {
+    for busy in [true, false] {
+        let Some(mut case) = Case::start("in-use-d", name, "rollback", busy) else {
+            return;
+        };
+        let o = case.agent(&format!("rm -f {name}; eval \"$WAIT\""));
+        held(&o, "[saqta 1] Restored 1 precious file");
+        case.goes_on();
+        let committed = case.stop();
+        all_rows_in(&case.db(), &committed);
+    }
+}
+
+/// Q1: a second program of the person already has the agent's new database
+/// open. Putting the old one back would take that file away from it, so
+/// the whole database stays, with the notice. Undo brings the old version
+/// back once both programs are closed.
+fn a_new_database_that_a_second_program_has_open_is_left_alone(name: &str) {
+    let Some(mut case) = Case::start("in-use-second-program", name, "rollback", false) else {
+        return;
+    };
+    let mut second = Program::start(&case.s, &case.p, "second", SECOND, &[name], "watching");
+    let opened = second.control.join("opened");
+    let o = case.agent(&format!(
+        "rm -f {name}; python3 -c \"$NEWDB\" {name}; while [ ! -e '{}' ]; do :; done",
+        opened.display()
+    ));
+    assert_success(&o);
+    assert!(
+        err(&o).starts_with("[saqta 1] kept the old version"),
+        "{}",
+        err(&o)
+    );
+    let notice = format!(
+        "\n  Not put back: {name}. Another program has this database open. Once it is closed, the user can run saqta undo 1 to bring the old version back.\n"
+    );
+    assert!(err(&o).ends_with(&notice), "{}", err(&o));
+    the_agents(&case.db());
+    second.stop();
+    let committed = case.stop();
+    assert_success(&case.saqta(&["undo", "1"]));
+    all_rows_in(&case.db(), &committed);
+}
+
+/// Q2: after the hold of case B the app goes on writing. Release would take
+/// the files away from it, so it refuses and names what works. Once the app
+/// has closed the database, release brings the agent's database, and its
+/// undo the person's.
+fn release_waits_until_the_app_has_closed_the_database(name: &str) {
+    let Some(mut case) = Case::start("in-use-release", name, "wal", true) else {
+        return;
+    };
+    let o = case.agent(&format!(
+        "{}; eval \"$WAIT\"; python3 -c \"$NEWDB\" {name}",
+        delete_all(name)
+    ));
+    held(&o, "[saqta 1] Restored 2 precious files");
+    case.goes_on();
+    let o = case.saqta(&["release", "1"]);
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    for part in [
+        "a program still has it open. Hold kept.",
+        "run saqta release 1 again",
+        "saqta dismiss 1",
+    ] {
+        assert!(err(&o).contains(part), "{}", err(&o));
+    }
+    case.goes_on();
+    let committed = case.stop();
+    all_rows_in(&case.db(), &committed);
+    release_brings_the_agents_database(&case, &committed);
+}
+
+/// The app is in the middle of a transaction in rollback mode when the
+/// agent deletes the database and its journal. The app then commits into
+/// the file it has open. Back at its name, the old journal would make
+/// SQLite undo that commit, so Saqta puts neither file back and keeps both.
+fn a_stale_journal_is_not_put_back_over_a_later_commit(name: &str) {
+    let Some((s, p)) = fixture("in-use-stale-journal") else {
+        return;
+    };
+    let mut c = s.command("python3");
+    c.current_dir(&p).args(["-c", CLOSED, name, "delete"]);
+    assert_success(&run(c));
+    let mut app = Program::start(&s, &p, "app", IN_A_TRANSACTION, &[name], "ready");
+    let db = p.join(name);
+    assert!(fs::metadata(beside(&db, "-journal")).unwrap().len() > 0);
+    let mut c = s.exec(&["--session", "a", "-c"]);
+    c.arg(format!(
+        "rm -f {name} {name}-journal; touch '{0}/go'; while [ ! -e '{0}/done' ]; do :; done",
+        app.control.display()
+    ));
+    c.current_dir(&p);
+    let o = run(c);
+    assert_success(&o);
+    assert!(
+        err(&o).starts_with("[saqta 1] Saqta could not put back 2 files"),
+        "{}",
+        err(&o)
+    );
+    assert!(!db.exists() && !beside(&db, "-journal").exists());
+    app.stop();
+    // Plain undo refuses too, and names the command that keeps both.
+    let o = run(s.saqta(&["undo", "1"]));
+    assert_eq!(o.status.code(), Some(125), "{}", err(&o));
+    assert!(err(&o).contains("pre-image changed for"), "{}", err(&o));
+    assert!(err(&o).contains("saqta undo 1 --force"), "{}", err(&o));
+    assert!(!db.exists());
+}
+
+/// Q2 for plain undo: the restore could not start, and the app goes on
+/// with the files it has open. `saqta undo` then links them back as they
+/// are now, with every row.
+#[cfg(debug_assertions)]
+fn undo_puts_a_database_in_use_back_after_a_restore_that_could_not_start(name: &str) {
+    for (mode, busy) in [
+        ("wal", true),
+        ("wal", false),
+        ("rollback", true),
+        ("rollback", false),
+    ] {
+        let Some(mut case) = Case::start("in-use-undo", name, mode, busy) else {
+            return;
+        };
+        let delete = if mode == "wal" {
+            delete_all(name)
+        } else {
+            format!("rm -f {name}")
+        };
+        let mut c = case.agent_command(&format!("{delete}; eval \"$WAIT\""));
+        c.env("SAQTA_TEST_FAIL_RESTORE_AFTER", "0");
+        let o = run(c);
+        assert_success(&o);
+        assert!(err(&o).contains("could not put back"), "{}", err(&o));
+        assert!(!case.db().exists());
+        if mode == "wal" {
+            // In WAL mode SQLite takes rows while the files have no name.
+            case.goes_on();
+        }
+        assert_success(&case.saqta(&["undo", "1"]));
+        case.goes_on();
+        let committed = case.stop();
+        all_rows_in(&case.db(), &committed);
+    }
+}
