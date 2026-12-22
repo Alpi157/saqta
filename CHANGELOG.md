@@ -3,7 +3,7 @@
 Notable changes to Saqta. Versions follow [Semantic Versioning](https://semver.org);
 alpha releases may change behavior between versions.
 
-## Unreleased
+## 0.1.0-alpha.2 (2026-12-22)
 
 - Rewrote the README and the documentation: a quick start, guides, reference
   pages, explanations, an FAQ, and an index of the design decisions.
@@ -21,6 +21,8 @@ alpha releases may change behavior between versions.
 - `saqta doctor` shows which settings files are in effect, and warns about files
   it ignores and settings it doesn't know.
 - `--help` describes every command, argument and option.
+- With `SAQTA_STRICT=1`, a read-only store refuses the command too.
+- `saqta show` says undone for an undone command, as `saqta log` does.
 
 ## 0.1.0-alpha.1 (2026-12-21)
 

@@ -108,13 +108,13 @@ inside the project are covered by the other rules instead.
 Any other change worth keeping is kept for undo and announced in one line:
 
 ```text
-[saqta 5] kept the old versions of 2 files (undo: saqta undo 5)
+[saqta 3] kept the old versions of 2 files (undo: saqta undo 3)
 ```
 
 If Saqta couldn't keep a version you may miss, the line says so:
 
 ```text
-[saqta 6] kept the old versions of 2 files, but not of 1 (see saqta show 6; undo: saqta undo 6)
+[saqta 2] kept the old versions of 2 files, but not of 1 (see saqta show 2; undo: saqta undo 2)
 ```
 
 ## Whose change it is

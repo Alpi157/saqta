@@ -21,9 +21,9 @@ The ID is in the line Saqta prints after a command it kept versions for:
 ```console
 $ saqta log
     ID  STARTED              DURATION  EXIT  STATUS        DEL   MOD   NEW BLOCK  GAPS  COMMAND
-     3  2026-12-21 12:56:31     0.0 s    77  held            1     0     0     0     0  /bin/sh -c rm .env
-     2  2026-12-21 12:56:31     0.0 s     0  undone          1     0     0     0     0  /bin/sh -c rm notes.txt
-     1  2026-12-21 12:56:31     0.0 s     0  undone          1     1     1     0     0  /bin/sh -c sed -i 's/Hello/Go...
+     3  2026-12-22 06:30:16     0.0 s    77  held            1     0     0     0     0  /bin/sh -c rm .env
+     2  2026-12-22 06:30:16     0.0 s     0  undone          1     0     0     0     0  /bin/sh -c rm notes.txt
+     1  2026-12-22 06:30:16     0.0 s     0  undone          1     1     1     0     0  /bin/sh -c sed -i 's/Hello/Go...
 ```
 
 - `STATUS` is `finished`, `running`, `held` (Saqta put files back and waits
@@ -41,14 +41,17 @@ started with `saqta exec`, like these examples, show the shell that ran them.
 
 ## 2. See what it changed
 
+This is command 1 before it was undone. Afterwards the first line says
+`(undone)`, as the log does.
+
 ```console
 $ saqta show 1
 1: /bin/sh -c sed -i 's/Hello/Goodbye/' README.md (finished) | 3 effects, 1 kept, 0 blocked, 0 not protected
-ran under saqta 0.1.0-alpha.1
+ran under saqta 0.1.0-alpha.2
    SEQ  OPERATION      PATH                                                  KEPT      VERSION                NOTE
-     1  create         /home/you/shop/sedqfrn8Y                              -         -
-     2  delete         /home/you/shop/README.md                              hard link  2-1797857791835415318
-     3  rename         /home/you/shop/sedqfrn8Y -> /home/you/shop/README.md  -         -
+     1  create         /home/you/shop/sedS32ygE                              -         -
+     2  delete         /home/you/shop/README.md                              hard link  2-1797921016238049777
+     3  rename         /home/you/shop/sedS32ygE -> /home/you/shop/README.md  -         -
 ```
 
 `sed -i` doesn't edit a file in place. It writes a new file and renames it over
@@ -68,18 +71,18 @@ would restore deleted files: 1
 would remove created paths: 1
 would reverse renames: 1
 elapsed: 0.000 s
-example path: /home/you/shop/sedqfrn8Y
+example path: /home/you/shop/sedS32ygE
 example path: /home/you/shop/README.md
-would keep displaced versions in /home/you/.local/share/saqta/q/main/undo-1-1797857791832423454 (see recovery.log after undo)
+would keep displaced versions in /home/you/.local/share/saqta/q/main/undo-1-1797921016235075353 (see recovery.log after undo)
 $ saqta undo 1
 undoing command 1
 restored deleted files: 1
 removed created paths: 1
 reversed renames: 1
-elapsed: 0.003 s
-example path: /home/you/shop/sedqfrn8Y
+elapsed: 0.002 s
+example path: /home/you/shop/sedS32ygE
 example path: /home/you/shop/README.md
-displaced versions kept in /home/you/.local/share/saqta/q/main/undo-1-1797857791832423454 (see recovery.log)
+displaced versions kept in /home/you/.local/share/saqta/q/main/undo-1-1797921016235075353 (see recovery.log)
 ```
 
 Undo doesn't delete anything either. What it removes or replaces goes to the
@@ -94,7 +97,7 @@ Running it again does nothing: `saqta: command 1 already undone`.
 $ saqta undo 2
 saqta: paths changed after command 2; refusing to overwrite newer work:
 /home/you/shop/notes.txt
-Run `saqta undo 2 --force` to restore anyway. Every newer version is moved to /home/you/.local/share/saqta/q/main/undo-2-1797857791868707649 first, so nothing is lost.
+Run `saqta undo 2 --force` to restore anyway. Every newer version is moved to /home/you/.local/share/saqta/q/main/undo-2-1797921016273824390 first, so nothing is lost.
 ```
 
 Command 2 deleted `notes.txt`, and then someone wrote a new one. Undo refuses
@@ -106,9 +109,9 @@ undoing command 2
 restored deleted files: 1
 elapsed: 0.003 s
 example path: /home/you/shop/notes.txt
-displaced versions kept in /home/you/.local/share/saqta/q/main/undo-2-1797857791868707649 (see recovery.log)
-$ cat ~/.local/share/saqta/q/main/undo-2-1797857791868707649/recovery.log
-1	/home/you/shop/notes.txt	{"mode":33204,"dev":65024,"ino":2203917,"size":39,...}
+displaced versions kept in /home/you/.local/share/saqta/q/main/undo-2-1797921016273824390 (see recovery.log)
+$ cat ~/.local/share/saqta/q/main/undo-2-1797921016273824390/recovery.log
+1	/home/you/shop/notes.txt	{"mode":33204,"dev":65024,"ino":1287642,"size":39,...}
 ```
 
 The newer `notes.txt` is entry `1` in that folder. Copy it out with `cp` if
@@ -130,7 +133,7 @@ waits for you to approve an edit, the call is `pending`, and undo refuses it.
 - **Changes Saqta couldn't keep.** When one is to a file you may miss, the line
   after the command says so:
   ```text
-  [saqta 4] could not keep the old version of 1 file (see saqta show 4)
+  [saqta 1] could not keep the old version of 1 file (see saqta show 1)
   ```
   If Saqta kept some versions but not all, the line gives both numbers. `GAPS`
   counts every such change, and `saqta show ID` says why. Undo puts back

@@ -46,10 +46,8 @@ said why. Nothing from that command can be undone. The common reasons:
 
 To have Saqta refuse such commands instead of running them, set
 `SAQTA_STRICT=1` in the environment you start Claude Code from. They then fail
-with exit code 125. Strict mode can't catch two cases. If the `saqta` program is
-missing, the script has nothing to ask, and runs the command itself. If the
-store is read-only, Saqta prints `[saqta] not protected here: ...` and runs the
-command.
+with exit code 125. The one case strict mode can't catch is a missing `saqta`
+program: the script then has nothing to ask, and runs the command itself.
 
 ## A command fails with "Operation not permitted"
 

@@ -63,7 +63,7 @@ Set these in the environment you start the agent from, or for one command.
 | --- | --- |
 | `SAQTA_HOME` | Where the store lives. Default: `$XDG_DATA_HOME/saqta`, or `~/.local/share/saqta`. Keep it on the same filesystem as your projects. |
 | `SAQTA_MAX_COPY` | The largest file, in bytes, that Saqta copies before an in-place change. Default: 268435456 (256 MiB). Hard links, for deletes and replacements, have no limit. |
-| `SAQTA_STRICT=1` | When Saqta can't supervise a command, refuse it with exit code 125 instead of running it without protection. A read-only store is an exception: the command still runs, with a warning. |
+| `SAQTA_STRICT=1` | When Saqta can't supervise a command, refuse it with exit code 125 instead of running it without protection. |
 | `SAQTA_RULES=off` | Turn off R1 to R7. Saqta still keeps versions for undo, and R0 still applies. |
 | `SAQTA_OFF=1` | Turn Saqta off for an agent started with it: commands run directly, and Saqta's hooks do nothing. |
 | `SAQTA_DEBUG=1` | Each supervisor writes a log to `logs/PID.log` in the store. |
@@ -78,6 +78,6 @@ Variables that start with `SAQTA_TEST_` work only in test builds.
 
 ## Install settings
 
-The install script takes a version, as in `sh install.sh 0.1.0-alpha.1` or
-`SAQTA_VERSION=0.1.0-alpha.1`, and `SAQTA_INSTALL_DIR=FOLDER` installs
+The install script takes a version, as in `sh install.sh 0.1.0-alpha.2` or
+`SAQTA_VERSION=0.1.0-alpha.2`, and `SAQTA_INSTALL_DIR=FOLDER` installs
 somewhere other than `~/.local/bin`.

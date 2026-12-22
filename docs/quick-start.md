@@ -18,7 +18,7 @@ paths is changed, to `you`.
 ## 1. Install Saqta
 
 ```sh
-curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.1/install.sh | sh
+curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.2/install.sh | sh
 ```
 
 The script downloads Saqta, checks it against its checksum, installs it to
@@ -26,13 +26,13 @@ The script downloads Saqta, checks it against its checksum, installs it to
 in WSL it looks like this:
 
 ```text
-Getting saqta 0.1.0-alpha.1 from https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.1
-Installed /home/you/.local/bin/saqta 0.1.0-alpha.1
+Getting saqta 0.1.0-alpha.2 from https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.2
+Installed /home/you/.local/bin/saqta 0.1.0-alpha.2
 
 /home/you/.local/bin isn't on this terminal's PATH. Open a new terminal: your ~/.profile adds it now that the folder exists.
 
 Checking this machine with saqta doctor:
-ok: Saqta: version 0.1.0-alpha.1
+ok: Saqta: version 0.1.0-alpha.2
 ok: kernel: 6.18.58.1-microsoft-standard-WSL2: supported
 ok: architecture: x86_64; v0.1 requires x86_64
 ok: functional probe: listener and CONTINUE worked
@@ -143,6 +143,9 @@ restored deleted files: 1
 removed created paths: 1
 reversed renames: 1
 elapsed: 0.002 s
+example path: /home/you/saqta-try/sedbsjUq0
+example path: /home/you/saqta-try/README.md
+displaced versions kept in /home/you/.local/share/saqta/q/main/undo-2-1797921015948894248 (see recovery.log)
 $ cat README.md
 Hello from the test project
 ```

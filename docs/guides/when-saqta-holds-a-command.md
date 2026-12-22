@@ -30,15 +30,15 @@ change through. A good agent stops and asks you.
 $ saqta status
 /home/you/shop: Claude Code shell prefix set; script current; hooks 10/10 point at current binary; deny rules 8/8
 open hold: 3 (saqta show 3)
-store size: 10584 bytes; last gc: never
+store size: 10573 bytes; last gc: never
 ...
 $ saqta show 3
 3: /bin/sh -c rm .env (held) | 1 effects, 1 kept, 0 blocked, 0 not protected
-ran under saqta 0.1.0-alpha.1
+ran under saqta 0.1.0-alpha.2
 automatic restore rule R4
 open hold: run saqta release 3 to apply the held versions, or saqta dismiss 3 to keep your files and close it, in your own terminal
    SEQ  OPERATION      PATH                 KEPT      VERSION                NOTE
-     1  delete         /home/you/shop/.env  hard link  1-1797857791914758655
+     1  delete         /home/you/shop/.env  hard link  1-1797921016320850326
 ```
 
 ## Decide
@@ -64,7 +64,7 @@ released command 3 (undo: saqta undo 5)
 $ saqta undo 5
 undoing command 5
 restored deleted files: 1
-elapsed: 0.002 s
+elapsed: 0.003 s
 example path: /home/you/shop/.env
 ```
 

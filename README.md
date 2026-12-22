@@ -60,17 +60,20 @@ Most commands never get that far. Saqta keeps the old versions quietly and
 prints one line with the command's ID:
 
 ```text
-[saqta 5] kept the old versions of 2 files (undo: saqta undo 5)
+[saqta 3] kept the old versions of 2 files (undo: saqta undo 3)
 ```
 
 If you don't like what the command did, undo it:
 
 ```console
-$ saqta undo 5
-undoing command 5
+$ saqta undo 3
+undoing command 3
 restored deleted files: 2
 recreated directories: 1
-elapsed: 0.002 s
+elapsed: 0.003 s
+example path: /home/you/projects/app/notes
+example path: /home/you/projects/app/notes/ideas.md
+example path: /home/you/projects/app/notes/todo.md
 ```
 
 ## Install
@@ -86,7 +89,7 @@ You need:
   `~`, not under `/mnt/c`.
 
 ```sh
-curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.1/install.sh | sh
+curl -fsSL https://github.com/Alpi157/saqta/releases/download/v0.1.0-alpha.2/install.sh | sh
 ```
 
 The script installs `~/.local/bin/saqta` without sudo, checks the download
@@ -171,7 +174,7 @@ overwrite newer work. More in [How Saqta works](docs/explanation/how-it-works.md
 
 ## Status
 
-Alpha, version 0.1.0-alpha.1. Saqta has been tested with Claude Code on WSL2,
+Alpha, version 0.1.0-alpha.2. Saqta has been tested with Claude Code on WSL2,
 in scripted sessions of real work and of deliberate accidents. Codex works
 through its project hooks ([guide](docs/guides/use-with-codex.md)). Support for
 more agents, such as Hermes, is planned.
