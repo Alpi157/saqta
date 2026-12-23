@@ -285,7 +285,7 @@ fn expire(home: &Path, c: &Marked, marked: &[Marked], temp_root: &Path) -> Resul
         if expired.contains(name)
             || !refs
                 .iter()
-                .all(|e| rotatable(e, c.id, creations, temp_root))
+                .all(|e| e.fault.is_none() && rotatable(e, c.id, creations, temp_root))
         {
             continue;
         }

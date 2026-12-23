@@ -33,6 +33,32 @@ alpha releases may change behavior between versions.
 - `saqta log`, `saqta show` and `saqta status` work inside an agent's command,
   where they only read the store. `undo`, `gc`, `release` and `dismiss` still
   refuse there.
+- A SQLite database and the `-wal`, `-shm` and `-journal` files beside it are
+  one database to the rules. A precious pattern or exclusion for `dev.db`
+  covers them, so `dev.db-wal` is precious by default.
+- A hold puts back every file of a database, or none of it. Before, it could
+  put back `dev.db` without its `-wal`, or under a `-wal` that the agent's
+  server left, and the database was empty or malformed.
+- A changed or deleted `-shm` alone is never held. Before, Saqta put a
+  `dev.sqlite3-shm` back under a running app, and rows were lost.
+- Saqta never writes into, cuts, replaces or removes a database file that
+  another program has open. A database that a command deleted or replaced
+  under a running app is linked back, and the app goes on with the same file.
+  When a command wrote into such a database in place, Saqta changes nothing of
+  it: the line after the command names the database and says that
+  `saqta undo ID` brings the old version back once that program is closed.
+  Other files of the command are still held.
+- A running program no longer stops a restore. A file that it has open, such
+  as a dev server's log, comes back with everything the program wrote since,
+  from a hold and from `saqta undo`. A path where a program made a new file
+  after the command is left as it is, the other files are put back, and the
+  message names it. Before, one such file meant that nothing was restored.
+- One kept version that is gone from the store, or is not the file that the
+  command removed, no longer makes its command unreadable. `saqta show` and
+  `saqta log` name the entry, a hold leaves that path out, and
+  `saqta undo ID --force` brings back everything else. Before, a server that
+  renamed a file at the wrong moment could leave a command that no `undo`
+  could read, with every other kept file stuck in the store.
 
 ## 0.1.0-alpha.2 (2026-12-22)
 

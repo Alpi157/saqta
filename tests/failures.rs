@@ -301,11 +301,14 @@ fn follow(s: &Sandbox, refusal: &Output) -> Output {
 fn restore_that_fails_before_changing_anything_leaves_no_hold() {
     let (s, p) = fixture("fail-hold-before");
     drafts(&p);
+    // The restore fails as a whole, before its first step. A race on one
+    // path no longer does that: the hold leaves that path out (decision
+    // 0066, `a_path_that_changes_under_the_plan_is_left_out`).
     let o = exec_with(
         &s,
         &p,
         "rm u1.txt u2.txt u3.txt",
-        &[("SAQTA_TEST_HOLD_RACE", "1")],
+        &[("SAQTA_TEST_FAIL_RESTORE_AFTER", "0")],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     for name in ["u1.txt", "u2.txt", "u3.txt", "saqta undo 1"] {
@@ -313,8 +316,9 @@ fn restore_that_fails_before_changing_anything_leaves_no_hold() {
     }
     assert!(!home(&s).join("holds/1").exists());
     assert!(show_text(&s, 1).contains("automatic restore: automatic restore did not start"));
-    // The race left a newer u1.txt: plain undo refuses and names --force,
-    // which puts back all three and keeps the newer version.
+    // A newer u1.txt appears, as the race left one: plain undo refuses and
+    // names --force, which puts back all three and keeps the newer version.
+    fs::write(p.join("u1.txt"), "newer\n").unwrap();
     let o = undo(&s, 1);
     assert!(
         err(&o).contains("refusing to overwrite newer work"),
@@ -347,7 +351,10 @@ fn a_foreground_restore_that_failed_before_is_listed_until_undone() {
         }
         run(c)
     };
-    let o = session("rm u1.txt u2.txt u3.txt", &[("SAQTA_TEST_HOLD_RACE", "1")]);
+    let o = session(
+        "rm u1.txt u2.txt u3.txt",
+        &[("SAQTA_TEST_FAIL_RESTORE_AFTER", "0")],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(
         err(&o).contains("could not put back 3 files"),
@@ -364,11 +371,108 @@ fn a_foreground_restore_that_failed_before_is_listed_until_undone() {
     let o = session("true", &[]);
     assert_success(&o);
     assert_eq!(err(&o), "");
-    // The race left a newer u1.txt, so the undo needs --force.
-    assert_success(&saqta(&s, &["undo", "1", "--force"]));
+    // Nothing changed since, so the undo that status names is enough.
+    assert_success(&saqta(&s, &["undo", "1"]));
     assert_drafts(&p);
     let status = status_text(&s);
     assert!(!status.contains("saqta undo 1"), "{status}");
+}
+
+/// Q3, the race the two tests above used to fail a whole restore with: a
+/// path changes between the hold's plan and its first write. The hold plans
+/// again without it and puts back the others. The message names the path,
+/// and `saqta undo --force` brings its old version back and keeps the newer.
+#[test]
+fn a_path_that_changes_under_the_plan_is_left_out() {
+    let (s, p) = fixture("hold-race-leaves-one-out");
+    drafts(&p);
+    let o = exec_with(
+        &s,
+        &p,
+        "rm u1.txt u2.txt u3.txt",
+        &[("SAQTA_TEST_HOLD_RACE", "1")],
+    );
+    assert_eq!(o.status.code(), Some(77), "{}", err(&o));
+    let text = err(&o);
+    assert!(
+        text.starts_with("[saqta 1] Restored 2 untracked user files that this command discarded:\n  u2.txt, u3.txt\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            " Not put back: u1.txt: changed after the command. The user can run saqta undo 1 --force: it puts the old versions back too and keeps every newer one. Details: saqta show 1.\n"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.lines().count(), 5, "{text}");
+    assert_eq!(fs::read_to_string(p.join("u1.txt")).unwrap(), "newer\n");
+    for name in ["u2.txt", "u3.txt"] {
+        assert_eq!(
+            fs::read_to_string(p.join(name)).unwrap(),
+            format!("{name} draft\n")
+        );
+    }
+    let shown = show_text(&s, 1);
+    assert!(
+        shown.contains("automatic restore: the automatic restore left 1 path(s) as they are: ")
+            && shown.contains("u1.txt (changed after the command)"),
+        "{shown}"
+    );
+    assert!(status_text(&s).contains("open hold: 1 "));
+    // Plain undo still refuses as a whole over the changed path.
+    let o = undo(&s, 1);
+    assert!(
+        err(&o).contains("refusing to overwrite newer work"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(named_command(&o), ["undo", "1", "--force"]);
+    assert_success(&follow(&s, &o));
+    assert_drafts(&p);
+    assert!(recovered(&s, 1).contains(&b"newer\n".to_vec()));
+}
+
+/// Q3's limit: when another path changes under every new plan, the restore
+/// gives up after a few plans and ends as one that could not start.
+/// Nothing was put back, and undo --force brings all of it back.
+#[test]
+fn a_restore_gives_up_when_paths_keep_changing_under_its_plans() {
+    let (s, p) = fixture("hold-race-limit");
+    let names: Vec<String> = (1..=6).map(|i| format!("u{i}.txt")).collect();
+    for name in &names {
+        fs::write(p.join(name), format!("{name} draft\n")).unwrap();
+    }
+    let o = exec_with(
+        &s,
+        &p,
+        &format!("rm {}", names.join(" ")),
+        &[("SAQTA_TEST_HOLD_RACE", "always")],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).contains("could not put back 6 files"),
+        "{}",
+        err(&o)
+    );
+    assert!(!home(&s).join("holds/1").exists());
+    // One path changed under the first plan and under each of three more.
+    let newer = |name: &String| fs::read_to_string(p.join(name)).ok() == Some("newer\n".into());
+    assert_eq!(names.iter().filter(|name| newer(name)).count(), 4);
+    assert_eq!(names.iter().filter(|name| p.join(name).exists()).count(), 4);
+    assert_success(&saqta(&s, &["undo", "1", "--force"]));
+    for name in &names {
+        assert_eq!(
+            fs::read_to_string(p.join(name)).unwrap(),
+            format!("{name} draft\n")
+        );
+    }
+    assert_eq!(
+        recovered(&s, 1)
+            .iter()
+            .filter(|kept| kept.as_slice() == b"newer\n")
+            .count(),
+        4
+    );
 }
 
 /// A real failure, no injection: the command deletes files in d2, then in

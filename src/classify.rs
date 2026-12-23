@@ -2,8 +2,10 @@
 mod history;
 mod index;
 mod ownership;
+mod sets;
 use crate::{
     capture::{Moves, Names},
+    database,
     journal::{self, AgentChange, Effect, Record},
     rules::{Breaker, Policy, Rule},
 };
@@ -11,6 +13,7 @@ use anyhow::{Result, bail};
 use index::Index;
 pub use index::Indexes;
 use serde::{Deserialize, Serialize};
+pub use sets::{Left, Skip, Skipped, Why};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
@@ -140,6 +143,15 @@ pub struct Decision {
     /// Changes the rules could not check, with the reason: never held,
     /// counted in the kept notice (decision 0050).
     pub unclassified: Vec<(String, String)>,
+    /// The databases that the named files belong to. A hold puts back every
+    /// file of each, or none (decision 0065).
+    pub sets: BTreeSet<PathBuf>,
+    /// The databases that a rule named and that stay as the command left
+    /// them.
+    pub left: Vec<Left>,
+    /// The paths that the hold left as they are, because it could not put
+    /// them back safely or they belong to such a path (decision 0066).
+    pub skipped: BTreeMap<PathBuf, Skipped>,
 }
 
 impl Decision {
@@ -148,6 +160,51 @@ impl Decision {
     }
     pub fn names(&self) -> BTreeSet<PathBuf> {
         self.groups.values().flatten().cloned().collect()
+    }
+
+    /// Take the database `base` out of the hold: no rule names a file of it
+    /// any more. R1 stopped the command, so its group stays, even empty.
+    pub fn leave(&mut self, base: &Path, why: Why) {
+        let members = database::members(base);
+        let mut names = BTreeSet::new();
+        for group in self.groups.values_mut() {
+            names.extend(members.iter().filter_map(|member| group.take(member)));
+        }
+        self.groups
+            .retain(|rule, names| *rule == Rule::R1 || !names.is_empty());
+        self.sets.remove(base);
+        self.left.push(Left {
+            base: base.to_owned(),
+            names,
+            why,
+        });
+    }
+
+    /// Take `paths` out of the hold: they stay as they are, each for its
+    /// reason (decision 0066). The `roots` have the reason themselves, and
+    /// the others belong to one of them. No rule names the paths any more,
+    /// and a database with a file among them is no set of the hold. R1
+    /// stopped the command, so its group stays, even empty.
+    pub fn skip(&mut self, paths: &BTreeMap<PathBuf, Skip>, roots: &BTreeSet<PathBuf>) {
+        let named = self.names();
+        for group in self.groups.values_mut() {
+            group.retain(|name| !paths.contains_key(name));
+        }
+        self.groups
+            .retain(|rule, names| *rule == Rule::R1 || !names.is_empty());
+        self.sets.retain(|base| {
+            !database::members(base)
+                .iter()
+                .any(|member| paths.contains_key(member))
+        });
+        for (path, why) in paths {
+            let skipped = Skipped {
+                why: *why,
+                named: named.contains(path),
+                tied: !roots.contains(path),
+            };
+            self.skipped.insert(path.clone(), skipped);
+        }
     }
 }
 
@@ -381,9 +438,11 @@ pub fn evaluate(
                 continue;
             }
         };
-        let prefix = new
-            .as_ref()
-            .is_some_and(|(at, st)| same_prefix(&retained, at, before, st));
+        // A kept version that is gone or is another file shows nothing.
+        let prefix = e.fault.is_none()
+            && new
+                .as_ref()
+                .is_some_and(|(at, st)| same_prefix(&retained, at, before, st));
         if prefix
             && new
                 .as_ref()
@@ -403,7 +462,7 @@ pub fn evaluate(
             current: new,
             replaced: !prefix,
             git_post_matches: false,
-            agent: e.note.agent_created,
+            agent: e.note.agent_created && e.fault.is_none(),
             tracked: false,
             classified: false,
             ignored: false,
@@ -466,6 +525,7 @@ pub fn evaluate(
             in_stash: false,
         });
     }
+    sets::drop_no_loss(&mut changes, &ends);
     let mut decision = Decision {
         groups: BTreeMap::new(),
         valuable: 0,
@@ -473,6 +533,9 @@ pub fn evaluate(
         interrupted_locks: BTreeSet::new(),
         agent_changes: Vec::new(),
         unclassified: Vec::new(),
+        sets: BTreeSet::new(),
+        left: Vec::new(),
+        skipped: BTreeMap::new(),
     };
     for (name, reason, e) in unclassified {
         let skipped = journal::path(&name).map_or(e.note.regenerable, |p| {
@@ -531,7 +594,7 @@ pub fn evaluate(
         .map(|c| c.path.clone())
         .collect();
     decision.not_kept = not_kept.len();
-    for c in changes.into_iter().filter(|c| c.kept) {
+    for c in changes.iter().filter(|c| c.kept) {
         let database = git_database(&c.path);
         let candidates = [
             (
@@ -570,12 +633,23 @@ pub fn evaluate(
                 || breaker.counted(&c.path)
                 || rule.is_some()
             {
-                decision.groups.entry(Rule::R1).or_default().insert(c.path);
+                let group = decision.groups.entry(Rule::R1).or_default();
+                group.insert(c.path.clone());
             }
         } else if let Some(rule) = rule {
-            decision.groups.entry(rule).or_default().insert(c.path);
+            let group = decision.groups.entry(rule).or_default();
+            group.insert(c.path.clone());
         } else if c.matters(policy) && !not_kept.contains(&c.path) {
             decision.valuable += 1;
+        }
+    }
+    decision.sets = sets::named(&decision.names(), &changes, &ends, record);
+    // An earlier assessment covered the effects up to `after`, unless R1 puts
+    // back everything.
+    let since = if breaker.is_some() { 0 } else { after };
+    for base in decision.sets.clone() {
+        if let Some(reason) = sets::incomplete(&base, record, &posts, quarantine, since) {
+            decision.leave(&base, Why::Incomplete(reason));
         }
     }
     Ok(decision)
@@ -608,6 +682,9 @@ fn to_decide<'a>(
         .iter()
         .enumerate()
         .filter(|(_, c)| needs_owner(c, policy, breaker))
+        // An entry whose kept version is gone or is another file never
+        // proves that a file is the agent's (decision 0067).
+        .filter(|(_, c)| c.effect.fault.is_none())
         .filter_map(|(i, c)| {
             let effect: &'a Effect = c.effect;
             effect.note.before.as_ref().map(|v| (i, v))
@@ -843,11 +920,14 @@ fn git_classify(
             .ok_or_else(|| io::Error::other("missing Git pre-image state"))?;
         let attributes = &attributes[position];
         let name = names[position];
+        // A kept version that is gone or is another file has no bytes to
+        // ask Git about, and its entry proves nothing: Git doesn't have it.
+        let faulty = c.effect.fault.is_some();
         let stat_match = initial
             .and_then(|v| v.entry(name))
-            .filter(|v| v.stat_matches(before));
+            .filter(|v| !faulty && v.stat_matches(before));
         let matched = stat_match.is_some();
-        let old = if matched || !c.kept {
+        let old = if matched || !c.kept || faulty {
             None
         } else {
             Some(batch.add(&c.retained, before, attributes)?)
@@ -1261,6 +1341,7 @@ mod tests {
 
     fn effect(path: &str, before: Option<journal::State>) -> Effect {
         Effect {
+            fault: None,
             seq: 1,
             time_ns: 0,
             pid: 1,

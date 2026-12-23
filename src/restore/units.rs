@@ -92,6 +92,16 @@ impl Recovery {
     }
     /// Drop the units that start at or after `cursor`, and undo what
     /// planning them changed, newest change first.
+    /// Give up the plan of an effect that never started: a hold took the
+    /// effect out of its plan (decision 0068).
+    pub(super) fn give_up_unstarted(&mut self) {
+        self.revert_units(0);
+        self.pending.clear();
+        self.finished.clear();
+        self.expected.clear();
+        self.before = None;
+        self.noted = false;
+    }
     pub(super) fn revert_units(&mut self, cursor: usize) {
         fn put<T>(map: &mut BTreeMap<String, T>, name: String, old: Option<T>) {
             match old {
@@ -532,6 +542,14 @@ impl Undo {
         io::Error::other(Stale {
             message: changed_message(self.id, self.automatic, &paths, &self.backup_path),
             paths,
+        })
+    }
+    /// The refusal of a publication at `path`, where something newer is
+    /// now. Nothing was moved.
+    pub(super) fn occupied_refusal(&self, path: String, message: String) -> io::Error {
+        io::Error::other(Stale {
+            message,
+            paths: vec![path],
         })
     }
     /// A path this effect leaves as it is: say so, and keep the effect out

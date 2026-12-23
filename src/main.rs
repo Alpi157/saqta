@@ -2,6 +2,7 @@ mod capture;
 mod classify;
 mod claude;
 mod codex;
+mod database;
 mod doctor;
 mod exec;
 mod filter;

@@ -1,10 +1,12 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
+mod leave;
 use crate::{
-    classify::{self, Decision},
+    classify::{self, Decision, Skip},
+    database,
     journal::{self, Detail, Effect, Journal, Record, State},
     paths,
     restore::{self, Apply},
-    rules::Rule,
+    rules::{Beyond, Rule},
     sys,
 };
 use anyhow::{Context, Result, bail};
@@ -18,7 +20,7 @@ use std::{
         fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, OpenOptionsExt},
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         },
     },
     path::{Path, PathBuf},
@@ -176,6 +178,21 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
         let plan: Hold = read(&folder.join("plan"))?;
         record.effects.retain(|e| !plan.effects.contains(&e.seq));
         let restored: Posts = read(&folder.join("restored-posts"))?;
+        // A folder that the command removed and that was there again when
+        // the hold put files back into it (decision 0066): it stands, so
+        // nothing is left to undo for it.
+        let mut stands = BTreeSet::new();
+        for e in record.effects.iter().filter(|e| e.op == "rmdir") {
+            let folder = journal::path(&e.path)?;
+            let holds_one = restored.iter().any(|(name, state)| {
+                state.is_some()
+                    && journal::path(name).is_ok_and(|p| p != folder && p.starts_with(&folder))
+            });
+            if holds_one && fs::symlink_metadata(&folder).is_ok_and(|now| now.is_dir()) {
+                stands.insert(e.seq);
+            }
+        }
+        record.effects.retain(|e| !stands.contains(&e.seq));
         for recorded in record.effects.iter().flat_map(|e| [&e.path, &e.path2]) {
             if let Some(state) = restored.get(recorded) {
                 posts.insert(recorded.clone(), state.clone());
@@ -351,10 +368,15 @@ fn snapshot_plan(
             bail!("missing hold post-state for {name}");
         };
         if restore::current_secure(root, &path)? != *expected {
-            bail!("path changed while preparing hold: {name}");
+            return Err(restore::Changed {
+                names: vec![name.clone()],
+                kept: None,
+            }
+            .into());
         }
         let present = expected.is_some();
         let mut e = Effect {
+            fault: None,
             seq: 0,
             time_ns: journal::now(),
             pid: sys::pid() as u32,
@@ -406,6 +428,13 @@ fn select(
 ) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
     let all = decision.rule() == Some(Rule::R1);
     let mut paths = decision.names();
+    // Every file of a held database goes back, or none (decision 0065).
+    paths.extend(
+        decision
+            .sets
+            .iter()
+            .flat_map(|base| database::members(base)),
+    );
     let mut selected = BTreeSet::new();
     let mut by_file = BTreeSet::new();
     let mut subtrees = BTreeSet::new();
@@ -529,48 +558,328 @@ fn names(record: &Record, effects: &BTreeSet<u64>) -> BTreeSet<String> {
 
 /// How an automatic restore ended (decision 0050).
 pub enum Outcome {
-    /// The hold is open. Other names of held files it also put back.
-    Held(BTreeSet<String>),
-    /// It stopped before changing any file and left no hold.
-    FailedBefore(String),
+    /// The hold is open.
+    Held(Beyond),
+    /// Another program has every database open that a rule named. Nothing
+    /// was put back, and there is no hold (decision 0065).
+    Nothing,
+    /// It stopped before changing any file and left no hold. The second
+    /// part is set when no path was left to put back: why the first stays.
+    FailedBefore(String, Option<Skip>),
     /// It stopped after changing files. The hold is pending, and
     /// `saqta undo N --resume` finishes it.
     FailedPartway(String),
 }
 
+/// How often a hold plans again because a path changed between its plan and
+/// its first write (decision 0066).
+const REPLANS: usize = 3;
+
+/// Put back what the rules named. A database that another program has open
+/// is taken out of `decision` and stays as the command left it. So does a
+/// path that can't go back safely, with what belongs to it: one path never
+/// costs the others (decision 0066).
 pub fn start(
     j: &Journal,
     record: Record,
-    decision: &Decision,
+    decision: &mut Decision,
     detached: bool,
     after: u64,
 ) -> Result<Outcome> {
     if decision.rule().is_none() {
-        return Ok(Outcome::Held(BTreeSet::new()));
+        return Ok(Outcome::Held(Beyond::default()));
     }
     let lock = journal::private_file(&j.folder.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true)?;
-    let also = match prepare(j, &record, decision, detached, after) {
-        Ok(also) => also,
-        Err(e) => return Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
+    #[cfg(debug_assertions)]
+    outside_change_for_test();
+    // Once before the agent's versions are copied, then again as late as
+    // possible: right before the first write.
+    leave_open(j, &record, decision);
+    // The paths that changed under a plan, each with the reason.
+    let mut changed = BTreeMap::new();
+    let mut replans = 0;
+    let prepared = loop {
+        if decision.rule().is_none() {
+            return Ok(Outcome::Nothing);
+        }
+        let failed = match attempt(j, &record, decision, detached, after, &changed, replans) {
+            Attempt::Held(prepared) => break prepared,
+            Attempt::Partway(prepared, e) => {
+                match go_on_without(j, &record, decision, prepared, e) {
+                    Ok(prepared) => break prepared,
+                    Err(e) => return Ok(Outcome::FailedPartway(format!("{e:#}"))),
+                }
+            }
+            Attempt::Failed(e) => Some(e),
+            // A program opened a database in the meantime. Plan again
+            // without it.
+            Attempt::OpenedLate => None,
+        };
+        if let Some(e) = failed {
+            // A path changed under the plan: plan again without it, a few
+            // times. Any other failure ends the restore, as before.
+            match e.downcast_ref::<restore::Changed>() {
+                Some(paths) if replans < REPLANS => {
+                    replans += 1;
+                    let why = paths.kept.map_or(Skip::Changed, leave::unfit);
+                    for name in &paths.names {
+                        changed.entry(name.clone()).or_insert(why);
+                    }
+                }
+                _ => {
+                    let why = e.downcast_ref::<NothingLeft>().map(|nothing| nothing.why);
+                    return Ok(discard(&j.home, j.meta.id, format!("{e:#}"), why));
+                }
+            }
+        }
+        if directory(&j.home, j.meta.id).exists()
+            && let Err(e) = crate::gc::remove_hold(&j.home, j.meta.id)
+        {
+            return Ok(Outcome::FailedPartway(format!(
+                "a path changed under the plan, and the unapplied plan could not be removed ({e})"
+            )));
+        }
+    };
+    decision.skip(&prepared.left, &prepared.roots);
+    Ok(Outcome::Held(prepared.beyond))
+}
+
+/// One try at a hold.
+enum Attempt {
+    Held(Prepared),
+    /// A program opened a database after the plan was made.
+    OpenedLate,
+    /// It failed before any file changed.
+    Failed(anyhow::Error),
+    /// It failed, and a file may have changed.
+    Partway(Prepared, anyhow::Error),
+}
+
+/// Plan the hold and run it.
+fn attempt(
+    j: &Journal,
+    record: &Record,
+    decision: &mut Decision,
+    detached: bool,
+    after: u64,
+    changed: &BTreeMap<String, Skip>,
+    replans: usize,
+) -> Attempt {
+    #[cfg(debug_assertions)]
+    flicker_for_test(false);
+    let prepared = match prepare(j, record, decision, detached, after, changed) {
+        Ok(prepared) => prepared,
+        Err(e) => return Attempt::Failed(e),
     };
     #[cfg(debug_assertions)]
-    race_for_test(&j.home, j.meta.id);
-    match resume_tracked(&j.home, record, false) {
-        (Ok(()), _) => Ok(Outcome::Held(also)),
-        (Err(e), false) => Ok(discard(&j.home, j.meta.id, format!("{e:#}"))),
-        (Err(e), true) => Ok(Outcome::FailedPartway(format!("{e:#}"))),
+    flicker_for_test(true);
+    #[cfg(debug_assertions)]
+    open_late_for_test();
+    if leave_open(j, record, decision) {
+        return Attempt::OpenedLate;
+    }
+    #[cfg(debug_assertions)]
+    race_for_test(&j.home, j.meta.id, replans);
+    #[cfg(not(debug_assertions))]
+    let _ = replans;
+    match resume_tracked(&j.home, record.clone(), false) {
+        (Ok(()), _) => Attempt::Held(prepared),
+        (Err(e), true) => Attempt::Partway(prepared, e),
+        (Err(e), false) => Attempt::Failed(e),
+    }
+}
+
+/// A path changed while the files went back, before the restore did
+/// anything for its effect. Leave that effect out, with what is tied to
+/// it, and go on with the rest, a few times (decision 0068). The error
+/// comes back when that can't be done: then the restore stopped partway.
+fn go_on_without(
+    j: &Journal,
+    record: &Record,
+    decision: &Decision,
+    mut prepared: Prepared,
+    mut error: anyhow::Error,
+) -> Result<Prepared, anyhow::Error> {
+    for _ in 0..REPLANS {
+        match narrow(j, record, decision, &mut prepared, &error) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Err(error),
+        }
+        match resume_tracked(&j.home, record.clone(), false) {
+            (Ok(()), _) => return Ok(prepared),
+            (Err(next), _) => error = next,
+        }
+    }
+    Err(error)
+}
+
+/// Take the effect that `error` names out of the durable plan, with what
+/// is tied to it. False when that is not safe: the error is another one,
+/// something tied to the effect already went back, a folder that the hold
+/// itself made holds the changed path, or nothing would be left.
+fn narrow(
+    j: &Journal,
+    record: &Record,
+    decision: &Decision,
+    prepared: &mut Prepared,
+    error: &anyhow::Error,
+) -> Result<bool> {
+    let Some(stopped) = error.downcast_ref::<restore::Unstarted>() else {
+        return Ok(false);
+    };
+    let file = directory(&j.home, j.meta.id).join("plan");
+    let mut plan: Hold = read(&file)?;
+    let roots = stopped
+        .names
+        .iter()
+        .map(|name| (name.clone(), Skip::Changed))
+        .collect();
+    let left = leave::tied(
+        record,
+        &plan.effects,
+        &roots,
+        &decision.sets,
+        &decision.names(),
+    )?;
+    // The restore goes from the last effect to the first: what comes after
+    // the stopped effect already went back.
+    if !left.effects.contains(&stopped.seq) || left.effects.iter().any(|seq| *seq > stopped.seq) {
+        return Ok(false);
+    }
+    // Release removes what the hold made. A folder among that must not
+    // hold a path that stays as it is.
+    let made_by_hold = |name: &Path| {
+        plan.agent.iter().any(|agent| {
+            journal::path(&agent.path).is_ok_and(|made| name != made && name.starts_with(&made))
+        })
+    };
+    if left.names.keys().any(|name| made_by_hold(name)) {
+        return Ok(false);
+    }
+    let gone: BTreeSet<String> = left.names.keys().map(|p| journal::display(p)).collect();
+    plan.effects.retain(|seq| !left.effects.contains(seq));
+    plan.names.retain(|name| !gone.contains(name));
+    if plan.effects.is_empty() || plan.names.is_empty() {
+        return Ok(false);
+    }
+    let named = names(record, &plan.effects);
+    plan.posts.retain(|name, _| named.contains(name));
+    plan.agent.retain(|agent| named.contains(&agent.path));
+    plan.also.retain(|name| named.contains(name));
+    plan.interrupted_locks
+        .retain(|name| plan.posts.contains_key(name));
+    journal::synced_json_write(&file, &plan)?;
+    prepared.beyond.also.retain(|name| named.contains(name));
+    prepared.beyond.rest.retain(|name| named.contains(name));
+    prepared.roots.extend(left.roots);
+    for (name, why) in left.names {
+        prepared.left.entry(name).or_insert(why);
+    }
+    Ok(true)
+}
+
+/// Take out of `decision` the databases that a restore would have to change
+/// while another program has them open (decision 0065). Says whether there
+/// was one. Saqta never writes into, replaces or removes a file that a
+/// program outside the command has open. A file that only gets its name
+/// back doesn't count, and neither does one that the restore doesn't touch.
+fn leave_open(j: &Journal, record: &Record, decision: &mut Decision) -> bool {
+    let files: Vec<(PathBuf, BTreeSet<database::File>)> = decision
+        .sets
+        .iter()
+        .map(|base| (base.clone(), leave::touched(j, record, base)))
+        .collect();
+    let all = files.iter().flat_map(|(_, files)| files).copied().collect();
+    let open = database::open_elsewhere(&all);
+    let mut left = false;
+    for (base, files) in files {
+        if !files.is_disjoint(&open) {
+            decision.leave(&base, classify::Why::Open);
+            left = true;
+        }
+    }
+    left
+}
+
+/// Fault injection: a program outside the command changes a path between
+/// the end of the command and the restore. `SAQTA_TEST_OUTSIDE_CHANGE` is
+/// `save:PATH` for a new file renamed over the path, in a folder that is
+/// made again when it is gone, `append:PATH` for a line more in the file,
+/// or `delete:PATH`. The new content is `SAQTA_TEST_OUTSIDE_CONTENT`, or
+/// one line when that is not set. Afterwards the file that
+/// `SAQTA_TEST_OUTSIDE_DONE` names is made.
+#[cfg(debug_assertions)]
+fn outside_change_for_test() {
+    let Some(change) = std::env::var_os("SAQTA_TEST_OUTSIDE_CHANGE") else {
+        return;
+    };
+    let change = change.as_bytes();
+    let Some(colon) = change.iter().position(|byte| *byte == b':') else {
+        return;
+    };
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&change[colon + 1..]));
+    let content = std::env::var_os("SAQTA_TEST_OUTSIDE_CONTENT");
+    let content = content.as_deref().map_or(&b"newer\n"[..], |c| c.as_bytes());
+    match &change[..colon] {
+        b"save" => {
+            if let Some(folder) = path.parent() {
+                let _ = fs::create_dir_all(folder);
+            }
+            let new = path.with_file_name(".saqta-test-outside");
+            if fs::write(&new, content).is_err() || fs::rename(&new, &path).is_err() {
+                let _ = fs::remove_file(&new);
+            }
+        }
+        b"append" => {
+            let _ = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, content));
+        }
+        b"delete" => {
+            let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
+        }
+        _ => {}
+    }
+    if let Some(done) = std::env::var_os("SAQTA_TEST_OUTSIDE_DONE") {
+        let _ = fs::write(done, b"");
+    }
+}
+
+/// Fault injection: a program opens a database after the hold's first look
+/// and before its restore. The test names a file to make when the hold is
+/// planned, and one to wait for.
+#[cfg(debug_assertions)]
+fn open_late_for_test() {
+    let Some(prefix) = std::env::var_os("SAQTA_TEST_HOLD_PAUSE") else {
+        return;
+    };
+    let file = |suffix: &str| {
+        let mut name = prefix.clone();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    if fs::write(file(".planned"), b"").is_err() {
+        return;
+    }
+    for _ in 0..3000 {
+        if file(".go").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
 /// A restore that changed no file leaves no hold: the command ends as an
 /// ordinary one, and its undo puts the files back.
-fn discard(home: &Path, id: u64, reason: String) -> Outcome {
+fn discard(home: &Path, id: u64, reason: String, why: Option<Skip>) -> Outcome {
     if !directory(home, id).exists() {
-        return Outcome::FailedBefore(reason);
+        return Outcome::FailedBefore(reason, why);
     }
     match crate::gc::remove_hold(home, id) {
-        Ok(()) => Outcome::FailedBefore(reason),
+        Ok(()) => Outcome::FailedBefore(reason, why),
         // The plan stays, unapplied: `saqta undo N --resume` applies it.
         Err(e) => Outcome::FailedPartway(format!(
             "{reason}; the unapplied plan could not be removed ({e})"
@@ -579,11 +888,14 @@ fn discard(home: &Path, id: u64, reason: String) -> Outcome {
 }
 
 /// Fault injection: another process changes a held path between the
-/// hold's post-state check and its restore.
+/// hold's post-state check and its restore. `1` does it under the first
+/// plan, `always` under every plan.
 #[cfg(debug_assertions)]
-fn race_for_test(home: &Path, id: u64) {
-    if std::env::var_os("SAQTA_TEST_HOLD_RACE").is_none_or(|s| s != "1") {
-        return;
+fn race_for_test(home: &Path, id: u64, replans: usize) {
+    match std::env::var("SAQTA_TEST_HOLD_RACE").as_deref() {
+        Ok("1") if replans == 0 => {}
+        Ok("always") => {}
+        _ => return,
     }
     let Ok(plan) = read::<Hold>(&directory(home, id).join("plan")) else {
         return;
@@ -603,47 +915,130 @@ fn race_for_test(home: &Path, id: u64) {
     }
 }
 
+/// Fault injection: a file that another program makes and removes again
+/// and again, at the path `SAQTA_TEST_HOLD_FLICKER`. It is gone whenever
+/// the hold plans, and there whenever the restore looks.
+#[cfg(debug_assertions)]
+fn flicker_for_test(there: bool) {
+    let Some(path) = std::env::var_os("SAQTA_TEST_HOLD_FLICKER") else {
+        return;
+    };
+    let _ = if there {
+        fs::write(&path, "newer\n")
+    } else {
+        fs::remove_file(&path)
+    };
+}
+
+/// No path is left that a hold could put back.
+#[derive(Debug)]
+struct NothingLeft {
+    reason: String,
+    /// Why the first path stays as it is.
+    why: Skip,
+}
+impl std::fmt::Display for NothingLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::error::Error for NothingLeft {}
+
+/// A durable plan, and what it leaves out.
+#[derive(Default)]
+struct Prepared {
+    beyond: Beyond,
+    /// The paths that stay as they are, each with the reason.
+    left: BTreeMap<PathBuf, Skip>,
+    /// Those among them that have the reason themselves.
+    roots: BTreeSet<PathBuf>,
+}
+
 /// Everything up to the durable plan. No file outside the store changes.
+/// `changed` are paths that changed under an earlier plan.
 fn prepare(
     j: &Journal,
     record: &Record,
     decision: &Decision,
     detached: bool,
     after: u64,
-) -> Result<BTreeSet<String>> {
+    changed: &BTreeMap<String, Skip>,
+) -> Result<Prepared> {
     let Some(rule) = decision.rule() else {
-        return Ok(BTreeSet::new());
+        return Ok(Prepared::default());
     };
-    let (mut effects, by_file) = select(record, decision, after)?;
-    let agent_names = names(record, &effects);
+    let (selected, by_file) = select(record, decision, after)?;
+    // the index. The undo engine keeps the locks in the recovery directory.
+    let interrupted_locks = names(record, &decision.interrupted_locks);
+    let all: BTreeSet<u64> = selected
+        .union(&decision.interrupted_locks)
+        .copied()
+        .collect();
+    let root = root()?;
+    let observed = journal::post_states(&j.folder)?;
+    // What can't go back safely stays, with what belongs to it. Leaving a
+    // path out changes which names the plan looks at, so look until nothing
+    // new turns up.
+    let mut roots = changed.clone();
+    let mut made_again = BTreeSet::new();
+    let mut effects = all.clone();
+    let (posts, left) = loop {
+        let posts = guarded_posts(root.as_raw_fd(), names(record, &effects))?;
+        let found = leave::troubles(record, &j.quarantine, &effects, &posts, &observed)?;
+        let known = (roots.len(), made_again.len());
+        for (name, why) in found.roots {
+            roots.entry(name).or_insert(why);
+        }
+        made_again.extend(found.made_again);
+        let left = leave::tied(record, &all, &roots, &decision.sets, &decision.names())?;
+        made_again.extend(leave::folders_in_place(
+            record,
+            &effects,
+            &posts,
+            &left.names,
+        )?);
+        let rest: BTreeSet<u64> = all
+            .iter()
+            .filter(|seq| !left.effects.contains(seq) && !made_again.contains(seq))
+            .copied()
+            .collect();
+        // `posts` must be those of the plan's own effects. A path that an
+        // earlier plan found changed can look unchanged at this moment: it
+        // stays out, and so does its state.
+        let settled = rest == effects;
+        effects = rest;
+        if settled && known == (roots.len(), made_again.len()) {
+            break (posts, left);
+        }
+    };
+    let held: BTreeSet<u64> = selected.intersection(&effects).copied().collect();
+    let agent_names = names(record, &held);
     let ruled: BTreeSet<String> = decision
         .names()
         .iter()
+        .filter(|path| !left.names.contains_key(*path))
         .map(|p| journal::display(p))
         .collect();
-    let also: BTreeSet<String> = names(record, &by_file)
+    if !roots.is_empty() && (held.is_empty() || ruled.is_empty()) {
+        // Nothing is left to put back.
+        return Err(NothingLeft {
+            reason: leave::reason(&roots, &observed),
+            why: roots.values().next().copied().unwrap_or(Skip::Changed),
+        }
+        .into());
+    }
+    let also: BTreeSet<String> = names(record, &by_file.intersection(&held).copied().collect())
         .difference(&ruled)
         .cloned()
         .collect();
-    // the index. The undo engine keeps the locks in the recovery directory.
-    let interrupted_locks = names(record, &decision.interrupted_locks);
-    effects.extend(&decision.interrupted_locks);
-    let root = root()?;
-    let posts = guarded_posts(
-        root.as_raw_fd(),
-        agent_names.union(&interrupted_locks).cloned(),
-    )?;
-    let observed = journal::post_states(&j.folder)?;
-    for (name, state) in &posts {
-        // What the command left here is unknown, so the hold can't tell the
-        // command's result from a later change (decision 0050).
-        if let Some(reason) = observed.unknown.get(name) {
-            bail!("post-state unknown for {name}: {reason}");
-        }
-        if observed.known.get(name).is_some_and(|p| p != state) {
-            bail!("changed after command: {name}");
-        }
-    }
+    let members = decision
+        .sets
+        .iter()
+        .flat_map(|base| database::members(base));
+    let rest: BTreeSet<String> = members
+        .map(|member| journal::display(&member))
+        .filter(|name| agent_names.contains(name) && !ruled.contains(name))
+        .collect();
     let dir = directory(&j.home, j.meta.id);
     journal::private_dir(&j.home.join("holds"))?;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -675,15 +1070,15 @@ fn prepare(
         &posts,
         &in_place,
     )?;
+    let interrupted_locks = interrupted_locks
+        .into_iter()
+        .filter(|name| posts.contains_key(name))
+        .collect();
     journal::synced_json_write(
         &dir.join("plan"),
         &Hold {
             rule,
-            names: decision
-                .names()
-                .iter()
-                .map(|p| journal::display(p))
-                .collect(),
+            names: ruled,
             effects,
             posts,
             agent,
@@ -692,7 +1087,15 @@ fn prepare(
             also: also.clone(),
         },
     )?;
-    Ok(also)
+    Ok(Prepared {
+        beyond: Beyond {
+            also,
+            rest,
+            left: String::new(),
+        },
+        left: left.names,
+        roots: left.roots,
+    })
 }
 
 /// Finish a pending automatic restore. With `force`, a newer version on a
@@ -804,12 +1207,32 @@ pub fn release(id: u64) -> Result<i32> {
     let release_id: u64 = if release.join("id").exists() {
         read(&release.join("id"))?
     } else {
-        for (name, state) in &restored {
-            if restore::current_secure(root.as_raw_fd(), &journal::path(name)?)? != *state {
+        let sealed = restored.clone();
+        let now = |name: &str| restore::current_secure(root.as_raw_fd(), &journal::path(name)?);
+        // Files that a running program changed since the restore, and that
+        // are still the files the hold put back (decision 0066).
+        let mut moved_on = BTreeMap::new();
+        for (name, state) in &sealed {
+            let current = now(name)?;
+            if current == *state {
+                continue;
+            }
+            if !leave::moved_on(&record, &plan.effects, &sealed, name, &now)? {
                 bail!(
                     "changed after automatic restore: {name}. Hold kept. To keep your files as they are and close the hold, run saqta dismiss {id}."
                 );
             }
+            if let Some(file) = &current {
+                moved_on.insert((file.dev, file.ino), name.clone());
+            }
+            restored.insert(name.clone(), current);
+        }
+        // Release would take the file away from a program that writes to it.
+        let open = database::open_elsewhere(&moved_on.keys().copied().collect());
+        if let Some(name) = open.iter().find_map(|file| moved_on.get(file)) {
+            bail!(
+                "changed after automatic restore: {name}, and a program still has it open. Hold kept. Close that program and run saqta release {id} again, or run saqta dismiss {id} to keep your files as they are and close the hold."
+            );
         }
         let args = [OsString::from("saqta release"), id.to_string().into()];
         let mut j = Journal::start(home.clone(), &args, &std::env::current_dir()?, -1)?;

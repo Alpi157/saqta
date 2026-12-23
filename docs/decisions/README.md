@@ -64,6 +64,10 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0061](0061-git-decides-in-named-folders.md) Git decides what is rebuilt in folders like dist
 - [0062](0062-reading-the-store-inside-a-command.md) show, log and status work inside an agent's command
 - [0064](0064-the-first-name-counts.md) A moved file is judged by its first name
+- [0065](0065-a-database-is-one-set.md) A SQLite database is one set of files
+- [0066](0066-one-changed-path-does-not-stop-a-restore.md) One changed path does not stop a restore
+- [0067](0067-one-bad-kept-version-costs-one-entry.md) One bad kept version costs one entry
+- [0068](0068-a-path-that-changes-during-a-restore.md) A path that changes during a restore is left out
 
 ## Claude Code
 

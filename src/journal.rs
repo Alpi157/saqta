@@ -327,6 +327,24 @@ pub struct Detail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_start: Option<u64>,
 }
+/// What is wrong with the kept version of one entry (decision 0067).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fault {
+    /// Nothing is in the store under the entry's name.
+    Missing,
+    /// The file in the store is not the one that the entry describes.
+    Other,
+}
+impl Fault {
+    /// In a few words, after the name of the path.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Missing => "its kept version is gone from the store",
+            Self::Other => "its kept version is not the file that the command removed",
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Effect {
     pub seq: u64,
@@ -338,6 +356,10 @@ pub struct Effect {
     pub quarantine: String,
     pub flags: u64,
     pub note: Detail,
+    /// Found when the record is read, never written: the effect log has no
+    /// field for it. It concerns this entry alone (decision 0067).
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<Fault>,
 }
 impl Effect {
     /// The path whose entry the call replaces or removes, and what was there.
@@ -383,6 +405,7 @@ impl Effect {
             quarantine: f[6].into(),
             flags: f[7].parse().with_context(invalid)?,
             note: parse_json(source, &decode(f[8]).with_context(invalid)?)?,
+            fault: None,
         })
     }
 }
@@ -844,7 +867,7 @@ fn write_once(file: &File, bytes: &[u8]) -> io::Result<()> {
         });
     }
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Record {
     pub meta: Meta,
     pub status: String,
@@ -1010,21 +1033,24 @@ fn complete_pins(folder: &Path, effects: &mut [Effect]) -> Result<()> {
             .ok_or_else(|| io::Error::other("missing pinned state"))?;
         if !markers.contains_key(&effect.quarantine) {
             let path = home.join("q/main").join(id).join(&effect.quarantine);
-            let current = state(&path)?.ok_or_else(|| {
-                io::Error::other(format!(
-                    "missing retained inode {}; kept both versions",
-                    display(&path)
-                ))
-            })?;
+            // A kept version that is gone, or is not the file that the
+            // entry describes, concerns this entry alone. The record stays
+            // readable, and nothing is put back from that entry.
+            // Its state then proves no identity: not that of a file in the
+            // store, and not that a file is the agent's.
+            let Some(current) = state(&path)? else {
+                effect.fault = Some(Fault::Missing);
+                before.incarnation.unverified = true;
+                continue;
+            };
             if current.dev != before.dev
                 || current.ino != before.ino
                 || before.incarnation.birth.is_some()
                     && before.incarnation.birth != current.incarnation.birth
             {
-                bail!(
-                    "retained inode changed at {}; kept both versions",
-                    display(&path)
-                );
+                effect.fault = Some(Fault::Other);
+                before.incarnation.unverified = true;
+                continue;
             }
             let mut original = before.clone();
             original.incarnation = current.incarnation;
@@ -1051,7 +1077,12 @@ pub fn persist_pins(folder: &Path, effects: &[Effect]) -> io::Result<()> {
     let file = folder.join("inode-pins.json");
     let mut markers: BTreeMap<String, State> = read_json_optional(&file)?.unwrap_or_default();
     let mut changed = false;
-    for effect in effects.iter().filter(|effect| effect.note.pinned) {
+    // An entry with a fault gets no marker: its state is not that of the
+    // file in the store, and the next reading must find the fault again.
+    for effect in effects
+        .iter()
+        .filter(|effect| effect.note.pinned && effect.fault.is_none())
+    {
         if let Some(state) = &effect.note.before
             && markers.get(&effect.quarantine) != Some(state)
         {
@@ -1316,7 +1347,41 @@ fn summary(r: &Record) -> serde_json::Value {
             })
             .count()
     };
-    serde_json::json!({"id":r.meta.id,"start_ns":r.meta.start_ns,"end_ns":r.end_ns,"duration_ns":r.end_ns.map(|end| end.saturating_sub(r.meta.start_ns)),"exit_status":r.exit_status,"status":r.status,"undone":r.undone,"held":r.held,"released":r.released,"dismissed":r.dismissed,"cwd":r.meta.cwd,"command":r.meta.command,"counts":{"deleted":count("delete")+count("rmdir"),"modified":count("modify")+count("size")+count("rename")+count("exchange"),"created":count("create"),"blocked":count("blocked"),"not_protected":count("not protected")}})
+    let mut value = serde_json::json!({"id":r.meta.id,"start_ns":r.meta.start_ns,"end_ns":r.end_ns,"duration_ns":r.end_ns.map(|end| end.saturating_sub(r.meta.start_ns)),"exit_status":r.exit_status,"status":r.status,"undone":r.undone,"held":r.held,"released":r.released,"dismissed":r.dismissed,"cwd":r.meta.cwd,"command":r.meta.command,"counts":{"deleted":count("delete")+count("rmdir"),"modified":count("modify")+count("size")+count("rename")+count("exchange"),"created":count("create"),"blocked":count("blocked"),"not_protected":count("not protected")}});
+    // Entries whose kept version is gone or is another file (decision 0067).
+    // A call that failed took nothing away: its kept version doesn't matter.
+    let faults: Vec<_> = r
+        .effects
+        .iter()
+        .filter(|e| r.outcomes.get(&e.seq) != Some(&false))
+        .filter_map(|e| {
+            let fault = e.fault?;
+            Some(serde_json::json!({"seq": e.seq, "path": e.path, "fault": fault}))
+        })
+        .collect();
+    if !faults.is_empty() {
+        value["kept_faults"] = faults.into();
+    }
+    value
+}
+/// One line for each entry of a command whose kept version is gone or is
+/// another file, from the command's summary.
+fn fault_lines(v: &serde_json::Value) -> Vec<String> {
+    let faults = v["kept_faults"].as_array().map_or(&[][..], Vec::as_slice);
+    faults
+        .iter()
+        .map(|f| {
+            let words = match f["fault"].as_str() {
+                Some("missing") => Fault::Missing.words(),
+                _ => Fault::Other.words(),
+            };
+            format!(
+                "entry {}, {}: {words}",
+                f["seq"],
+                display_command(f["path"].as_str().unwrap_or(""))
+            )
+        })
+        .collect()
 }
 fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
@@ -1343,7 +1408,11 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
         ["ready", "released", "dismissed"]
             .into_iter()
             .map(|name| hold.join(name)),
-    ) {
+    )
+    // The folder of the kept versions: one that goes missing or is replaced
+    // changes what the summary says (decision 0067).
+    .chain(kept_folder(folder))
+    {
         match fs::symlink_metadata(name) {
             Ok(m) => stamp.push(Some((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => stamp.push(None),
@@ -1351,7 +1420,12 @@ fn source_stamp(folder: &Path, hold: &Path) -> io::Result<Vec<u8>> {
         }
     }
     // Include a summary version so existing SQLite rows pick up new counting rules.
-    serde_json::to_vec(&(4, stamp)).map_err(io::Error::other)
+    serde_json::to_vec(&(5, stamp)).map_err(io::Error::other)
+}
+/// Where the kept versions of the command in `folder` are.
+fn kept_folder(folder: &Path) -> Option<PathBuf> {
+    let home = folder.parent()?.parent()?;
+    Some(home.join("q/main").join(folder.file_name()?))
 }
 pub fn refresh(home: &Path, id: u64) -> Result<Record> {
     prepare(home)?;
@@ -1596,6 +1670,9 @@ pub fn log(n: usize, json: bool) -> Result<i32> {
                 "{prefix}{}",
                 one_line(&command, columns.saturating_sub(prefix.chars().count()))
             );
+            for line in fault_lines(&v) {
+                println!("{}", one_line(&format!("{:>6}  {line}", ""), columns));
+            }
         }
     }
     Ok(0)
@@ -1686,6 +1763,11 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
         for warning in &r.warnings {
             println!("warning: {warning}");
         }
+        for line in fault_lines(&state) {
+            println!(
+                "warning: {line}. Nothing is put back from this entry. saqta undo {id} --force undoes the rest."
+            );
+        }
         for (path, reason) in &r.unknown_posts {
             println!("warning: post-state unknown: {path}: {reason}");
         }
@@ -1738,7 +1820,18 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
                 } else {
                     &e.quarantine
                 },
-                one_line(&e.note.message, 160)
+                one_line(
+                    match e.fault {
+                        Some(fault)
+                            if e.note.message.is_empty()
+                                && r.outcomes.get(&e.seq) != Some(&false) =>
+                        {
+                            fault.words()
+                        }
+                        _ => &e.note.message,
+                    },
+                    160
+                )
             );
         }
     }

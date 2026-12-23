@@ -1102,6 +1102,11 @@ enum Fault {
     /// edit is set, the person saves or deletes a held path before the
     /// resume.
     FailPartway(u8, Option<(u8, HandEdit)>),
+    /// A program outside the command saves a new file at one path that the
+    /// command changed, between the end of the command and the restore.
+    /// The first field picks the path. With the second, `saqta undo N
+    /// --force` follows at once.
+    Outside(u8, bool),
 }
 /// What a person does to a held path before a resume.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1158,6 +1163,36 @@ fn step() -> impl Strategy<Value = Step> {
         5 => proptest::collection::vec(rules_operation(), 1..=12).prop_map(Step::Agent),
         2 => (proptest::collection::vec(rules_operation(), 1..=12), fault())
             .prop_map(|(ops, fault)| Step::Faulty(ops, fault)),
+        2 => (6u8..18, proptest::collection::vec(any::<u8>(), 0..16))
+            .prop_map(|(slot, data)| Step::Hand(slot, data)),
+        2 => any::<u8>().prop_map(Step::Release),
+        1 => any::<u8>().prop_map(Step::UndoRelease),
+        1 => any::<u8>().prop_map(Step::Dismiss),
+        1 => any::<u8>().prop_map(Step::UndoForce),
+    ]
+}
+/// As `step`, with the outside change as the only fault and in most agent
+/// commands. Its own strategy, so the cases that `step` makes
+/// from a seed stay as they were.
+fn outside_step() -> impl Strategy<Value = Step> {
+    let ops = || proptest::collection::vec(rules_operation(), 1..=12);
+    prop_oneof![
+        3 => ops().prop_map(Step::Agent),
+        4 => (ops(), any::<u8>(), proptest::bool::weighted(0.6))
+            .prop_map(|(ops, pick, undo)| Step::Faulty(ops, Fault::Outside(pick, undo))),
+        // The command empties and removes a folder first, and the change is
+        // at a path that others are tied to: as a rule that folder.
+        2 => (2u8..6, ops(), any::<u8>(), proptest::bool::weighted(0.6)).prop_map(
+            |(folder, more, pick, undo)| {
+                let mut all = vec![
+                    op(9, 6 + 2 * folder, 0),
+                    op(9, 7 + 2 * folder, 0),
+                    op(10, folder, 0),
+                ];
+                all.extend(more);
+                Step::Faulty(all, Fault::Outside(pick & !1, undo))
+            }
+        ),
         2 => (6u8..18, proptest::collection::vec(any::<u8>(), 0..16))
             .prop_map(|(slot, data)| Step::Hand(slot, data)),
         2 => any::<u8>().prop_map(Step::Release),
@@ -1292,6 +1327,27 @@ struct Reached {
     unrefused: Vec<Unrefused>,
     /// Hand edits that deleted the held path, refused or not.
     deleted: usize,
+    outside: Outside,
+}
+/// What the outside-change fault reached, summed over the cases.
+#[derive(Default)]
+struct Outside {
+    /// Commands whose restore met the change.
+    changed: usize,
+    /// Of those, holds that put other paths back.
+    held: usize,
+    /// Of those, holds that had to leave the changed path out.
+    left_out: usize,
+    /// Of those, restores with nothing left to put back.
+    nothing_left: usize,
+    /// Restores that moved a folder back with the newer file in it.
+    moved_with_folder: usize,
+    /// Holds whose left-out paths were checked against the ties.
+    ties_checked: usize,
+    /// Left-out paths besides the changed one, over those holds.
+    tied: usize,
+    /// `undo --force` runs right after the hold that brought the rest back.
+    undone: usize,
 }
 /// A plain resume over a hand edit that finished without a refusal.
 struct Unrefused {
@@ -1378,6 +1434,111 @@ struct Ledger {
     replaced_by_hand: std::collections::HashSet<Vec<u8>>,
 }
 
+/// The outside change of one faulted command.
+struct Change {
+    name: std::path::PathBuf,
+    content: Vec<u8>,
+    undo: bool,
+    /// Whether the command only wrote, cut, deleted and made paths, so that
+    /// names and hard links are the only ties.
+    plain: bool,
+    /// The names of each file with more than one name before the command.
+    aliases: Vec<Vec<std::path::PathBuf>>,
+}
+/// A path that the command changed and where a program can save a file
+/// afterwards: no folder, and below folders only. Every second pick takes
+/// a path that others are tied to, when there is one: a folder that the
+/// command removed, or a file with a second name.
+fn outside_target(
+    before: &Tree,
+    result: &Tree,
+    aliases: &[Vec<std::path::PathBuf>],
+    pick: u8,
+) -> Option<std::path::PathBuf> {
+    let names: std::collections::BTreeSet<_> = before.keys().chain(result.keys()).collect();
+    let fits = |name: &Path| {
+        let below_a_folder = name.parent().is_none_or(|d| {
+            d.as_os_str().is_empty() || !matches!(result.get(d), Some(e) if *e != Entry::Dir)
+        });
+        !matches!(result.get(name), Some(Entry::Dir)) && below_a_folder
+    };
+    let changed: Vec<_> = names
+        .into_iter()
+        .filter(|name| before.get(*name) != result.get(*name) && fits(name))
+        .collect();
+    let ties = |name: &&std::path::PathBuf| {
+        before.get(*name) == Some(&Entry::Dir) || aliases.iter().any(|g| g.contains(*name))
+    };
+    let tying: Vec<_> = changed.iter().copied().filter(ties).collect();
+    let from = if pick.is_multiple_of(2) && !tying.is_empty() {
+        &tying
+    } else {
+        &changed
+    };
+    let pick = usize::from(pick / 2);
+    (!from.is_empty()).then(|| from[pick % from.len()].clone())
+}
+/// The names of each regular file that has more than one name in the tree.
+fn alias_groups(root: &Path, tree: &Tree) -> Vec<Vec<std::path::PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut groups: std::collections::BTreeMap<(u64, u64), Vec<std::path::PathBuf>> =
+        Default::default();
+    for (name, entry) in tree {
+        if let (Entry::File(_), Ok(m)) = (entry, fs::symlink_metadata(root.join(name))) {
+            groups
+                .entry((m.dev(), m.ino()))
+                .or_default()
+                .push(name.clone());
+        }
+    }
+    groups.into_values().filter(|g| g.len() > 1).collect()
+}
+/// The command's result with the outside change in it.
+fn with_change(result: &Tree, change: &Change) -> Tree {
+    let mut tree = result.clone();
+    if let Some(folder) = change.name.parent().filter(|d| !d.as_os_str().is_empty()) {
+        tree.entry(folder.to_path_buf()).or_insert(Entry::Dir);
+    }
+    tree.insert(change.name.clone(), Entry::File(change.content.clone()));
+    tree
+}
+/// The paths that `saqta show` says the automatic restore left as they are,
+/// relative to the project.
+fn left_out(s: &Sandbox, root: &Path, id: u64) -> Vec<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
+    let details =
+        fs::read_to_string(home.join(format!("cmd/{id}/rules-error"))).unwrap_or_default();
+    let Some((_, listed)) = details.split_once(" path(s) as they are: ") else {
+        return Vec::new();
+    };
+    let listed = listed.split(". Run saqta undo").next().unwrap();
+    listed
+        .split("), ")
+        .map(|entry| {
+            let path = entry.rsplit_once(" (").unwrap().0;
+            Path::new(path).strip_prefix(root).unwrap().to_path_buf()
+        })
+        .collect()
+}
+/// What may be left out with the changed path when names and hard links
+/// are the only ties: the path, its folder, what was below it, and every
+/// other name of those files.
+fn tied_to(change: &Change, before: &Tree) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut tied: std::collections::BTreeSet<_> = before
+        .keys()
+        .filter(|name| name.starts_with(&change.name))
+        .cloned()
+        .collect();
+    tied.insert(change.name.clone());
+    for group in &change.aliases {
+        if group.iter().any(|name| tied.contains(name)) {
+            tied.extend(group.iter().cloned());
+        }
+    }
+    tied.extend(change.name.parent().map(Path::to_path_buf));
+    tied
+}
+
 /// A person saves `data` at `name` with an editor. False when the name
 /// can't take a file.
 fn hand_edit(root: &Path, name: &Path, data: &[u8], ledger: &mut Ledger) -> bool {
@@ -1411,12 +1572,17 @@ fn hand_delete(root: &Path, name: &Path, ledger: &mut Ledger) -> bool {
 /// The ledger forgets the file at `name`, which a person replaces or
 /// deletes now.
 fn destroyed_by_hand(root: &Path, name: &Path, ledger: &mut Ledger) {
+    destroyed(snapshot(root).get(name), name, ledger);
+}
+/// The ledger forgets the file `entry` at `name`, which someone other than
+/// Saqta replaces or deletes.
+fn destroyed(entry: Option<&Entry>, name: &Path, ledger: &mut Ledger) {
     // Content this edit replaces is exempt, wherever it was
     // required: the person destroyed it, not Saqta. So are the
     // contents the file only grew from since the last snapshot
     // that saw something else there: Saqta keeps no copy of
     // growth, the original is the live prefix.
-    if let Some(Entry::File(old)) = snapshot(root).get(name) {
+    if let Some(Entry::File(old)) = entry {
         ledger.replaced_by_hand.insert(old.clone());
         for (k, tree) in ledger.snapshots.iter().enumerate().rev() {
             match tree.get(name) {
@@ -1689,6 +1855,7 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                 let before = snapshot(&root);
                 ledger.snapshots.push(before.clone());
                 let result = shadow_result(&s, &root, &ops);
+                let plain = !ops.iter().any(|op| matches!(op.kind, 7 | 8 | 12));
                 let batch = serde_json::to_vec(&Batch {
                     processes: vec![ops],
                 })
@@ -1706,10 +1873,63 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                     Some(Fault::FailPartway(k, _)) => {
                         c.env("SAQTA_TEST_FAIL_RESTORE_AFTER", k.to_string());
                     }
-                    None => {}
+                    Some(Fault::Outside(..)) | None => {}
+                }
+                let change = match &fault {
+                    Some(Fault::Outside(pick, undo)) => {
+                        let aliases = alias_groups(&root, &before);
+                        outside_target(&before, &result, &aliases, *pick).map(|name| Change {
+                            name,
+                            content: format!("outside change {i}\n").into_bytes(),
+                            undo: *undo,
+                            plain,
+                            aliases,
+                        })
+                    }
+                    _ => None,
+                };
+                let done = s.dir.join(format!("outside-change-{i}"));
+                if let Some(change) = &change {
+                    let mut how = std::ffi::OsString::from("save:");
+                    how.push(root.join(&change.name));
+                    c.env("SAQTA_TEST_OUTSIDE_CHANGE", how);
+                    c.env(
+                        "SAQTA_TEST_OUTSIDE_CONTENT",
+                        String::from_utf8_lossy(&change.content).as_ref(),
+                    );
+                    c.env("SAQTA_TEST_OUTSIDE_DONE", &done);
                 }
                 let o = Running::spawn(c, Some(&batch)).output();
                 let after = snapshot(&root);
+                // The change happens when a restore starts, and only then.
+                let change = change.filter(|_| done.exists());
+                // The file that the outside program replaced.
+                let mut lost = None;
+                // Whether the newer content is still at its name.
+                let mut in_place = true;
+                if let Some(change) = &change {
+                    reached.outside.changed += 1;
+                    destroyed(result.get(&change.name), &change.name, &mut ledger);
+                    if let Some(Entry::File(old)) = result.get(&change.name) {
+                        lost = Some(old.clone());
+                    }
+                    // Check 6: the automatic restore never overwrites or
+                    // removes the newer content. The content moves only
+                    // inside a folder that the command moved and that the
+                    // restore moves back.
+                    in_place =
+                        after.get(&change.name) == Some(&Entry::File(change.content.clone()));
+                    assert!(
+                        in_place || !change.plain && holds_content(&root, &change.content),
+                        "check 6: the newer {:?} is gone after command {}",
+                        change.name,
+                        last_id(&s)
+                    );
+                    reached.outside.moved_with_folder += usize::from(!in_place);
+                }
+                let result = change
+                    .as_ref()
+                    .map_or(result.clone(), |change| with_change(&result, change));
                 let id = last_id(&s);
                 let home = std::path::PathBuf::from(&s.env[std::ffi::OsStr::new("SAQTA_HOME")]);
                 let planned = home.join(format!("holds/{id}/plan")).exists();
@@ -1719,6 +1939,9 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                             after, result,
                             "a command without a hold left its own result"
                         );
+                        if change.is_some() {
+                            reached.outside.nothing_left += 1;
+                        }
                         if matches!(fault, Some(Fault::FailBefore))
                             && String::from_utf8_lossy(&o.stderr).contains("could not put back")
                         {
@@ -1729,6 +1952,14 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                     // hold; R1 still stopped the command.
                     Some(77) if !planned && matches!(fault, Some(Fault::FailBefore)) => {
                         reached.failed_before += 1;
+                    }
+                    // The outside change left nothing to put back.
+                    Some(77) if !planned && change.is_some() => {
+                        assert_eq!(
+                            after, result,
+                            "a restore with nothing left to put back changed something"
+                        );
+                        reached.outside.nothing_left += 1;
                     }
                     Some(77) => {
                         fired += 1;
@@ -1764,6 +1995,105 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                             at(&before, &names),
                             "check 1: held paths {names:?} of command {id}"
                         );
+                        if let Some(change) = &change {
+                            reached.outside.held += 1;
+                            // Check 6: when the hold left paths out, they
+                            // are the changed path, or the folder it is in,
+                            // and only what is tied to it.
+                            let left = left_out(&s, &root, id);
+                            assert!(
+                                !in_place
+                                    || left.is_empty()
+                                    || left.iter().any(|name| change.name.starts_with(name)),
+                                "check 6: {:?} is newer, held {names:?}, left out {left:?}",
+                                change.name
+                            );
+                            reached.outside.left_out += usize::from(!left.is_empty());
+                            if change.plain && !left.is_empty() {
+                                let tied = tied_to(change, &before);
+                                assert!(
+                                    left.iter().all(|name| tied.contains(name)),
+                                    "check 6: command {id} left out {left:?}; tied to {:?}: {tied:?}",
+                                    change.name
+                                );
+                                reached.outside.ties_checked += 1;
+                                reached.outside.tied += left.len() - 1;
+                            }
+                        }
+                        if let Some(change) = change.as_ref().filter(|change| change.undo) {
+                            // Check 7: `undo --force` brings the rest back
+                            // and keeps the newer version.
+                            ledger.snapshots.push(after.clone());
+                            let o = run(s.saqta(&["undo", &id.to_string(), "--force"]));
+                            if o.status.success() {
+                                let now = snapshot(&root);
+                                // Content that was only in the file that
+                                // the outside program replaced is gone
+                                // with it.
+                                let gone = |name: &Path| match (before.get(name), &lost) {
+                                    (Some(Entry::File(old)), Some(lost)) => {
+                                        lost.starts_with(old)
+                                            && (!old.is_empty() || name == change.name)
+                                    }
+                                    _ => false,
+                                };
+                                // Another name of the file that the outside
+                                // program replaced keeps what the command
+                                // wrote: undo finds a file's other names
+                                // through the name it restores, and a new
+                                // file is there now. Main does the same.
+                                let other_name = |name: &Path| {
+                                    let group = |g: &&Vec<std::path::PathBuf>| {
+                                        g.contains(&change.name) && g.iter().any(|n| n == name)
+                                    };
+                                    name != change.name
+                                        && (change.aliases.iter().any(|g| group(&g))
+                                            || !change.plain
+                                                && lost.is_some()
+                                                && now.get(name).map(|e| match e {
+                                                    Entry::File(c) => Some(c),
+                                                    _ => None,
+                                                }) == Some(lost.as_ref()))
+                                };
+                                // The newer version itself stays in the
+                                // project when undo moves its folder back:
+                                // it goes with the folder. Where the
+                                // command only deleted or replaced the
+                                // path, the old version must be back.
+                                let newer = Entry::File(change.content.clone());
+                                let went_along = |name: &Path| {
+                                    now.get(name) == Some(&newer)
+                                        && (name != change.name || lost.is_some() || !change.plain)
+                                };
+                                for name in before.keys().chain(now.keys()) {
+                                    assert!(
+                                        before.get(name) == now.get(name)
+                                            || went_along(name)
+                                            || gone(name)
+                                            || other_name(name),
+                                        "check 7: undo --force of {id} left {name:?} as {:?}, before the command: {:?}",
+                                        now.get(name),
+                                        before.get(name)
+                                    );
+                                }
+                                // The newer version is in undo's recovery
+                                // folder. It stays in the project when the
+                                // file that the command grew or moved is
+                                // gone, so that nothing is left to put back
+                                // in its place. It moves with its folder
+                                // when undo moves that back.
+                                assert!(
+                                    holds_content(&root, &change.content)
+                                        || holds_content(&home.join("q/main"), &change.content),
+                                    "check 7: undo --force of {id} did not keep the newer {:?}",
+                                    change.name
+                                );
+                                reached.outside.undone += 1;
+                            } else if !documented(&o) {
+                                step_failed(&o, "undo --force after an outside change");
+                            }
+                            continue;
+                        }
                         holds.push(Held {
                             id,
                             before: at(&before, &names),
@@ -3180,6 +3510,62 @@ fn hold_puts_back_both_deleted_names_of_a_file() {
                 None,
                 after,
                 order,
+            );
+        }
+    }
+}
+
+/// Found by a local 3,000-case run of the outside-change property (seed
+/// 7b983bdb): a command exchanges two folders and deletes a file of the
+/// person in one of them. Another program then saves a file in that folder,
+/// so the exchange stays. The deleted file's first name is below the other
+/// folder, and no effect names it. The hold must not list it as put back.
+#[test]
+fn a_hold_leaves_out_a_file_whose_moved_folder_stays() {
+    check_holds(vec![Step::Faulty(
+        vec![op(9, 10, 0), op(8, 0, 1), op(9, 7, 0), op(9, 11, 0)],
+        Fault::Outside(48, false),
+    )]);
+}
+
+/// What the outside-change property reached, summed over its cases, in the
+/// order of `Outside`'s fields, with the cases first.
+static OUTSIDE: [std::sync::atomic::AtomicUsize; 9] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 9];
+proptest! {
+    #![proptest_config(rules_config())]
+    /// Decision 0066: a program outside the command changes one path that
+    /// the command changed, between the end of the command and the restore.
+    /// Every held path is as before the command, the changed path keeps the
+    /// newer content, only what is tied to it is left out with it, and
+    /// `undo --force` afterwards brings the rest back without losing a
+    /// version.
+    #[test]
+    fn holds_leave_out_a_path_that_another_program_changed(
+        steps in proptest::collection::vec(outside_step(), 1..=8)
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let outside = check_holds(steps).outside;
+        let counts = [
+            1,
+            outside.changed,
+            outside.held,
+            outside.left_out,
+            outside.nothing_left,
+            outside.moved_with_folder,
+            outside.ties_checked,
+            outside.tied,
+            outside.undone,
+        ];
+        let total: Vec<usize> = OUTSIDE
+            .iter()
+            .zip(counts)
+            .map(|(sum, count)| sum.fetch_add(count, Relaxed) + count)
+            .collect();
+        if total[0].is_multiple_of(50) {
+            eprintln!(
+                "outside-change property: {} cases, {} restores met the change: {} held other paths, {} of them left the changed path out, {} had nothing left to put back, {} moved a folder back with the newer file in it; ties checked for {} holds, {} tied paths left out; {} undo --force runs brought the rest back",
+                total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7], total[8]
             );
         }
     }

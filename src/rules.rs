@@ -1,6 +1,7 @@
 //! Policy, circuit-breaker accounting and bounded agent messages.
 use crate::{
-    journal, paths,
+    classify::{Left, Skip, Skipped, Why},
+    database, journal, paths,
     regenerable::{Rebuilt, Regenerable},
 };
 use serde::{Deserialize, Serialize};
@@ -411,14 +412,20 @@ impl Policy {
         self.regenerable.rebuilt_where(path, &self.project, marked)
     }
 
+    /// The last pattern that matches decides. A pattern that matches a
+    /// database also covers the files SQLite keeps beside it (decision 0065).
     pub fn precious(&self, path: &Path) -> bool {
-        let Some(name) = path.file_name() else {
-            return false;
-        };
+        let database = database::base(path).map(|(base, _)| base);
+        let files = [Some(path), database.as_deref()];
         self.precious
             .iter()
             .rev()
-            .find(|pattern| self.matches(pattern, path, name))
+            .find(|pattern| {
+                files.iter().flatten().any(|file| {
+                    file.file_name()
+                        .is_some_and(|name| self.matches(pattern, file, name))
+                })
+            })
             .is_some_and(|pattern| pattern.precious)
     }
 
@@ -618,6 +625,20 @@ pub enum Rule {
     R6,
 }
 
+/// What a hold's message says beyond the files that a rule named.
+#[derive(Default)]
+pub struct Beyond {
+    /// Other names of held files that the hold put back too (decision 0048).
+    pub also: BTreeSet<String>,
+    /// The other files of held databases. The hold returned them to their
+    /// state before the command: put back, or removed when the command made
+    /// them (decision 0065).
+    pub rest: BTreeSet<String>,
+    /// What stays as the command left it, in sentences that start with a
+    /// space. See `left_as_it_is`.
+    pub left: String,
+}
+
 impl Rule {
     pub fn message(
         self,
@@ -626,7 +647,7 @@ impl Rule {
         project: &Path,
         mixed: bool,
         breaker: &Breaker,
-        also: &BTreeSet<String>,
+        beyond: &Beyond,
     ) -> String {
         let count = names.len();
         let files = if count == 1 { "file" } else { "files" };
@@ -674,6 +695,10 @@ impl Rule {
         }
         if count > 0 {
             listed.insert_str(0, "\n  ");
+            if !beyond.rest.is_empty() {
+                listed.push_str("; to keep each database whole, also put back or removed: ");
+                listed.push_str(&listed_names(&beyond.rest, project));
+            }
         }
         let advice: &str = match self {
             Self::R1 if breaker.mostly_dirty() => "\n  To set changes aside, use: git stash -u",
@@ -703,11 +728,117 @@ impl Rule {
                 "\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay."
             }
         };
-        let also = also_put_back(also, project);
+        let also = also_put_back(&beyond.also, project);
+        let left = &beyond.left;
         format!(
-            "[saqta {id}] {title}{listed}{advice}{ran}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
+            "[saqta {id}] {title}{listed}{advice}{ran}{left}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
+}
+
+/// The databases that a rule named and that stay as the command left them
+/// (decision 0065), in sentences that each start with a space. Empty when
+/// there are none.
+pub fn left_as_it_is(id: u64, left: &[Left], project: &Path) -> String {
+    let mut text = left_open(id, left, project);
+    let incomplete: BTreeSet<PathBuf> = left
+        .iter()
+        .filter(|l| matches!(l.why, Why::Incomplete(_)))
+        .map(|l| l.base.clone())
+        .collect();
+    if !incomplete.is_empty() {
+        text.push_str(&format!(
+            " Not put back: {}. Saqta can't put back every file of this database, so it left all of them as the command left them (see saqta show {id}).",
+            listed(&incomplete, project)
+        ));
+    }
+    text
+}
+
+/// The sentences of `left_as_it_is` for the databases that another program
+/// has open.
+pub fn left_open(id: u64, left: &[Left], project: &Path) -> String {
+    let open: BTreeSet<PathBuf> = left
+        .iter()
+        .filter(|l| matches!(l.why, Why::Open))
+        .map(|l| l.base.clone())
+        .collect();
+    if open.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Not put back: {}. Another program has this database open. Once it is closed, the user can run saqta undo {id} to bring the old version back.",
+        listed(&open, project)
+    )
+}
+
+/// The paths that a hold left as they are, because it could not put them
+/// back safely (decision 0066), in a sentence that starts with a space.
+/// Empty when there are none. The files that a rule named are listed, and
+/// the paths that have the reason themselves.
+pub fn left_out(id: u64, skipped: &BTreeMap<PathBuf, Skipped>, project: &Path) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    let names: BTreeSet<PathBuf> = skipped
+        .iter()
+        .filter(|(_, path)| path.named || !path.tied)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let reasons: BTreeSet<Skip> = skipped
+        .values()
+        .filter(|path| !path.tied)
+        .map(|path| path.why)
+        .collect();
+    let why = match reasons.first() {
+        Some(why) if reasons.len() == 1 => why.words(),
+        _ => "not as the command left them",
+    };
+    let tied = if names.iter().any(|name| skipped[name].tied) {
+        ", or tied to such a path"
+    } else {
+        ""
+    };
+    let advice = if reasons.iter().any(|why| why.nothing_to_put_back()) {
+        format!("The user can run saqta undo {id} --force for the rest: it keeps every version.")
+    } else {
+        format!(
+            "The user can run saqta undo {id} --force: it puts the old versions back too and keeps every newer one."
+        )
+    };
+    format!(
+        " Not put back: {}: {why}{tied}. {advice} Details: saqta show {id}.",
+        listed(&names, project)
+    )
+}
+
+/// The same for `saqta show`: every path with its reason.
+pub fn left_out_details(id: u64, skipped: &BTreeMap<PathBuf, Skipped>) -> String {
+    let paths: Vec<String> = skipped
+        .iter()
+        .map(|(name, path)| {
+            let tied = if path.tied {
+                "tied to a path where "
+            } else {
+                ""
+            };
+            format!(
+                "{} ({tied}{})",
+                crate::journal::display(name),
+                path.why.words()
+            )
+        })
+        .collect();
+    let advice = if skipped.values().any(|path| path.why.nothing_to_put_back()) {
+        "to undo the command's other changes; it keeps every version, and it leaves alone a path whose kept version is no use"
+    } else {
+        "to put the old versions back too; it keeps every newer version"
+    };
+    format!(
+        "the automatic restore left {} path(s) as they are: {}. Run saqta undo {id} --force in your own terminal {advice}.",
+        paths.len(),
+        paths.join(", ")
+    )
 }
 
 /// Up to three names relative to the project, then how many more.
@@ -730,7 +861,13 @@ fn also_put_back(also: &BTreeSet<String>, project: &Path) -> String {
     if also.is_empty() {
         return String::new();
     }
-    let mut listed = also
+    let listed = listed_names(also, project);
+    format!("  Also put back, as other names of the same files: {listed}\n")
+}
+
+/// Up to three recorded names relative to the project, then how many more.
+fn listed_names(names: &BTreeSet<String>, project: &Path) -> String {
+    let mut listed = names
         .iter()
         .take(3)
         .map(|name| {
@@ -739,10 +876,10 @@ fn also_put_back(also: &BTreeSet<String>, project: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    if also.len() > 3 {
-        listed.push_str(&format!(" (+{} more)", also.len() - 3));
+    if names.len() > 3 {
+        listed.push_str(&format!(" (+{} more)", names.len() - 3));
     }
-    format!("  Also put back, as other names of the same files: {listed}\n")
+    listed
 }
 
 fn message_path(path: &Path) -> String {
@@ -767,13 +904,51 @@ fn message_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Breaker, Limit, Rule};
-    use std::{collections::BTreeSet, path::Path};
+    use super::{Beyond, Breaker, Limit, Policy, Rule, Settings};
+    use std::path::Path;
+
+    #[test]
+    fn a_pattern_for_a_database_covers_its_companions() {
+        let project = Path::new("/saqta-fixture");
+        let mut policy = Policy::defaults(project);
+        let precious = |policy: &Policy, name: &str| policy.precious(&project.join(name));
+        for name in [
+            "dev.db-wal",
+            "dev.db-shm",
+            "dev.db-journal",
+            "a.sqlite3-wal",
+            "id_rsa-journal",
+        ] {
+            assert!(precious(&policy, name), "{name}");
+        }
+        assert!(!precious(&policy, "notes-wal"));
+        assert!(!precious(&policy, "dev.db-wal.txt"));
+        policy.apply(Settings {
+            precious: vec!["*.vault".into(), "data/store".into()],
+            precious_exclude: vec!["*.db".into()],
+            ..Settings::default()
+        });
+        for name in ["dev.db", "dev.db-wal", "dev.db-shm", "dev.db-journal"] {
+            assert!(!precious(&policy, name), "{name}");
+        }
+        for name in ["a.sqlite3-wal", "x.vault-shm", "data/store-wal"] {
+            assert!(precious(&policy, name), "{name}");
+        }
+        assert!(!precious(&policy, "other/store-wal"));
+        // A project's pattern still wins over the person's exclusion.
+        let stricter = Settings {
+            precious: vec!["dev.db".into()],
+            ..Settings::default()
+        };
+        policy.tighten(stricter, project);
+        assert!(precious(&policy, "dev.db-wal"));
+        assert!(!precious(&policy, "test.db-wal"));
+    }
 
     #[test]
     fn r1_never_announces_an_empty_list() {
         let project = Path::new("/p");
-        let (breaker, also) = (Breaker::default(), BTreeSet::new());
+        let (breaker, also) = (Breaker::default(), Beyond::default());
         let message = |names: &[&str]| {
             let names = names.iter().map(Into::into).collect();
             Rule::R1.message(1, &names, project, false, &breaker, &also)

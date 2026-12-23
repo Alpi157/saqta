@@ -45,6 +45,11 @@ project, it matches from your home folder.
 Your `precious_exclude` wins over the defaults and your own `precious`. A
 project's `precious` wins over your `precious_exclude`.
 
+A pattern that matches a SQLite database also covers the files beside it that
+end in `-wal`, `-shm` and `-journal`, whatever the pattern looks like. So
+`dev.db-wal` is precious by default, and `precious_exclude = ["*.db"]` excludes
+`dev.db-wal` too. See [SQLite databases](rules.md#sqlite-databases).
+
 ### What a project's file can do
 
 An agent, or whoever wrote a repository you clone, can write a `.saqta.toml`.

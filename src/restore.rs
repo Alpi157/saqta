@@ -1,6 +1,7 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
 mod checkpoints;
 pub mod dependencies;
+pub(crate) mod kept;
 mod relocate;
 mod steps;
 mod units;
@@ -583,6 +584,7 @@ impl Undo {
             // state it found.
             let same: Vec<(&journal::Effect, &State)> = effects
                 .iter()
+                .filter(|e| e.fault.is_none())
                 .filter_map(|e| {
                     e.note
                         .before
@@ -1235,13 +1237,14 @@ impl Undo {
         match e {
             e if e.raw_os_error() == Some(libc::EEXIST) && !to.starts_with(&self.home) => {
                 if !(self.force && self.resuming) {
-                    return Err(io::Error::other(format!(
+                    let message = format!(
                         "paths changed after the automatic restore of command {} started, or after this undo planned its step: {}; kept both versions. Run `{}` to finish it; the newer version is moved to {} first, so nothing is lost",
                         self.id,
                         journal::display(to),
                         undo_command(self.id, true, true),
                         journal::display(&self.backup_path)
-                    )));
+                    );
+                    return Err(self.occupied_refusal(journal::display(to), message));
                 }
                 self.displace(to)
             }
@@ -1869,14 +1872,16 @@ fn restore_effects(
         } else if let Some(changed) = undo.stale.take() {
             undo.replan(e, &changed)?;
         }
-        execute_effect(undo, e).with_context(|| {
-            format!(
-                "could not undo {} {}; recovery files: {}",
-                e.op,
-                e.path,
-                journal::display(&undo.backup_path)
-            )
-        })?;
+        execute_effect(undo, e)
+            .map_err(|error| unstarted(undo, e, error))
+            .with_context(|| {
+                format!(
+                    "could not undo {} {}; recovery files: {}",
+                    e.op,
+                    e.path,
+                    journal::display(&undo.backup_path)
+                )
+            })?;
         undo.remember_origins(e)?;
         undo.recovery.completed_through = Some(e.seq);
         // The next plan checkpoints this completion before its first mutation.
@@ -1898,6 +1903,41 @@ fn restore_effects(
     Ok(())
 }
 
+/// An automatic restore stopped at an effect before it changed anything
+/// for it: paths of the effect are not what its plan expects. The hold can
+/// leave the effect out and go on (decision 0068).
+#[derive(Debug)]
+pub struct Unstarted {
+    pub seq: u64,
+    /// The recorded names of the changed paths.
+    pub names: Vec<String>,
+    message: String,
+}
+impl std::fmt::Display for Unstarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Unstarted {}
+
+/// `error` as `Unstarted`, when it stopped the first step of `e`'s plan in
+/// an automatic restore before that step moved or copied anything.
+fn unstarted(undo: &Undo, e: &Effect, error: io::Error) -> anyhow::Error {
+    let fresh = undo.automatic
+        && !undo.force
+        && undo.recovery.cursor == 0
+        && !copy_marker(&undo.backup_path, e.seq, 0).exists();
+    match units::stale_paths(&error).filter(|_| fresh) {
+        Some(names) => Unstarted {
+            seq: e.seq,
+            names,
+            message: error.to_string(),
+        }
+        .into(),
+        None => error.into(),
+    }
+}
+
 #[derive(Debug)]
 struct AlreadyUndone(u64);
 impl std::fmt::Display for AlreadyUndone {
@@ -1906,6 +1946,48 @@ impl std::fmt::Display for AlreadyUndone {
     }
 }
 impl std::error::Error for AlreadyUndone {}
+
+/// An automatic restore found paths that it can't put back safely, before it
+/// changed anything. The hold plans again without them (decision 0066).
+#[derive(Debug)]
+pub struct Changed {
+    /// The recorded names of the paths.
+    pub names: Vec<String>,
+    /// The kept version can't go back, not the path: what became of it.
+    pub(crate) kept: Option<kept::Kept>,
+}
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let visible: Vec<&str> = self.names.iter().take(10).map(String::as_str).collect();
+        if let Some(kept::Kept::Emptied | kept::Kept::Shrunk) = self.kept {
+            write!(
+                f,
+                "the program that had {} open emptied it or cut it short; nothing restored",
+                visible.join(", ")
+            )
+        } else if let Some(kept::Kept::Other | kept::Kept::Missing) = self.kept {
+            write!(
+                f,
+                "the kept version of {} is gone or is another file; nothing restored",
+                visible.join(", ")
+            )
+        } else if self.kept.is_some() {
+            write!(
+                f,
+                "pre-image changed for {}; nothing restored",
+                visible.join(", ")
+            )
+        } else {
+            write!(
+                f,
+                "checked post-state changed for {} path(s): {}. Retained versions kept.",
+                self.names.len(),
+                visible.join(", ")
+            )
+        }
+    }
+}
+impl std::error::Error for Changed {}
 
 pub fn run(id: u64, dry_run: bool, force: bool, verbose: bool, resume: bool) -> Result<i32> {
     // An undo that fails before it changes a file was refused. Stats counts
@@ -2133,6 +2215,16 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         // A crash while planning logged serials no checkpoint counts: never
         // reuse them.
         recovery.serial = recovery.serial.max(units::logged_serial(&backup_path)?);
+        // A hold took the effect whose plan is pending out of its plan,
+        // because a path of it changed before the effect started (0068).
+        if !recovery.pending.is_empty() && !r.effects.iter().any(|e| e.seq == recovery.effect) {
+            if recovery.cursor != 0 {
+                bail!(
+                    "the pending step of this restore is not part of its plan; kept both versions"
+                );
+            }
+            recovery.give_up_unstarted();
+        }
         Some(recovery)
     } else {
         None
@@ -2299,16 +2391,11 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     });
     if !conflicts.is_empty() && !force && !dry_run {
         if automatic {
-            let visible = conflicts
-                .iter()
-                .take(10)
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            bail!(
-                "checked post-state changed for {} path(s): {}. Retained versions kept.",
-                conflicts.len(),
-                visible.join(", ")
-            );
+            return Err(Changed {
+                names: conflicts,
+                kept: None,
+            }
+            .into());
         }
         bail!("{}", conflict_message(id, &conflicts, &backup_path));
     }
@@ -2335,37 +2422,34 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             continue;
         }
         if !e.quarantine.is_empty() && e.op != "expired" {
-            let name = CString::new(e.quarantine.as_bytes())?;
-            let saved = sys::stat_at(q.as_raw_fd(), &name)?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "missing pre-image {} for {}; nothing restored",
-                    e.quarantine,
+            match kept::now(&qpath, e, &r.effects)? {
+                kept::Kept::Same => {}
+                // The file has no name outside the store, so only a program
+                // that has it open wrote to it. It goes back as it is now
+                // (decision 0066).
+                kept::Kept::Live => output.line(format_args!(
+                    "{}: goes back as it is now: a program that has it open wrote to it since",
                     e.path
-                )
-            })?;
-            if let Some(expected) = &e.note.before
-                && (saved.st_mode != expected.mode
-                    || saved.st_size != expected.size
-                    || saved.st_mtime != expected.mtime
-                    || saved.st_mtime_nsec != expected.mtime_ns)
-            {
-                // A kept copy is a hard link: another name of the file, or an
-                // undo repairing it in place, can change it. --force keeps it
-                // in the recovery folder and leaves this path as it is.
-                if automatic {
-                    bail!("pre-image changed for {}; nothing restored", e.path);
+                )),
+                unfit => {
+                    // A kept copy is a hard link: another name of the file, or an
+                    // undo repairing it in place, can change it, and a program
+                    // that has a database open can empty it. It can also be gone
+                    // or be another file (decision 0067). --force keeps what is
+                    // there in the recovery folder and doesn't put this path back.
+                    if automatic {
+                        return Err(Changed {
+                            names: vec![e.path.clone()],
+                            kept: Some(unfit),
+                        }
+                        .into());
+                    }
+                    if !force {
+                        bail!("{}", unfit.refusal(&e.path, id));
+                    }
+                    output.line(format_args!("{}", unfit.left(&e.path)));
+                    changed_preimages.insert(e.seq);
                 }
-                if !force {
-                    bail!(
-                        "pre-image changed for {}: its kept copy changed since the command; kept both versions. Run `saqta undo {id} --force` to undo the rest; the changed copy goes to the recovery folder",
-                        e.path
-                    );
-                }
-                output.line(format_args!(
-                    "{}: left as it is: its kept copy changed since; a copy of it goes to the recovery folder",
-                    e.path
-                ));
-                changed_preimages.insert(e.seq);
             }
         }
     }
@@ -2724,6 +2808,7 @@ mod tests {
     fn summary_examples_prefer_source_paths() {
         let mut summary = Summary::default();
         let mut effect = Effect {
+            fault: None,
             seq: 0,
             time_ns: 0,
             pid: 0,
