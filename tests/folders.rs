@@ -5,6 +5,9 @@
 //! folder stays, and so does what another program wrote. Undo, release and
 //! dismiss follow the same rule, so every test of a hold here goes on with
 //! one of them.
+//!
+//! Where a hold still has to reverse more than its files, the message and
+//! `saqta show` say so.
 mod common;
 use common::*;
 use std::{
@@ -775,3 +778,170 @@ fn undo_and_release_in_a_closed_folder_resume_after_any_stop() {
     }
     assert!(points >= 15, "{points} stops");
 }
+
+// -------------------------------------------------------------- The message
+
+const RELEASE: &str = "  If the user really wants them discarded, they can run saqta release 1 in a separate terminal, not inside this agent session.\n";
+
+/// The message of a hold of the person's five files in `folder`, whose last
+/// sentences are `ran`.
+fn five_notes(folder: &str, ran: &str) -> String {
+    format!(
+        "[saqta 1] Restored 5 untracked user files that this command discarded:\n  {folder}/n1.md, {folder}/n2.md, {folder}/n3.md (+2 more)\n  Move the files aside or ask the user before discarding them.\n  The command ran to the end. Saqta then put back {ran}\n{RELEASE}"
+    )
+}
+const ONLY_THESE: &str = "only these files; the command's other changes stay.";
+
+/// What `saqta show 1` says that the hold reversed beside its files.
+fn show_undid(s: &Sandbox, p: &Path) -> Vec<String> {
+    let names: Vec<String> = shown(s, 1)["hold_undid"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|name| {
+            let name = Path::new(name.as_str().unwrap());
+            name.strip_prefix(p).unwrap().display().to_string()
+        })
+        .collect();
+    let o = saqta(s, &["show", "1"]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let line = text.lines().find_map(|l| {
+        l.strip_prefix("to put its files back, the hold also undid the command's changes to: ")
+    });
+    let all: Vec<String> = names
+        .iter()
+        .map(|name| p.join(name).display().to_string())
+        .collect();
+    assert_eq!(line.unwrap_or_default(), all.join(", "), "{text}");
+    names
+}
+
+/// A new folder moved into place, a file made where the folder was, and the
+/// old folder moved away first: the hold swaps what stands there, as before.
+#[test]
+fn a_hold_says_what_else_it_undid() {
+    for (i, (folder, prepare, code, undid)) in [
+        (
+            "src",
+            "src.new",
+            "rm -rf src && mv src.new src",
+            &["src", "src.new"][..],
+        ),
+        ("data", "", "rm -rf data && echo file > data", &["data"]),
+        (
+            "data",
+            "",
+            "mv data old && mkdir data && echo new > data/readme && rm -rf old",
+            &["data"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (s, p) = fixture(&format!("folders-says-{i}"));
+        notes(&p, folder, 5);
+        if !prepare.is_empty() {
+            fs::create_dir(p.join(prepare)).unwrap();
+            fs::write(p.join(prepare).join("new.ts"), "new\n").unwrap();
+        }
+        let before = tree_hash(&p);
+        let o = agent(&s, &p, code, &[]);
+        held(&o);
+        let ran = format!(
+            "these files. To do that, it also undid the command's changes to: {}. The command's other changes stay.",
+            undid.join(", ")
+        );
+        assert_eq!(err(&o), five_notes(folder, &ran), "{code}");
+        assert_eq!(show_undid(&s, &p), undid, "{code}");
+        // What it says is all that the hold changed: the tree is as before.
+        assert_tree(&before, &p);
+    }
+}
+
+/// R1 stops the command after it moved a new folder into place.
+#[test]
+fn a_stopped_command_hears_what_else_was_undone() {
+    let (s, p) = fixture("folders-says-r1");
+    notes(&p, "src", 150);
+    notes(&p, "lib", 150);
+    fs::create_dir(p.join("src.new")).unwrap();
+    fs::write(p.join("src.new/new.ts"), "new\n").unwrap();
+    let before = tree_hash(&p);
+    let o = agent(
+        &s,
+        &p,
+        "rm -rf src && mv src.new src && rm -rf lib && echo not reached > end",
+        &[],
+    );
+    held(&o);
+    assert!(
+        err(&o).contains("\n  The command stopped partway. Saqta put back these files. To do that, it also undid the command's changes to: src, src.new. Anything else it changed stays changed until the user runs saqta undo 1.\n"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(show_undid(&s, &p), ["src", "src.new"]);
+    assert_tree(&before, &p);
+}
+
+/// Three names at most, quoted like the others. `saqta show` has them all.
+#[test]
+fn a_long_list_of_undone_changes_is_cut_in_the_message_only() {
+    let (s, p) = fixture("folders-says-many");
+    for folder in ["a dir", "b", "c", "d"] {
+        notes(&p, folder, 5);
+    }
+    let before = tree_hash(&p);
+    let o = agent(
+        &s,
+        &p,
+        "for d in 'a dir' b c d; do rm -rf \"$d\"; echo file > \"$d\"; done",
+        &[],
+    );
+    held(&o);
+    assert!(
+        err(&o).contains(" also undid the command's changes to: 'a dir', b, c (+1 more). The command's other changes stay.\n"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(show_undid(&s, &p), ["a dir", "b", "c", "d"]);
+    assert_tree(&before, &p);
+}
+
+/// Nothing but the held files changed back: the message is the one it was
+/// before decision 0069, word for word.
+#[test]
+fn a_hold_that_undid_nothing_else_says_what_it_always_said() {
+    // A folder that the command only removed, or made again.
+    for (i, code) in ["rm -rf data", REMADE].into_iter().enumerate() {
+        let (s, p) = fixture(&format!("folders-says-nothing-{i}"));
+        notes(&p, "data", 5);
+        let o = agent(&s, &p, code, &[]);
+        held(&o);
+        assert_eq!(err(&o), five_notes("data", ONLY_THESE), "{code}");
+        assert!(show_undid(&s, &p).is_empty(), "{code}");
+    }
+    // A new file moved over a held one, and sed, which does the same.
+    for (i, code) in [
+        "echo agent > new && mv new .env",
+        "sed -i s/person/agent/ .env",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (s, p) = fixture(&format!("folders-says-moved-{i}"));
+        fs::write(p.join(".env"), "person\n").unwrap();
+        let before = tree_hash(&p);
+        let o = agent(&s, &p, code, &[]);
+        held(&o);
+        assert_eq!(
+            err(&o),
+            format!(
+                "[saqta 1] Restored 1 precious file that this command discarded:\n  .env\n  Ask the user before replacing or deleting these files.\n  The command ran to the end. Saqta then put back {ONLY_THESE}\n{RELEASE}"
+            ),
+            "{code}"
+        );
+        assert!(show_undid(&s, &p).is_empty(), "{code}");
+        assert_tree(&before, &p);
+    }
+}
+const REMADE: &str = "rm -rf data && mkdir data && echo r > data/readme";

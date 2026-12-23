@@ -1396,6 +1396,9 @@ struct Reached {
     made_again: usize,
     /// Plain undos right after a hold that gave the exact earlier tree.
     undone_exactly: usize,
+    /// Holds whose message named something that they undid beside their
+    /// files, all of them checked against the tree.
+    undid: usize,
 }
 /// What the outside-change fault reached, summed over the cases.
 #[derive(Default)]
@@ -1910,6 +1913,66 @@ fn made_again(
         .collect()
 }
 
+/// Check 10: after the hold of command `id`, every path that neither the hold
+/// nor its message in `o` names is as the command left it in `result`. A
+/// folder that the hold made to put its files into is no news. And what the
+/// message says was undone did change. Returns whether it said so.
+fn nothing_unsaid(
+    s: &Sandbox,
+    root: &Path,
+    id: u64,
+    o: &std::process::Output,
+    result: &Tree,
+    after: &Tree,
+    names: &[std::path::PathBuf],
+) -> bool {
+    let record = shown(s, id);
+    let list = |key: &str| -> Vec<std::path::PathBuf> {
+        let names = record[key].as_array().into_iter().flatten();
+        names
+            .map(|name| {
+                Path::new(name.as_str().unwrap())
+                    .strip_prefix(root)
+                    .unwrap()
+            })
+            .map(Path::to_path_buf)
+            .collect()
+    };
+    let (undid, also) = (list("hold_undid"), list("hold_also"));
+    let message = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        message.contains(" it also undid the command's changes to: "),
+        !undid.is_empty(),
+        "check 10: command {id} undid {undid:?}, its message: {message}"
+    );
+    let changed: std::collections::BTreeSet<&std::path::PathBuf> = result
+        .keys()
+        .chain(after.keys())
+        .filter(|name| result.get(*name) != after.get(*name))
+        .collect();
+    let held = || names.iter().chain(&also);
+    for name in &changed {
+        let made_for_files = !result.contains_key(*name)
+            && after.get(*name) == Some(&Entry::Dir)
+            && held().any(|file| file.starts_with(name));
+        assert!(
+            made_for_files
+                || held().any(|file| file == *name)
+                || undid.iter().any(|folder| name.starts_with(folder)),
+            "check 10: command {id} left {name:?} as {:?}, now {:?}; held {names:?}, also undone {undid:?}",
+            result.get(*name),
+            after.get(*name)
+        );
+    }
+    for name in &undid {
+        assert!(
+            changed.iter().any(|path| path.starts_with(name)),
+            "check 10: the message of command {id} names {name:?}, which didn't change"
+        );
+    }
+    !undid.is_empty()
+}
+
 /// Returns how many agent commands ran, how many of them were held, and
 /// which faulted outcomes the case reached.
 fn check_holds(steps: Vec<Step>) -> Reached {
@@ -2118,6 +2181,13 @@ fn run_holds(steps: Vec<Step>, folders: bool) -> Reached {
                                     "check 8: the permissions of {folder:?} after the hold of {id}"
                                 );
                             }
+                        }
+                        if folders && !moves_or_links && fault.is_none() {
+                            // Check 10: every path that neither the hold nor
+                            // its message names is as the command left it.
+                            reached.undid += usize::from(nothing_unsaid(
+                                &s, &root, id, &o, &result, &after, &names,
+                            ));
                         }
                         if undo_at_once {
                             // Check 9: plain undo gives the exact tree from
@@ -3712,11 +3782,31 @@ fn a_hold_puts_the_other_files_into_a_folder_that_was_made_again() {
     );
 }
 
+/// Decision 0069: the command makes a file where the folder was. The hold
+/// has to undo that, and check 10 finds it in the message.
+#[test]
+fn a_hold_names_the_file_that_it_took_away_for_a_folder() {
+    let reached = run_holds(
+        vec![Step::AgentThenUndo(vec![
+            op(9, 12, 0),
+            op(9, 13, 0),
+            op(10, 3, 0),
+            op(0, 3, 0),
+            op(9, 14, 0),
+        ])],
+        true,
+    );
+    assert_eq!(
+        (reached.held, reached.undid, reached.undone_exactly),
+        (1, 1, 1)
+    );
+}
+
 /// What the folders property reached: its cases, the holds, those with a
-/// file in a folder made again, the exact plain undos, and the restores that
-/// met an outside change.
-static FOLDERS: [std::sync::atomic::AtomicUsize; 5] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
+/// file in a folder made again, the exact plain undos, the restores that met
+/// an outside change, and the messages that named something else undone.
+static FOLDERS: [std::sync::atomic::AtomicUsize; 6] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
 proptest! {
     #![proptest_config(rules_config())]
     /// Decision 0069: a command empties a folder, removes it and makes it
@@ -3737,6 +3827,7 @@ proptest! {
             reached.made_again,
             reached.undone_exactly,
             reached.outside.changed,
+            reached.undid,
         ];
         let total: Vec<usize> = FOLDERS
             .iter()
@@ -3745,8 +3836,8 @@ proptest! {
             .collect();
         if total[0].is_multiple_of(50) || total[0] == rules_config().cases as usize {
             eprintln!(
-                "folders property: {} cases, {} holds, {} of them with a folder made again; {} plain undos gave the exact tree from before; {} restores met an outside change",
-                total[0], total[1], total[2], total[3], total[4]
+                "folders property: {} cases, {} holds, {} of them with a folder made again; {} plain undos gave the exact tree from before; {} restores met an outside change; {} messages named something else undone",
+                total[0], total[1], total[2], total[3], total[4], total[5]
             );
         }
     }

@@ -1,6 +1,7 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
 mod folders;
 mod leave;
+mod undid;
 use crate::{
     classify::{self, Decision, Skip},
     database,
@@ -29,6 +30,7 @@ use std::{
 
 use folders::Folder;
 pub use folders::{closed_folders, permissions_not_put_back};
+pub use undid::undid;
 
 type Posts = BTreeMap<String, Option<State>>;
 
@@ -617,7 +619,7 @@ pub fn start(
     // The paths that changed under a plan, each with the reason.
     let mut changed = BTreeMap::new();
     let mut replans = 0;
-    let prepared = loop {
+    let mut prepared = loop {
         if decision.rule().is_none() {
             return Ok(Outcome::Nothing);
         }
@@ -660,6 +662,9 @@ pub fn start(
         }
     };
     decision.skip(&prepared.left, &prepared.roots);
+    // The files are back. A record that can't be read again only costs the
+    // message this one sentence.
+    prepared.beyond.undid = undid(&j.home, &record).unwrap_or_default();
     Ok(Outcome::Held(prepared.beyond))
 }
 
@@ -1117,6 +1122,7 @@ fn prepare(
         beyond: Beyond {
             also,
             rest,
+            undid: BTreeSet::new(),
             left: String::new(),
         },
         left: left.names,

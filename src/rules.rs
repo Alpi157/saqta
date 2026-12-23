@@ -634,6 +634,8 @@ pub struct Beyond {
     /// state before the command: put back, or removed when the command made
     /// them (decision 0065).
     pub rest: BTreeSet<String>,
+    /// What else the hold reversed to put its files back (decision 0069).
+    pub undid: BTreeSet<PathBuf>,
     /// What stays as the command left it, in sentences that start with a
     /// space. See `left_as_it_is`.
     pub left: String,
@@ -650,6 +652,7 @@ impl Rule {
         beyond: &Beyond,
     ) -> String {
         let count = names.len();
+        let undid = listed(&beyond.undid, project);
         let files = if count == 1 { "file" } else { "files" };
         let title = if mixed {
             format!("Restored {count} {files} that this command discarded:")
@@ -717,12 +720,18 @@ impl Rule {
             Self::R6 => "\n  Ask the user before changing files in these folders.",
         };
         // R1 stops the command, so only the other rules let it run to the end.
-        let ran = match self {
+        let ran: &str = match self {
             Self::R1 if count == 0 => &format!(
                 "\n  The command stopped partway. Anything it changed stays changed until the user runs saqta undo {id}."
             ),
+            Self::R1 if !undid.is_empty() => &format!(
+                "\n  The command stopped partway. Saqta put back these files. To do that, it also undid the command's changes to: {undid}. Anything else it changed stays changed until the user runs saqta undo {id}."
+            ),
             Self::R1 => &format!(
                 "\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo {id}."
+            ),
+            _ if !undid.is_empty() => &format!(
+                "\n  The command ran to the end. Saqta then put back these files. To do that, it also undid the command's changes to: {undid}. The command's other changes stay."
             ),
             _ => {
                 "\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay."
