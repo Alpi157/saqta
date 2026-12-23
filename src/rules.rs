@@ -738,9 +738,16 @@ impl Rule {
             }
         };
         let also = also_put_back(&beyond.also, project);
+        // Beside the sentence about what else was undone, the other names
+        // get no line of their own: the message stays at five lines.
+        let (also_here, also) = if undid.is_empty() || also.is_empty() {
+            (String::new(), also)
+        } else {
+            (format!(" {}.", also.trim()), String::new())
+        };
         let left = &beyond.left;
         format!(
-            "[saqta {id}] {title}{listed}{advice}{ran}{left}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
+            "[saqta {id}] {title}{listed}{advice}{ran}{also_here}{left}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
 }

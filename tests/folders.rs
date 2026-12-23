@@ -907,6 +907,28 @@ fn a_long_list_of_undone_changes_is_cut_in_the_message_only() {
     assert_tree(&before, &p);
 }
 
+/// The other names of a held file and a gap in the record have lines of their
+/// own otherwise. Beside the longer sentence they share its line.
+#[test]
+fn the_longer_message_stays_at_five_lines() {
+    let (s, p) = fixture("folders-says-lines");
+    if !python(&s) {
+        note("SKIP: python3 unavailable");
+        return;
+    }
+    notes(&p, "data", 5);
+    fs::hard_link(p.join("data/n1.md"), p.join("keep.md")).unwrap();
+    fs::write(p.join("large"), [b'x'; 1000]).unwrap();
+    // Too large for a copy, so Saqta keeps no old version of it.
+    let code = "rm -rf data && echo agent > keep.md && echo file > data \
+                && python3 -c 'open(\"large\", \"r+b\").write(b\"y\")'";
+    let o = agent(&s, &p, code, &[("SAQTA_MAX_COPY", OsStr::new("100"))]);
+    held(&o);
+    let ran = "these files. To do that, it also undid the command's changes to: data. The command's other changes stay. Also put back, as other names of the same files: keep.md. Some effects could not be protected. See: saqta show 1.";
+    assert_eq!(err(&o), five_notes("data", ran));
+    assert_eq!(show_undid(&s, &p), ["data"]);
+}
+
 /// Nothing but the held files changed back: the message is the one it was
 /// before decision 0069, word for word.
 #[test]
