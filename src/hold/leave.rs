@@ -4,53 +4,34 @@
 use super::*;
 use crate::{journal::PostStates, restore::kept};
 
-/// What a restore can't put back safely among the effects it selected.
-#[derive(Default)]
-pub(super) struct Found {
-    /// The paths, each with the reason.
-    pub(super) roots: BTreeMap<String, Skip>,
-    /// The command removed a folder, and one is there again. Nothing needs
-    /// to be done for it, and it is no reason to leave out what was in it.
-    pub(super) made_again: BTreeSet<u64>,
-}
-
 /// Compare what the selected `effects` need with the disk: the state the
-/// command left at each name, and each kept version.
+/// command left at each name, and each kept version. Returns the paths that
+/// a restore can't put back safely, each with the reason.
 pub(super) fn troubles(
     record: &Record,
     quarantine: &Path,
     effects: &BTreeSet<u64>,
     posts: &Posts,
     observed: &PostStates,
-) -> Result<Found> {
-    let mut found = Found::default();
-    let selected = || record.effects.iter().filter(|e| effects.contains(&e.seq));
+) -> Result<BTreeMap<String, Skip>> {
+    let mut found = BTreeMap::new();
     for (name, state) in posts {
         if observed.unknown.contains_key(name) {
             // What the command left here is unknown, so the hold can't tell
             // the command's result from a later change (decision 0050).
-            found.roots.insert(name.clone(), Skip::Unknown);
+            found.insert(name.clone(), Skip::Unknown);
         } else if let Some(left) = observed.known.get(name)
             && left != state
         {
-            let naming: Vec<&Effect> = selected()
-                .filter(|e| e.path == *name || e.path2 == *name)
-                .collect();
-            let again = left.is_none()
-                && state.as_ref().is_some_and(State::directory)
-                && naming.iter().all(|e| e.op == "rmdir");
-            if again {
-                found.made_again.extend(naming.iter().map(|e| e.seq));
-            } else {
-                found.roots.insert(name.clone(), Skip::Changed);
-            }
+            found.insert(name.clone(), Skip::Changed);
         }
     }
-    for e in selected().filter(|e| !e.quarantine.is_empty() && e.op != "expired") {
+    let selected = record.effects.iter().filter(|e| effects.contains(&e.seq));
+    for e in selected.filter(|e| !e.quarantine.is_empty() && e.op != "expired") {
         match kept::now(quarantine, e, &record.effects)? {
             kept::Kept::Same | kept::Kept::Live => {}
             other => {
-                found.roots.entry(e.path.clone()).or_insert(unfit(other));
+                found.entry(e.path.clone()).or_insert(unfit(other));
             }
         }
     }
@@ -228,38 +209,6 @@ pub(super) fn tied(
         names,
         roots,
     })
-}
-
-/// The folders that the command removed, that are there again, and that
-/// have a path in them which stays as it is. Nothing needs to be done for
-/// such a folder, so its effect is no part of the hold. The hold then
-/// neither copies the folder as the agent's version nor looks at what else
-/// is in it.
-pub(super) fn folders_in_place(
-    record: &Record,
-    effects: &BTreeSet<u64>,
-    posts: &Posts,
-    left: &BTreeMap<PathBuf, Skip>,
-) -> Result<BTreeSet<u64>> {
-    let selected = || record.effects.iter().filter(|e| effects.contains(&e.seq));
-    let mut in_place = BTreeSet::new();
-    for e in selected().filter(|e| e.op == "rmdir") {
-        let there = posts
-            .get(&e.path)
-            .is_some_and(|state| state.as_ref().is_some_and(State::directory));
-        let folder = journal::path(&e.path)?;
-        let holds_one = left
-            .range::<PathBuf, _>(&folder..)
-            .find(|(name, _)| **name != folder)
-            .is_some_and(|(name, _)| name.starts_with(&folder));
-        let only_removed = selected()
-            .filter(|other| other.path == e.path || other.path2 == e.path)
-            .all(|other| other.op == "rmdir");
-        if there && holds_one && only_removed {
-            in_place.insert(e.seq);
-        }
-    }
-    Ok(in_place)
 }
 
 /// The files that putting back the database `base` would write into,

@@ -89,6 +89,8 @@ impl Sandbox {
             "SAQTA_TEST_SNAPSHOT_FAIL",
             "SAQTA_TEST_EFFECT_WRITE_FAIL",
             "SAQTA_TEST_FAIL_RESTORE_AFTER",
+            "SAQTA_TEST_ABORT_FOLDERS",
+            "SAQTA_TEST_FOREIGN_FOLDER",
             "SAQTA_TEST_HOLD_RACE",
             "SAQTA_TEST_HOLD_PAUSE",
             "SAQTA_TEST_OUTSIDE_CHANGE",

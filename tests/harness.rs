@@ -1090,6 +1090,10 @@ enum Step {
     UndoRelease(u8),
     Dismiss(u8),
     UndoForce(u8),
+    /// An agent command, and plain `saqta undo N` right after its hold.
+    AgentThenUndo(Vec<Op>),
+    /// The person closes this folder to everyone else (mode 700).
+    Private(u8),
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1201,6 +1205,53 @@ fn outside_step() -> impl Strategy<Value = Step> {
         1 => any::<u8>().prop_map(Step::UndoForce),
     ]
 }
+/// Commands that empty a folder, remove it and make it again, with other
+/// changes after that, and what a person does in between (decision 0069).
+/// Its own strategy, so the cases that the others make from a seed stay as
+/// they were.
+fn folder_step() -> impl Strategy<Value = Step> {
+    let command = || {
+        let again = |folder: u8| {
+            vec![
+                op(9, 6 + 2 * folder, 0),
+                op(9, 7 + 2 * folder, 0),
+                op(10, folder, 0),
+                op(11, folder, 0),
+            ]
+        };
+        (
+            // The rules name a file of the first three folders on its own.
+            prop_oneof![2 => 0u8..3, 1 => 3u8..6],
+            // The second time, with a file in between or without one.
+            proptest::option::weighted(0.3, any::<bool>()),
+            proptest::option::weighted(0.4, 0u8..6),
+            proptest::collection::vec(rules_operation(), 0..=6),
+        )
+            .prop_map(move |(folder, twice, other, more)| {
+                let mut ops = again(folder);
+                if let Some(file) = twice {
+                    if file {
+                        ops.push(op_with_data(0, 6 + 2 * folder, 0, b"in between"));
+                    }
+                    ops.extend(again(folder));
+                }
+                ops.extend(other.into_iter().flat_map(again));
+                ops.extend(more);
+                ops
+            })
+    };
+    prop_oneof![
+        3 => command().prop_map(Step::Agent),
+        4 => command().prop_map(Step::AgentThenUndo),
+        3 => (command(), any::<u8>(), proptest::bool::weighted(0.6))
+            .prop_map(|(ops, pick, undo)| Step::Faulty(ops, Fault::Outside(pick, undo))),
+        2 => (6u8..18, proptest::collection::vec(any::<u8>(), 0..16))
+            .prop_map(|(slot, data)| Step::Hand(slot, data)),
+        2 => any::<u8>().prop_map(Step::Release),
+        1 => any::<u8>().prop_map(Step::UndoRelease),
+        1 => any::<u8>().prop_map(Step::Dismiss),
+    ]
+}
 fn rules_config() -> Config {
     Config {
         cases: std::env::var("SAQTA_HARNESS_RULES_CASES")
@@ -1234,6 +1285,18 @@ fn snapshot(root: &Path) -> Tree {
     let mut out = Tree::new();
     walk(root, root, &mut out);
     out
+}
+/// The permission bits of each folder in the tree.
+fn folder_modes(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, u32> {
+    use std::os::unix::fs::PermissionsExt;
+    snapshot(root)
+        .into_iter()
+        .filter(|(_, entry)| *entry == Entry::Dir)
+        .map(|(name, _)| {
+            let mode = fs::metadata(root.join(&name)).unwrap().permissions().mode();
+            (name, mode & 0o7777)
+        })
+        .collect()
 }
 fn git(s: &Sandbox, root: &Path, args: &[&str]) {
     let mut c = s.command("git");
@@ -1328,6 +1391,11 @@ struct Reached {
     /// Hand edits that deleted the held path, refused or not.
     deleted: usize,
     outside: Outside,
+    /// Holds with a file in a folder that the command removed and made
+    /// again.
+    made_again: usize,
+    /// Plain undos right after a hold that gave the exact earlier tree.
+    undone_exactly: usize,
 }
 /// What the outside-change fault reached, summed over the cases.
 #[derive(Default)]
@@ -1812,9 +1880,45 @@ fn hold_names(s: &Sandbox, root: &Path, id: u64) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// The folders that command `id` removed and made again, that stood when it
+/// ended, and that hold one of the held `names`.
+fn made_again(
+    s: &Sandbox,
+    root: &Path,
+    id: u64,
+    result: &Tree,
+    names: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let o = run(s.saqta(&["show", &id.to_string(), "--json"]));
+    assert_success(&o);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let effects = v["effects"].as_array().unwrap();
+    let did = |op: &str, folder: &Path| {
+        effects
+            .iter()
+            .any(|e| e["op"] == op && root.join(folder) == Path::new(e["path"].as_str().unwrap()))
+    };
+    result
+        .iter()
+        .filter(|(folder, entry)| {
+            **entry == Entry::Dir
+                && names.iter().any(|name| name.starts_with(folder))
+                && did("rmdir", folder)
+                && did("create", folder)
+        })
+        .map(|(folder, _)| folder.clone())
+        .collect()
+}
+
 /// Returns how many agent commands ran, how many of them were held, and
 /// which faulted outcomes the case reached.
 fn check_holds(steps: Vec<Step>) -> Reached {
+    run_holds(steps, false)
+}
+
+/// `check_holds`. With `folders` also the checks of decision 0069, on the
+/// folders around the held files.
+fn run_holds(steps: Vec<Step>, folders: bool) -> Reached {
     let (mut s, root) = capture_fixture("harness-rules");
     s.env.remove(std::ffi::OsStr::new("SAQTA_RULES"));
     let config =
@@ -1844,8 +1948,10 @@ fn check_holds(steps: Vec<Step>) -> Reached {
         let note = |what: &str| {
             let _ = fs::write(s.dir.join("last-step.txt"), format!("step {i}: {what}"));
         };
+        let undo_at_once = matches!(step, Step::AgentThenUndo(_));
         let (step, fault) = match step {
             Step::Faulty(ops, fault) => (Step::Agent(ops), Some(fault)),
+            Step::AgentThenUndo(ops) => (Step::Agent(ops), None),
             step => (step, None),
         };
         match step {
@@ -1853,9 +1959,11 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                 note("agent");
                 commands += 1;
                 let before = snapshot(&root);
+                let modes = folder_modes(&root);
                 ledger.snapshots.push(before.clone());
                 let result = shadow_result(&s, &root, &ops);
                 let plain = !ops.iter().any(|op| matches!(op.kind, 7 | 8 | 12));
+                let moves_or_links = ops.iter().any(|op| matches!(op.kind, 7 | 8 | 12 | 13));
                 let batch = serde_json::to_vec(&Batch {
                     processes: vec![ops],
                 })
@@ -1995,6 +2103,41 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                             at(&before, &names),
                             "check 1: held paths {names:?} of command {id}"
                         );
+                        if folders {
+                            reached.made_again +=
+                                usize::from(!made_again(&s, &root, id, &result, &names).is_empty());
+                        }
+                        if folders && !moves_or_links {
+                            // Check 8: a folder with a held file in it has
+                            // the permissions from before the command.
+                            let now = folder_modes(&root);
+                            for folder in names.iter().filter_map(|name| name.parent()) {
+                                assert_eq!(
+                                    now.get(folder).map(|mode| format!("{mode:o}")),
+                                    modes.get(folder).map(|mode| format!("{mode:o}")),
+                                    "check 8: the permissions of {folder:?} after the hold of {id}"
+                                );
+                            }
+                        }
+                        if undo_at_once {
+                            // Check 9: plain undo gives the exact tree from
+                            // before the command.
+                            ledger.snapshots.push(after.clone());
+                            let o = undo(&s, id);
+                            if o.status.success() {
+                                assert_eq!(snapshot(&root), before, "check 9: undo of {id}");
+                                assert_eq!(
+                                    folder_modes(&root),
+                                    modes,
+                                    "check 9: folder permissions after the undo of {id}"
+                                );
+                                reached.undone_exactly += 1;
+                                continue;
+                            }
+                            if !moves_or_links || !documented(&o) {
+                                step_failed(&o, "plain undo right after a hold");
+                            }
+                        }
                         if let Some(change) = &change {
                             reached.outside.held += 1;
                             // Check 6: when the hold left paths out, they
@@ -2110,7 +2253,18 @@ fn check_holds(steps: Vec<Step>) -> Reached {
                 note("hand");
                 hand_edit(&root, &ops_name(slot), &data, &mut ledger);
             }
-            Step::Faulty(..) => unreachable!("an agent step with its fault"),
+            Step::Faulty(..) | Step::AgentThenUndo(..) => {
+                unreachable!("an agent step with its fault")
+            }
+            Step::Private(slot) => {
+                note("private");
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(
+                    root.join(ops_name(slot % 6)),
+                    fs::Permissions::from_mode(0o700),
+                )
+                .unwrap();
+            }
             Step::Release(pick) => {
                 let Some(hold) = pick_hold(&mut holds, pick, true) else {
                     continue;
@@ -3526,6 +3680,76 @@ fn a_hold_leaves_out_a_file_whose_moved_folder_stays() {
         vec![op(9, 10, 0), op(8, 0, 1), op(9, 7, 0), op(9, 11, 0)],
         Fault::Outside(48, false),
     )]);
+}
+
+/// Found by the outside-change property on main (seed 5357779709832036122,
+/// 2,000 rules cases): the command empties d3, removes it and makes it
+/// again, and another program then saves d3/f0. The hold left d3/f1 out too,
+/// because it wanted to swap the whole folder (decision 0069).
+#[test]
+fn a_hold_puts_the_other_files_into_a_folder_that_was_made_again() {
+    let reached = run_holds(
+        vec![Step::Faulty(
+            vec![
+                op(9, 12, 0),
+                op(9, 13, 0),
+                op(10, 3, 0),
+                op(11, 3, 0),
+                op(9, 14, 0),
+            ],
+            Fault::Outside(6, false),
+        )],
+        true,
+    );
+    assert_eq!(
+        (
+            reached.made_again,
+            reached.outside.left_out,
+            reached.outside.tied
+        ),
+        (1, 1, 0),
+        "one hold in a folder made again, with only the newer path left out"
+    );
+}
+
+/// What the folders property reached: its cases, the holds, those with a
+/// file in a folder made again, the exact plain undos, and the restores that
+/// met an outside change.
+static FOLDERS: [std::sync::atomic::AtomicUsize; 5] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
+proptest! {
+    #![proptest_config(rules_config())]
+    /// Decision 0069: a command empties a folder, removes it and makes it
+    /// again. The hold puts its files into the folder that stands there, with
+    /// the folder's old permissions, and a plain undo gives the exact tree
+    /// from before the command. Checks 1 to 7 apply too.
+    #[test]
+    fn holds_leave_a_folder_that_was_made_again_in_place(
+        private in proptest::collection::btree_set(0u8..6, 0..=3),
+        steps in proptest::collection::vec(folder_step(), 1..=6)
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let steps = private.into_iter().map(Step::Private).chain(steps).collect();
+        let reached = run_holds(steps, true);
+        let counts = [
+            1,
+            reached.held,
+            reached.made_again,
+            reached.undone_exactly,
+            reached.outside.changed,
+        ];
+        let total: Vec<usize> = FOLDERS
+            .iter()
+            .zip(counts)
+            .map(|(sum, count)| sum.fetch_add(count, Relaxed) + count)
+            .collect();
+        if total[0].is_multiple_of(50) || total[0] == rules_config().cases as usize {
+            eprintln!(
+                "folders property: {} cases, {} holds, {} of them with a folder made again; {} plain undos gave the exact tree from before; {} restores met an outside change",
+                total[0], total[1], total[2], total[3], total[4]
+            );
+        }
+    }
 }
 
 /// What the outside-change property reached, summed over its cases, in the

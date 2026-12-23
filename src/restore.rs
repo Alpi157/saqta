@@ -1,6 +1,7 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
 mod checkpoints;
 pub mod dependencies;
+pub mod folders;
 pub(crate) mod kept;
 mod relocate;
 mod steps;
@@ -11,6 +12,7 @@ use crate::{
     paths, sys,
 };
 use anyhow::{Context, Result, bail};
+use folders::Folders;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
@@ -153,6 +155,9 @@ struct Undo {
     began: Rc<Cell<bool>>,
     /// An automatic restore (a hold): it prints nothing.
     automatic: bool,
+    /// Folders that stand and get files back, with the permission bits that
+    /// they end with (decision 0069).
+    folders: Folders,
     /// The unit start already compared with the disk, or just planned from
     /// it (decision 0052).
     checked: Option<usize>,
@@ -504,8 +509,12 @@ impl Undo {
                 making = true;
             }
             let now = journal::now();
+            let name = journal::display(&a);
+            if let Some(bits) = self.folders.get(&name) {
+                mode = libc::S_IFDIR | folders::working(*bits);
+            }
             self.recovery.pending.push(Action::Directory {
-                path: journal::display(&a),
+                path: name,
                 before: State {
                     mode,
                     dev: 0,
@@ -1132,10 +1141,17 @@ impl Undo {
             );
         }
         for p in parents {
-            if let Ok(st) = self.state(&p)
-                && st.as_ref().is_some_and(State::directory)
+            if let Ok(Some(mut st)) = self.state(&p)
+                && st.directory()
             {
-                observations.insert(journal::display(&p), st);
+                let name = journal::display(&p);
+                // As it is once its last permission bits are set.
+                if let Some(bits) = self.folders.get(&name)
+                    && st.mode & 0o7777 == folders::working(*bits)
+                {
+                    st.mode = libc::S_IFDIR | bits;
+                }
+                observations.insert(name, Some(st));
             }
         }
         for (name, before) in &self.recovery.alias_parents {
@@ -2056,8 +2072,11 @@ fn undo(
     }
     let folder = home.join("cmd").join(id.to_string());
     let release_from = folder.join("release-from");
+    // The hold whose folders this undo works in: the command's own, or the
+    // one that a release belongs to.
+    let mut held = id;
     if release_from.exists() {
-        let held: u64 = journal::read_json(&release_from)?;
+        held = journal::read_json(&release_from)?;
         if !crate::hold::directory(&home, held)
             .join("released")
             .exists()
@@ -2109,6 +2128,7 @@ fn undo(
         .into_keys()
         .filter(|name| !posts.contains_key(name))
         .collect();
+    let folders = crate::hold::closed_folders(&home, held)?;
     let backup_path = home
         .join("q/main")
         .join(format!("undo-{id}-{}", r.meta.start_ns));
@@ -2128,6 +2148,7 @@ fn undo(
             resume,
             automatic: false,
             seal: None,
+            folders,
         },
     );
     *refusable &= !began;
@@ -2149,6 +2170,9 @@ pub struct Apply<'a> {
     pub resume: bool,
     pub automatic: bool,
     pub seal: Option<&'a Path>,
+    /// Folders that stand and get files back, with the permission bits that
+    /// they end with (decision 0069).
+    pub folders: Folders,
 }
 
 pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
@@ -2158,7 +2182,22 @@ pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
 /// `apply`, and whether any action began: false means no file changed.
 pub fn apply_tracked(r: journal::Record, options: Apply<'_>) -> (Result<i32>, bool) {
     let began = Rc::new(Cell::new(false));
-    let result = apply_inner(r, options, Rc::clone(&began));
+    if options.dry_run {
+        return (apply_inner(r, options, began), false);
+    }
+    let folders = options.folders.clone();
+    let opened = match folders::open(&folders) {
+        Ok(opened) => opened,
+        Err(e) => return (Err(e.into()), false),
+    };
+    let result = apply_inner(r, options, Rc::clone(&began)).and_then(|status| {
+        // Again, for a resume that found everything else done.
+        folders::close(&folders)?;
+        Ok(status)
+    });
+    if result.is_err() && !began.get() {
+        opened.put_back();
+    }
     (result, began.get())
 }
 
@@ -2176,6 +2215,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         resume,
         automatic,
         seal,
+        folders,
     } = options;
     let id = r.meta.id;
     let started = Instant::now();
@@ -2660,6 +2700,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             .flat_map(|e| [e.path.clone(), e.path2.clone()])
             .filter(|s| !s.is_empty())
             .collect(),
+        folders,
         checked: None,
         output,
         lost_prefixes: BTreeSet::new(),
@@ -2738,6 +2779,8 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         if let Some(path) = seal {
             crate::hold::seal_posts(undo.root.as_raw_fd(), &r.effects, path)?;
         }
+        // Last of all, and before anything says that the restore is done.
+        folders::close(&undo.folders)?;
         #[cfg(debug_assertions)]
         if !automatic
             && std::env::var_os("SAQTA_TEST_ABORT_UNDO_FINALIZE").is_some_and(|s| s == "1")
