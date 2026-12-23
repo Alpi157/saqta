@@ -246,6 +246,42 @@ changes while the files go back is left out the same way, if Saqta has done
 nothing for it yet and nothing that belongs to it is back already. Otherwise
 the restore stops partway, and `saqta undo ID --resume` finishes it.
 
+## Folders that a command makes again
+
+A command can remove a folder and make it again, as
+`rm -rf data && mkdir data && echo new > data/readme` does. The new folder
+stays where it is, and Saqta puts the held files into it.
+
+- **Everything else in the folder stays:** what the command wrote there, such
+  as `data/readme`, and what another program wrote there. If the command wrote
+  a new version of a held file, your version is at the name, and the command's
+  is kept for `saqta release`.
+- **The folder gets its old permissions back,** the ones it had when the
+  command removed it. A folder that only you could open is never more open
+  while your files are in it. If the folder belongs to another user, Saqta
+  can't change its permissions. The files go back anyway, and `saqta show ID`
+  names the folder.
+- **`saqta undo ID`** gives the state from before the command.
+  **`saqta release ID`** takes away what the hold put into the folder. The
+  folder stays, with the permissions it had before the command.
+
+The same goes for a folder that the command only removed and that another
+program made again before Saqta put the files back.
+
+Sometimes something else stands where the folder was: another folder that the
+command moved there, or a file. Then Saqta has to undo that too, and the
+message says what. This is `rm -rf src && mv src.new src`:
+
+```text
+[saqta 3] Restored 5 untracked user files that this command discarded:
+  src/n1.md, src/n2.md, src/n3.md (+2 more)
+  Move the files aside or ask the user before discarding them.
+  The command ran to the end. Saqta then put back these files. To do that, it also undid the command's changes to: src, src.new. The command's other changes stay.
+  If the user really wants them discarded, they can run saqta release 3 in a separate terminal, not inside this agent session.
+```
+
+The message names up to three such paths. `saqta show ID` lists all of them.
+
 ## Files that a command moves
 
 If a command moves a file, or a folder above it, the rules and cleanup still go

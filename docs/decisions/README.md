@@ -68,6 +68,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0066](0066-one-changed-path-does-not-stop-a-restore.md) One changed path does not stop a restore
 - [0067](0067-one-bad-kept-version-costs-one-entry.md) One bad kept version costs one entry
 - [0068](0068-a-path-that-changes-during-a-restore.md) A path that changes during a restore is left out
+- [0069](0069-a-folder-made-again-stays.md) A folder made again stays where it is
 
 ## Claude Code
 

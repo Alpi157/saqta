@@ -122,6 +122,27 @@ only the files Saqta put back; it doesn't run the rest of the command.
 - **Files that tools rebuild**, such as caches, and `node_modules` and build
   output that git doesn't track.
 
+## When the command made the folder again
+
+A command may delete a folder and make a new one with the same name. Saqta puts
+your files into the new folder and gives it its old permissions. What the
+command wrote there stays.
+
+Sometimes the command put something else in the folder's place. After
+`rm -rf src && mv src.new src`, Saqta has to move the new folder back to
+`src.new` before the old `src` can return. The message then says what else
+Saqta undid:
+
+```text
+[saqta 3] Restored 5 untracked user files that this command discarded:
+  src/n1.md, src/n2.md, src/n3.md (+2 more)
+  Move the files aside or ask the user before discarding them.
+  The command ran to the end. Saqta then put back these files. To do that, it also undid the command's changes to: src, src.new. The command's other changes stay.
+  If the user really wants them discarded, they can run saqta release 3 in a separate terminal, not inside this agent session.
+```
+
+See [the rules](../reference/rules.md#folders-that-a-command-makes-again).
+
 ## When one file changed in the meantime
 
 A program of yours may have written a new file where the command deleted one,
@@ -156,5 +177,6 @@ dismiss it or undo the command, the command ages out like any other, after
 
 ## Background
 
-Why holds work this way: [decision 0031](../decisions/0031-closing-a-hold.md)
-and [decision 0048](../decisions/0048-a-hold-puts-back-the-held-file.md).
+Why holds work this way: [decision 0031](../decisions/0031-closing-a-hold.md),
+[decision 0048](../decisions/0048-a-hold-puts-back-the-held-file.md) and
+[decision 0069](../decisions/0069-a-folder-made-again-stays.md).

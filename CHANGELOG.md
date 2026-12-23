@@ -3,6 +3,19 @@
 Notable changes to Saqta. Versions follow [Semantic Versioning](https://semver.org);
 alpha releases may change behavior between versions.
 
+## Unreleased
+
+- When a command deletes a folder and makes it again, as
+  `rm -rf data && mkdir data` does, Saqta puts your files into the new folder.
+  What the command or another program wrote there stays. Before, Saqta put the
+  old folder in its place, so the command's new files went away, and plain
+  `saqta undo` refused. When another program had written into the new folder,
+  nothing came back.
+- The folder gets its old permissions back, also when the command made it
+  read-only. That used to stop the restore partway.
+- When Saqta has to undo more of a command than the files it puts back, the
+  message says what. `saqta show` lists everything.
+
 ## 0.1.0-alpha.3 (2026-12-23)
 
 - Git can update the agent settings a team commits, such as
