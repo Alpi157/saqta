@@ -8,6 +8,8 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Output,
+    thread,
+    time::{Duration, Instant},
 };
 
 const FILE: &str = ".saqta.toml";
@@ -58,16 +60,65 @@ fn fixture(name: &str) -> (Sandbox, PathBuf) {
     repository(&s, &p);
     (s, p)
 }
+/// The log, newest command first.
+fn log(s: &Sandbox) -> Vec<serde_json::Value> {
+    let o = run(s.saqta(&["log", "--json"]));
+    assert_success(&o);
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+/// A process that a command left running is recorded as a command of its
+/// own, on top of the one that left it.
+fn left_running(entry: &serde_json::Value) -> bool {
+    let command = entry["command"].as_str().unwrap();
+    command.starts_with("background of command ")
+}
+/// The command that the test ran last. The newest id in the log can be the
+/// record of a process that it left running.
+#[track_caller]
+fn ran(s: &Sandbox) -> u64 {
+    let log = log(s);
+    let own = log.iter().find(|entry| !left_running(entry));
+    own.unwrap()["id"].as_u64().unwrap()
+}
+/// The command that Saqta's message names.
+#[track_caller]
+fn named(o: &Output) -> u64 {
+    let id = |line: &str| {
+        line.strip_prefix("[saqta ")?
+            .split_once(']')?
+            .0
+            .parse()
+            .ok()
+    };
+    let named = err(o).lines().find_map(id);
+    named.unwrap_or_else(|| panic!("no message names a command: {}", err(o)))
+}
 #[track_caller]
 fn held(s: &Sandbox, o: &Output, rule: &str) {
     assert_eq!(o.status.code(), Some(77), "{}", err(o));
-    assert_eq!(shown(s, last_id(s))["hold_rule"], rule, "{}", err(o));
+    assert_eq!(named(o), ran(s), "{}", err(o));
+    assert_eq!(shown(s, named(o))["hold_rule"], rule, "{}", err(o));
     assert!(err(o).lines().count() <= 5, "{}", err(o));
 }
 #[track_caller]
 fn passes(s: &Sandbox, o: &Output) {
     assert_success(o);
-    assert_eq!(shown(s, last_id(s))["held"], false, "{}", err(o));
+    assert_eq!(shown(s, ran(s))["held"], false, "{}", err(o));
+}
+/// A repository with a git of its own in `node_modules/.bin`, first on the
+/// path, and a narrower project in `sub` that would leave it outside.
+fn own_git(name: &str) -> (Sandbox, PathBuf) {
+    let (mut s, p) = fixture(name);
+    let bin = p.join("node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy("/usr/bin/git", bin.join("git")).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let old = s.env[OsStr::new("PATH")].clone();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old)));
+    s.env.insert("PATH".into(), path.unwrap());
+    write(&p, "sub/.saqta.toml", "");
+    write(&p, "sub/new.ts", "new\n");
+    (s, p)
 }
 
 #[test]
@@ -152,17 +203,37 @@ fn a_settings_file_does_not_narrow_the_project() {
 /// `sub` would leave it outside.
 #[test]
 fn a_settings_file_does_not_let_the_projects_own_git_through() {
-    let (mut s, p) = fixture("settings-git");
-    let bin = p.join("node_modules/.bin");
-    fs::create_dir_all(&bin).unwrap();
-    fs::copy("/usr/bin/git", bin.join("git")).unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let old = s.env[OsStr::new("PATH")].clone();
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old)));
-    s.env.insert("PATH".into(), path.unwrap());
-    write(&p, "sub/.saqta.toml", "");
-    write(&p, "sub/new.ts", "new\n");
+    let (s, p) = own_git("settings-git");
     let o = script(&s, &p.join("sub"), "git add new.ts && git commit -qm agent");
+    held(&s, &o, "R5");
+}
+
+/// The same, with a process that is still running when the command ends,
+/// as the maintenance of a newer git is. Its record is then the newest in
+/// the log, and the hold is the one of the command itself.
+#[test]
+fn a_process_left_running_does_not_hide_the_hold_of_its_command() {
+    let (mut s, p) = own_git("settings-git-left-running");
+    let stop = home(&s).join("stop");
+    s.env.insert("STOP".into(), stop.clone().into());
+    // It waits for the test, and ends by itself after ten seconds.
+    let waits =
+        "(n=0; while [ ! -e \"$STOP\" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done)";
+    let o = script(
+        &s,
+        &p.join("sub"),
+        &format!("{waits} </dev/null >/dev/null 2>&1 & git add new.ts && git commit -qm agent"),
+    );
+    let top = |s: &Sandbox| log(s).swap_remove(0);
+    assert!(left_running(&top(&s)), "{}", top(&s));
+    assert_eq!(top(&s)["status"], "running", "{}", top(&s));
+    // The process ends now, so the test leaves nothing running.
+    fs::write(&stop, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while top(&s)["status"] == "running" && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_ne!(top(&s)["status"], "running", "{}", top(&s));
     held(&s, &o, "R5");
 }
 
