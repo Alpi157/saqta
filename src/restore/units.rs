@@ -90,8 +90,6 @@ impl Recovery {
         let old = self.alias_parents.insert(name.clone(), state);
         self.book(Book::Parent(name, old));
     }
-    /// Drop the units that start at or after `cursor`, and undo what
-    /// planning them changed, newest change first.
     /// Give up the plan of an effect that never started: a hold took the
     /// effect out of its plan (decision 0068).
     pub(super) fn give_up_unstarted(&mut self) {
@@ -102,6 +100,8 @@ impl Recovery {
         self.before = None;
         self.noted = false;
     }
+    /// Drop the units that start at or after `cursor`, and undo what
+    /// planning them changed, newest change first.
     pub(super) fn revert_units(&mut self, cursor: usize) {
         fn put<T>(map: &mut BTreeMap<String, T>, name: String, old: Option<T>) {
             match old {
