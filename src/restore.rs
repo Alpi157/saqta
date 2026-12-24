@@ -2065,12 +2065,13 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         0,
     )?;
     let mut changed_preimages = BTreeSet::new();
+    let mut versions = kept::Versions::new(&qpath, &r.effects);
     for e in r.effects.iter().filter(|_| !resuming) {
         if r.outcomes.get(&e.seq) == Some(&false) {
             continue;
         }
         if !e.quarantine.is_empty() && e.op != "expired" {
-            match kept::now(&qpath, e, &r.effects)? {
+            match versions.now(e)? {
                 kept::Kept::Same => {}
                 // The file has no name outside the store, so only a program
                 // that has it open wrote to it. It goes back as it is now

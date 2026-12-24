@@ -27,8 +27,9 @@ pub(super) fn troubles(
         }
     }
     let selected = record.effects.iter().filter(|e| effects.contains(&e.seq));
+    let mut versions = kept::Versions::new(quarantine, &record.effects);
     for e in selected.filter(|e| !e.quarantine.is_empty() && e.op != "expired") {
-        match kept::now(quarantine, e, &record.effects)? {
+        match versions.now(e)? {
             kept::Kept::Same | kept::Kept::Live => {}
             other => {
                 found.entry(e.path.clone()).or_insert(unfit(other));

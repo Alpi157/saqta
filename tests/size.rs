@@ -6,6 +6,7 @@ use common::*;
 use std::{
     ffi::OsStr,
     fs,
+    io::Write,
     path::PathBuf,
     process::{Command, Output},
     sync::Mutex,
@@ -190,6 +191,26 @@ fn grown_files_that_another_program_replaces() {
             let new = path.with_extension("new");
             fs::write(&new, "by a person\n").unwrap();
             fs::rename(new, path).unwrap();
+        }
+        [p.undo(&["1", "--force"])]
+    });
+}
+
+#[test]
+fn deleted_files_that_changed_under_another_name() {
+    grows_in_proportion("size-kept-names", 300, ["undo"], |p| {
+        p.committed();
+        let outside = p.p.parent().unwrap().join("outside");
+        for (i, path) in p.files("t").enumerate() {
+            let link = outside.join(format!("d{}/f{i}", i / 100));
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            fs::hard_link(path, link).unwrap();
+        }
+        p.exec("sh", "rm -rf t");
+        for i in 0..p.n {
+            let link = outside.join(format!("d{}/f{i}", i / 100));
+            let mut file = fs::OpenOptions::new().append(true).open(link).unwrap();
+            file.write_all(b"through the other name\n").unwrap();
         }
         [p.undo(&["1", "--force"])]
     });
