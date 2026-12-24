@@ -146,6 +146,7 @@ const REWRITE: &str = "for p in names:
     with open('t/' + p, 'w') as f: f.write('rewritten\\n')";
 const APPEND: &str = "for p in names:
     with open('t/' + p, 'a') as f: f.write('more\\n')";
+const MOVE: &str = "for p in names: os.rename('t/' + p, 'other/' + p)";
 
 #[test]
 fn a_new_file_written_as_a_temp_file_and_renamed() {
@@ -193,6 +194,29 @@ fn grown_files_that_another_program_replaces() {
             fs::rename(new, path).unwrap();
         }
         [p.undo(&["1", "--force"])]
+    });
+}
+
+#[test]
+fn files_moved_to_another_folder() {
+    grows_in_proportion("size-move", 500, ["command", "undo"], |p| {
+        p.committed();
+        p.folders("other");
+        let command = p.python(MOVE);
+        [command, p.undo(&["1"])]
+    });
+}
+
+/// The second command's undo follows the moves that the first undo made.
+#[test]
+fn a_second_undo_after_the_first_moved_the_files() {
+    grows_in_proportion("size-second", 60, ["undo"], |p| {
+        p.committed();
+        p.folders("other");
+        p.python(MOVE);
+        p.python("for p in names:\n    with open('other/' + p, 'a') as f: f.write('more\\n')");
+        p.undo(&["1", "--force"]);
+        [p.undo(&["2", "--force"])]
     });
 }
 
