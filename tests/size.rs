@@ -150,17 +150,19 @@ const MOVE: &str = "for p in names: os.rename('t/' + p, 'other/' + p)";
 
 #[test]
 fn a_new_file_written_as_a_temp_file_and_renamed() {
-    grows_in_proportion("size-rename", 500, ["command"], |p| {
+    grows_in_proportion("size-rename", 500, ["command", "undo"], |p| {
         p.folders("t");
-        [p.python(RENAME)]
+        let command = p.python(RENAME);
+        [command, p.undo(&["1"])]
     });
 }
 
 #[test]
 fn tracked_files_that_sed_edits() {
-    grows_in_proportion("size-sed", 500, ["command"], |p| {
+    grows_in_proportion("size-sed", 500, ["command", "undo"], |p| {
         p.committed();
-        [p.exec("sh", SED)]
+        let command = p.exec("sh", SED);
+        [command, p.undo(&["1"])]
     });
 }
 
@@ -254,10 +256,78 @@ fn deleted_files_that_changed_under_another_name() {
 
 #[test]
 fn links_that_are_all_renamed() {
-    grows_in_proportion("size-link-rename", 500, ["command"], |p| {
+    grows_in_proportion("size-link-rename", 500, ["command", "undo"], |p| {
         p.committed();
-        [p.python(
+        let command = p.python(
             "os.system('cp -rl t u')\nfor p in names: os.rename('u/' + p, 'u/' + p + '.moved')",
-        )]
+        );
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn files_that_grow_through_their_links() {
+    grows_in_proportion("size-link-append", 100, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(
+            "os.system('cp -rl t u')\nfor p in names:\n    with open('u/' + p, 'a') as f: f.write('more\\n')",
+        );
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn a_folder_deleted_and_copied_again() {
+    grows_in_proportion("size-recopy", 500, ["command", "undo"], |p| {
+        p.write("copy", "committed");
+        p.committed();
+        let command = p.exec("sh", "rm -rf t && cp -r copy t");
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn new_files() {
+    grows_in_proportion("size-create", 500, ["command", "undo"], |p| {
+        p.folders("t");
+        let command = p.python(REWRITE);
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn half_deleted_and_half_rewritten() {
+    grows_in_proportion("size-mixed", 300, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(
+            "for i, p in enumerate(names):
+    if i % 2: os.unlink('t/' + p)
+    else:
+        with open('t/' + p, 'w') as f: f.write('rewritten\\n')",
+        );
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn edits_that_git_stashes() {
+    grows_in_proportion("size-stash", 200, ["command", "undo"], |p| {
+        p.committed();
+        p.write("t", "edited");
+        let command = p.exec("sh", "git stash -q");
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn a_switch_to_another_branch() {
+    grows_in_proportion("size-switch", 500, ["command", "undo"], |p| {
+        p.committed();
+        p.git(&["checkout", "-q", "-b", "other"]);
+        p.write("t", "other");
+        p.commit();
+        p.git(&["checkout", "-q", "-"]);
+        let command = p.exec("sh", "git switch -q other");
+        [command, p.undo(&["1"])]
     });
 }

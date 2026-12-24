@@ -415,6 +415,13 @@ impl<'a> Sources<'a> {
     }
 }
 
+/// The name of a prefix until it is on the disk.
+fn staging(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_owned();
+    name.push("-staging");
+    name.into()
+}
+
 impl Undo {
     /// Copy the original prefix of each file that only grew. The source is
     /// a kept copy of the same file in this command, the live file, or a
@@ -431,6 +438,8 @@ impl Undo {
     ) -> io::Result<()> {
         let (home, own) = (self.home.clone(), self.backup_path.clone());
         let sources = Sources::new(&home, &own, record);
+        let mut staged = disk::Written::new(&own)?;
+        let mut names = Vec::new();
         for e in record
             .effects
             .iter()
@@ -478,11 +487,18 @@ impl Undo {
                     continue;
                 }
             };
-            self.stage_prefix(e.seq, before, &source)?;
+            staged.add(self.stage_prefix(e.seq, before, &source)?)?;
+            names.push(target);
+        }
+        // Together, and before the undo changes anything in the project. A
+        // prefix gets its name only when it is on the disk.
+        staged.sync()?;
+        for target in names {
+            self.rename(&staging(&target), &target)?;
         }
         Ok(())
     }
-    fn stage_prefix(&self, seq: u64, before: &State, source: &Path) -> io::Result<()> {
+    fn stage_prefix(&self, seq: u64, before: &State, source: &Path) -> io::Result<File> {
         let at = self.parent(source)?;
         let mut source = File::from(sys::open_at(
             at.fd.as_raw_fd(),
@@ -490,7 +506,7 @@ impl Undo {
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             0,
         )?);
-        let staging = self.backup_path.join(format!("size-{seq}-staging"));
+        let staging = staging(&self.backup_path.join(format!("size-{seq}")));
         if staging.exists() {
             let partial = format!("size-{seq}-partial-{}", journal::now());
             self.rename(&staging, &self.backup_path.join(partial))?;
@@ -507,8 +523,7 @@ impl Undo {
             return Err(io::Error::other("short original prefix; originals kept"));
         }
         sys::metadata_fd(dst.as_raw_fd(), before.mode, before.mtime, before.mtime_ns)?;
-        dst.sync_all()?;
-        self.rename(&staging, &self.backup_path.join(format!("size-{seq}")))
+        Ok(dst)
     }
     fn prefix(&mut self, sources: &Sources<'_>, e: &Effect, before: &State) -> Prefix {
         if let Some(kept) = sources.versions.from(e.seq, before) {

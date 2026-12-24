@@ -7,7 +7,8 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Tree = BTreeMap<Vec<u8>, u64>;
@@ -103,6 +104,26 @@ fn a_kill_between_the_whole_state_and_the_empty_log() {
     }
 }
 
+#[test]
+fn a_kill_before_the_undo_is_marked_as_begun() {
+    for state in [true, false] {
+        let (s, p, before) = changed("log-begun", 40);
+        // The first whole state is there, and `undo-in-progress` is not.
+        stopped(&s, &[], &[("SAQTA_TEST_ABORT_WHOLE", "1")]);
+        let folder = PathBuf::from(&s.env[OsStr::new("SAQTA_HOME")]).join("cmd/1");
+        assert!(!folder.join("undo-in-progress").exists());
+        if !state {
+            // Killed a moment before that.
+            fs::remove_file(backup(&s).join("state.json")).unwrap();
+        }
+        // The resume is killed too, and gc can see that it began.
+        stopped(&s, &["--resume"], &[("SAQTA_TEST_ABORT_AFTER", "9")]);
+        assert!(folder.join("undo-in-progress").exists());
+        resumed(&s, &p, &before);
+        assert!(folder.join("undone").exists() && !folder.join("undo-in-progress").exists());
+    }
+}
+
 /// Write the log as alpha.3 did: a whole state on each line, no numbers.
 fn as_alpha_3(folder: &Path) {
     let mut states = undo_states(folder);
@@ -181,4 +202,123 @@ fn a_damaged_or_unknown_line_refuses_and_changes_nothing() {
     }
     fs::write(&log, &bytes).unwrap();
     resumed(&s, &p, &before);
+}
+
+const FILES: usize = 2000;
+const KILLS: usize = 20;
+
+/// 2,000 files that a command changes, half of them in place and half by a
+/// rename, and that its undo puts back.
+struct Killed {
+    s: Sandbox,
+    p: PathBuf,
+    before: Tree,
+    id: u64,
+    /// How long the last whole undo took.
+    whole: Duration,
+}
+
+impl Killed {
+    fn new(name: &str) -> Self {
+        let (s, p) = capture_fixture(name);
+        for i in 0..FILES {
+            let path = p.join(format!("t/d{}/f{i:04}", i / 100));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("before {i}\n")).unwrap();
+        }
+        let before = tree_hash(&p);
+        let mut killed = Self {
+            s,
+            p,
+            before,
+            id: 0,
+            whole: Duration::ZERO,
+        };
+        killed.change();
+        let started = Instant::now();
+        assert_success(&killed.undo(&[]));
+        killed.whole = started.elapsed();
+        assert_tree(&killed.before, &killed.p);
+        killed
+    }
+
+    fn change(&mut self) {
+        let change = "import os
+for i in range(2000):
+    path = f't/d{i // 100}/f{i:04}'
+    if i % 2:
+        open(path, 'w').write('in place\\n')
+    else:
+        open(path + '.new', 'w').write('by a rename\\n')
+        os.rename(path + '.new', path)";
+        let mut c = self.s.exec(&["--", "python3", "-c", change]);
+        c.current_dir(&self.p);
+        assert_success(&Running::spawn(c, None).output_with_timeout(Duration::from_secs(60)));
+        self.id += 1;
+    }
+
+    fn undo(&self, args: &[&str]) -> Output {
+        let mut c = self.s.saqta(&["undo", &self.id.to_string()]);
+        c.args(args);
+        Running::spawn(c, None).output_with_timeout(Duration::from_secs(60))
+    }
+
+    /// Kill an undo after `delay`. False when it was done before that.
+    fn kill_after(&self, delay: Duration) -> bool {
+        let mut c = self.s.saqta(&["undo", &self.id.to_string()]);
+        let mut child = c
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(delay);
+        // SIGKILL.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // It may be over already, or have only its exit left.
+        let folder =
+            PathBuf::from(&self.s.env[OsStr::new("SAQTA_HOME")]).join(format!("cmd/{}", self.id));
+        !folder.join("undone").exists() || folder.join("undo-in-progress").exists()
+    }
+}
+
+#[test]
+fn a_kill_at_any_moment_resumes_to_the_exact_tree() {
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    if !python(&capture_fixture("log-python").0) {
+        return;
+    }
+    // Four projects at once, each with its own store.
+    std::thread::scope(|scope| {
+        for thread in 0..4u32 {
+            scope.spawn(move || {
+                let mut undo = Killed::new(&format!("log-kill-{thread}"));
+                // Far apart for each project, and never zero.
+                let mut random = (u64::from(seed) << 8 | u64::from(thread + 1))
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    | 1;
+                let mut kills = 0;
+                while kills < KILLS / 4 {
+                    undo.change();
+                    // xorshift64
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    let part = (random % 1000) as f64 / 1000.0;
+                    let delay = undo.whole.mul_f64(part);
+                    if undo.kill_after(delay) {
+                        kills += 1;
+                        println!("project {thread}: killed {delay:?} into {:?}", undo.whole);
+                        let o = undo.undo(&["--resume"]);
+                        let said = String::from_utf8_lossy(&o.stderr);
+                        assert!(o.status.success(), "seed {seed}, {delay:?}: {said}");
+                    }
+                    assert_tree(&undo.before, &undo.p);
+                }
+            });
+        }
+    });
 }

@@ -1,6 +1,7 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
 mod checkpoints;
 pub mod dependencies;
+mod disk;
 pub mod folders;
 pub(crate) mod kept;
 mod known;
@@ -152,7 +153,17 @@ struct Undo {
     backup_fd: Rc<OwnedFd>,
     checkpoints: checkpoints::Checkpoints,
     absent: HashSet<PathBuf>,
-    log: File,
+    moved: disk::MovedLog,
+    /// Files with restored bytes that are not on the disk yet.
+    written: disk::Written,
+    /// The same files where they are now, each with its state and the kept
+    /// bytes.
+    wrote: BTreeMap<PathBuf, (State, PathBuf)>,
+    /// The notes of an automatic restore, once there is one.
+    notes: Option<File>,
+    /// For a resume: the effects from this one on are those that an earlier
+    /// run may have undone.
+    earlier_run: Option<u64>,
     recovery: Recovery,
     backup_path: PathBuf,
     qpath: PathBuf,
@@ -267,14 +278,7 @@ impl Undo {
         self.recovery.begin_unit(None);
         self.recovery.serial += 1;
         let saved = self.backup_path.join(self.recovery.serial.to_string());
-        writeln!(
-            self.log,
-            "{}\t{}\t{}",
-            self.recovery.serial,
-            journal::display(p),
-            serde_json::to_string(&st).map_err(io::Error::other)?
-        )?;
-        self.log.sync_data()?;
+        self.moved.write(self.recovery.serial, p, &st)?;
         self.push_move(p, &saved);
         let retained = if st.directory() || (st.mode & libc::S_IFMT == libc::S_IFREG && shared) {
             // Keep an inode handle for older alias repairs, and an independent
@@ -331,14 +335,7 @@ impl Undo {
             return Ok(());
         };
         self.recovery.serial += 1;
-        writeln!(
-            self.log,
-            "{}\t{}\t{}",
-            self.recovery.serial,
-            journal::display(&kept),
-            serde_json::to_string(&st).map_err(io::Error::other)?
-        )?;
-        self.log.sync_data()?;
+        self.moved.write(self.recovery.serial, &kept, &st)?;
         let copy = self.backup_path.join(self.recovery.serial.to_string());
         self.push_copy(&kept, &copy);
         Ok(())
@@ -978,14 +975,7 @@ impl Undo {
         let st = State::at(at.fd.as_raw_fd(), &at.name, &raw);
         self.recovery.serial += 1;
         let saved = self.backup_path.join(self.recovery.serial.to_string());
-        writeln!(
-            self.log,
-            "{}\t{}\t{}",
-            self.recovery.serial,
-            journal::display(p),
-            serde_json::to_string(&st).map_err(io::Error::other)?
-        )?;
-        self.log.sync_data()?;
+        self.moved.write(self.recovery.serial, p, &st)?;
         // The serial is durable before the move, so a replay never reuses it.
         self.save_state()?;
         match self.rename(p, &saved) {
@@ -1250,16 +1240,25 @@ fn reverse_names<T>(names: &mut impl Subtrees<T>, e: &Effect) -> io::Result<()> 
         return Ok(());
     }
     let dest = journal::path(&e.path2)?;
-    let to_source = names.take_below(&dest);
-    let to_dest = names.take_below(&source);
-    for (name, value) in to_source {
-        let tail = name.strip_prefix(&dest).map_err(io::Error::other)?;
-        names.put(under(&source, tail), value);
+    move_names(names, &dest, &source, e.op == "exchange")
+}
+/// `from` was moved over `to`, or exchanged with it: so were the names below.
+fn move_names<T>(
+    names: &mut impl Subtrees<T>,
+    from: &Path,
+    to: &Path,
+    exchange: bool,
+) -> io::Result<()> {
+    let moved = names.take_below(from);
+    let replaced = names.take_below(to);
+    for (name, value) in moved {
+        let tail = name.strip_prefix(from).map_err(io::Error::other)?;
+        names.put(under(to, tail), value);
     }
-    if e.op == "exchange" {
-        for (name, value) in to_dest {
-            let tail = name.strip_prefix(&source).map_err(io::Error::other)?;
-            names.put(under(&dest, tail), value);
+    if exchange {
+        for (name, value) in replaced {
+            let tail = name.strip_prefix(to).map_err(io::Error::other)?;
+            names.put(under(from, tail), value);
         }
     }
     Ok(())
@@ -1862,7 +1861,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         let mut recovery = checkpoints::load(&backup_path)?;
         // A crash while planning logged serials no checkpoint counts: never
         // reuse them.
-        recovery.serial = recovery.serial.max(units::logged_serial(&backup_path)?);
+        recovery.serial = recovery.serial.max(units::used_serial(&backup_path)?);
         // A hold took the effect whose plan is pending out of its plan,
         // because a path of it changed before the effect started (0068).
         if !recovery.pending.is_empty() && !r.effects.iter().any(|e| e.seq == recovery.effect) {
@@ -2210,9 +2209,6 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                 bail!("paths changed: cannot verify alias {name}; kept both versions");
             }
         }
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700).recursive(automatic && resume);
-        builder.create(&backup_path)?;
         let mut origins = Names::default();
         for (name, (origin, actual)) in &alias_posts {
             let path = journal::path(name)?;
@@ -2232,6 +2228,14 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                 origins.insert(path, (origin.clone(), actual.clone()));
             }
         }
+        // Nothing moves before state.json is there. A folder without it is
+        // from an undo that was killed right here: start in it.
+        let begun = backup_path.join("state.json").exists();
+        let mut builder = fs::DirBuilder::new();
+        builder
+            .mode(0o700)
+            .recursive((automatic && resume) || !begun);
+        builder.create(&backup_path)?;
         Recovery {
             origins,
             conflicts: conflicts
@@ -2245,11 +2249,14 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             ..Recovery::default()
         }
     };
-    let log = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(backup_path.join("recovery.log"))?;
+    let earlier_run = resuming.then(|| {
+        let reached = Some(recovery.effect).filter(|&seq| seq != 0);
+        reached
+            .into_iter()
+            .chain(recovery.completed_through)
+            .min()
+            .unwrap_or(u64::MAX)
+    });
     let mut undo = Undo {
         home: home.to_owned(),
         data_handles,
@@ -2271,7 +2278,11 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                 .collect::<io::Result<_>>()?
         },
         checkpoints: checkpoints::Checkpoints::open(&backup_path, &mut recovery)?,
-        log,
+        moved: disk::MovedLog::open(&backup_path)?,
+        written: disk::Written::new(&backup_path)?,
+        wrote: BTreeMap::new(),
+        notes: None,
+        earlier_run,
         recovery,
         backup_path: backup_path.clone(),
         qpath,
@@ -2297,11 +2308,11 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     if !automatic {
         crate::stats::ledger::note_undo(folder, force, resuming);
     }
-    if !resuming {
-        journal::synced_json_write(
-            &folder.join("undo-in-progress"),
-            &journal::display(&backup_path),
-        )?;
+    // Also for a resume: a kill between the first state.json and this line
+    // leaves no marker, and gc must know that an undo is under way.
+    let marker = folder.join("undo-in-progress");
+    if !marker.exists() {
+        journal::synced_json_write(&marker, &journal::display(&backup_path))?;
     }
     // Reuse the same input map after interruption, even if publishing the final
     // home observations succeeded before undo was marked complete.
@@ -2348,6 +2359,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     report_unrestored(&mut undo.output, &r);
     let mut summary = Summary::default();
     let result = restore_effects(&mut undo, &r, verbose, &mut summary).and_then(|()| {
+        undo.settle(&r)?;
         let restored = restored_origins(&r)?;
         undo.save_directory_observations(home, &r, &restored, observations)?;
         let (alias_posts, alias_times) = reverse_alias_names(&r, alias_posts, &alias_times)?;
@@ -2373,6 +2385,9 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         fs::remove_file(folder.join("undo-in-progress"))?;
         Ok(())
     });
+    if result.is_err() {
+        let _ = undo.moved.sync();
+    }
     summary.print(&mut undo.output, false, verbose, started);
     if undo.recovery.serial > 0 {
         undo.output.line(format_args!(

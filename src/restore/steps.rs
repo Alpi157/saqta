@@ -179,6 +179,7 @@ impl Undo {
     }
     pub(super) fn execute(&mut self) -> io::Result<()> {
         while let Some(action) = self.recovery.pending.get(self.recovery.cursor).cloned() {
+            self.moved.sync_if_due()?;
             // Fault injection: fail, not crash, once k steps are done, at a
             // clean action boundary. k = 0 fails before any change.
             #[cfg(debug_assertions)]
@@ -234,6 +235,16 @@ impl Undo {
             }
             for name in units::named(&knowledge) {
                 self.changed(&journal::path(name)?);
+            }
+            // The files that this run wrote in place go where they are moved.
+            match &knowledge {
+                Action::Move { from: a, to: b } | Action::Exchange { a, b, .. } => move_names(
+                    &mut self.wrote,
+                    &journal::path(a)?,
+                    &journal::path(b)?,
+                    matches!(knowledge, Action::Exchange { .. }),
+                )?,
+                _ => {}
             }
             self.expect_after(&knowledge)?;
             // Abort after the mutation but before its completion record. Resume must identify it.
@@ -412,8 +423,10 @@ impl Undo {
         }
         dst.set_len(before.size as u64)?;
         sys::metadata_fd(dst.as_raw_fd(), before.mode, before.mtime, before.mtime_ns)?;
-        dst.sync_all()?;
-
+        self.written.add(dst)?;
+        if !from.is_empty() {
+            self.wrote.insert(to, (before, journal::path(&from)?));
+        }
         Ok(())
     }
 

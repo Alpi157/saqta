@@ -14,7 +14,7 @@ checks whether a move or exchange already happened before repeating it. Copies
 publish from staging entries with a separate publication record. Partial copies
 are retained before retrying.
 
-Keep the synced recovery map before displacing current entries. Checkpoints use
+Keep the synced recovery map (0071) before displacing current entries. Checkpoints use
 atomic replacement without a sync per action. This extends the existing process
 crash guarantee; power loss still requires manual review. A completed undo marker
 can finish its remaining cleanup on resume. Older partial undos without an M4

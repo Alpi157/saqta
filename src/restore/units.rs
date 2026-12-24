@@ -392,21 +392,28 @@ pub(super) fn notes(backup: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The largest serial `recovery.log` in `backup` names. A crash while
-/// planning leaves lines no checkpoint counted.
-pub(super) fn logged_serial(backup: &Path) -> io::Result<u64> {
-    match fs::read(backup.join("recovery.log")) {
-        Ok(bytes) => Ok(bytes
-            .split(|&b| b == b'\n')
-            .filter_map(|line| {
-                let serial = line.split(|&b| b == b'\t').next()?;
-                std::str::from_utf8(serial).ok()?.parse::<u64>().ok()
-            })
-            .max()
-            .unwrap_or(0)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e),
+/// The largest serial that `recovery.log` or a file in `backup` names. A
+/// crash while planning leaves lines no checkpoint counted, and a power cut
+/// can take the last lines and leave the files (decision 0071).
+pub(super) fn used_serial(backup: &Path) -> io::Result<u64> {
+    let number = |name: &[u8]| std::str::from_utf8(name).ok()?.parse::<u64>().ok();
+    let mut serials: Vec<u64> = Vec::new();
+    for entry in fs::read_dir(backup)? {
+        let name = entry?.file_name();
+        let name = name.as_bytes();
+        let name = name.strip_prefix(b"inode-").unwrap_or(name);
+        serials.extend(number(name.strip_suffix(b"-post").unwrap_or(name)));
     }
+    match fs::read(backup.join("recovery.log")) {
+        Ok(bytes) => serials.extend(
+            bytes
+                .split(|&b| b == b'\n')
+                .filter_map(|line| number(line.split(|&b| b == b'\t').next()?)),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(serials.into_iter().max().unwrap_or(0))
 }
 
 impl Undo {
@@ -582,13 +589,17 @@ impl Undo {
         self.recovery.noted = true;
         self.output.line(format_args!("{text}"));
         if self.automatic {
-            let mut log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(self.backup_path.join(NOTES))?;
+            let log = match &mut self.notes {
+                Some(log) => log,
+                none => none.insert(
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .mode(0o600)
+                        .open(self.backup_path.join(NOTES))?,
+                ),
+            };
             writeln!(log, "{text}")?;
-            log.sync_data()?;
         }
         Ok(())
     }
@@ -622,6 +633,28 @@ pub(super) fn abort_at(var: &str, steps: u64) {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_number_that_a_line_or_a_file_has_is_used() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/saqta-tests")
+            .join(format!("serials-{}-{}", sys::pid(), journal::now()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(used_serial(&dir).unwrap(), 0);
+        for (name, serial) in [
+            ("state.json", 0),
+            ("size-90", 0),
+            ("3", 3),
+            ("inode-5", 5),
+            ("7-post", 7),
+        ] {
+            fs::write(dir.join(name), "").unwrap();
+            assert_eq!(used_serial(&dir).unwrap(), serial, "{name}");
+        }
+        fs::write(dir.join("recovery.log"), "6\t/a\t{}\n12\t/b").unwrap();
+        assert_eq!(used_serial(&dir).unwrap(), 12);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn state(n: u64) -> State {
         State {
