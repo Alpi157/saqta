@@ -143,6 +143,8 @@ const RENAME: &str = "for p in names:
     os.rename('t/' + p + '.tmp', 't/' + p)";
 const REWRITE: &str = "for p in names:
     with open('t/' + p, 'w') as f: f.write('rewritten\\n')";
+const APPEND: &str = "for p in names:
+    with open('t/' + p, 'a') as f: f.write('more\\n')";
 
 #[test]
 fn a_new_file_written_as_a_temp_file_and_renamed() {
@@ -166,6 +168,30 @@ fn files_rewritten_in_place() {
         p.committed();
         let command = p.python(REWRITE);
         [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn files_that_grow() {
+    grows_in_proportion("size-append", 150, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(APPEND);
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn grown_files_that_another_program_replaces() {
+    grows_in_proportion("size-replaced", 150, ["undo"], |p| {
+        p.committed();
+        p.python(APPEND);
+        // As an editor saves: a new file under each name.
+        for path in p.files("t") {
+            let new = path.with_extension("new");
+            fs::write(&new, "by a person\n").unwrap();
+            fs::rename(new, path).unwrap();
+        }
+        [p.undo(&["1", "--force"])]
     });
 }
 

@@ -526,7 +526,7 @@ impl Undo {
         // only ones planning looks up.
         for name in changed {
             self.changed(&journal::path(name)?);
-            if !self.aliases.contains_key(name) {
+            if !self.aliases.places.contains_key(name) {
                 continue;
             }
             self.recovery.conflicts.insert(name.clone());

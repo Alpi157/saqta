@@ -444,7 +444,7 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for List<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use proptest::prelude::*;
 
@@ -462,9 +462,35 @@ mod tests {
 
     // `a-b` and `a.` sort around `a/`, and `%FF` is one byte in a path but
     // three in a recorded name.
-    fn name() -> impl Strategy<Value = String> {
+    pub(in crate::restore) fn name() -> impl Strategy<Value = String> {
         let part = prop::sample::select(vec!["a", "a-b", "a.", "b", "%FF"]);
         proptest::collection::vec(part, 1..4).prop_map(|parts| format!("/{}", parts.join("/")))
+    }
+
+    /// Also with a name that can't be read, as in a damaged record.
+    pub(in crate::restore) fn effect() -> impl Strategy<Value = Effect> {
+        let op = prop::sample::select(vec![
+            "create", "modify", "size", "rename", "exchange", "delete", "rmdir",
+        ]);
+        let names = || {
+            prop_oneof![
+                8 => name(),
+                1 => Just(String::new()),
+                1 => Just("/a%Z1".to_owned()),
+            ]
+        };
+        (op, names(), names()).prop_map(|(op, path, path2)| Effect {
+            seq: 1,
+            time_ns: 0,
+            pid: 0,
+            op: op.into(),
+            path,
+            path2,
+            quarantine: String::new(),
+            flags: 0,
+            note: journal::Detail::default(),
+            fault: None,
+        })
     }
 
     fn under_text(base: &Path, tail: &Path) -> String {

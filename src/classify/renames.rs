@@ -55,15 +55,16 @@ impl Step {
 /// Positions in the list of steps, in order, by a name.
 type ByName = HashMap<PathBuf, Vec<usize>>;
 
-/// The renames and exchanges of a command, in order.
-pub struct Renames<'a> {
+/// The renames and exchanges of a command, or of several, in order.
+#[derive(Default)]
+pub struct Renames {
     steps: Vec<Step>,
     /// The steps that gave something this name.
     arrived: ByName,
     /// The steps that took something away from this name.
     left: ByName,
-    /// The ones whose names can't be read.
-    unreadable: Vec<&'a Effect>,
+    /// The ones whose names can't be read: their place and their names.
+    unreadable: Vec<(u64, [String; 2])>,
 }
 
 /// The last of the sorted `positions` below `end`.
@@ -80,22 +81,24 @@ fn first_from(positions: &[usize], start: usize) -> Option<usize> {
         .copied()
 }
 
-impl<'a> Renames<'a> {
+impl Renames {
     /// `effects` are in the order of the effect log.
-    pub fn new(effects: impl Iterator<Item = &'a Effect>) -> Self {
-        let mut renames = Self {
-            steps: Vec::new(),
-            arrived: ByName::new(),
-            left: ByName::new(),
-            unreadable: Vec::new(),
-        };
+    pub fn new<'a>(effects: impl Iterator<Item = &'a Effect>) -> Self {
+        let mut renames = Self::default();
+        renames.extend(effects);
+        renames
+    }
+
+    /// Go on with the effects that came next.
+    pub fn extend<'a>(&mut self, effects: impl Iterator<Item = &'a Effect>) {
         for e in effects.filter(|e| matches!(e.op.as_str(), "rename" | "exchange")) {
             match Step::read(e) {
-                Ok(step) => renames.add(step),
-                Err(_) => renames.unreadable.push(e),
+                Ok(step) => self.add(step),
+                Err(_) => self
+                    .unreadable
+                    .push((e.seq, [e.path.clone(), e.path2.clone()])),
             }
         }
-        renames
     }
 
     fn add(&mut self, step: Step) {
@@ -119,9 +122,9 @@ impl<'a> Renames<'a> {
         let path = journal::path(name)?;
         let mut original = path.clone();
         if !e.note.agent_created {
-            let unreadable = self.unreadable.partition_point(|m| m.seq < e.seq);
+            let unreadable = self.unreadable.partition_point(|m| m.0 < e.seq);
             if let Some(m) = self.unreadable[..unreadable].last() {
-                Step::read(m)?;
+                refuse(m)?;
             }
             let mut end = self.steps.partition_point(|m| m.seq < e.seq);
             // Only a step that names the path or a folder above it moves it.
@@ -134,22 +137,43 @@ impl<'a> Renames<'a> {
                 end = at;
             }
         }
-        let unreadable = self.unreadable.partition_point(|m| m.seq <= e.seq);
+        let unreadable = self.unreadable.partition_point(|m| m.0 <= e.seq);
         if let Some(m) = self.unreadable.get(unreadable) {
-            Step::read(m)?;
+            refuse(m)?;
         }
-        let mut current = path;
-        let mut start = self.steps.partition_point(|m| m.seq <= e.seq);
-        while let Some(at) = current
+        Ok((original, self.after(e.seq, path)))
+    }
+
+    /// The name that `path` got from the renames after effect `seq`. One
+    /// whose names can't be read changes nothing.
+    pub fn after(&self, seq: u64, path: PathBuf) -> PathBuf {
+        self.from(self.steps.partition_point(|m| m.seq <= seq), path)
+    }
+
+    /// The name that `path` got from all the renames.
+    pub fn all(&self, path: PathBuf) -> PathBuf {
+        self.from(0, path)
+    }
+
+    fn from(&self, mut start: usize, mut path: PathBuf) -> PathBuf {
+        while let Some(at) = path
             .ancestors()
             .filter_map(|p| first_from(self.left.get(p)?, start))
             .min()
         {
-            self.steps[at].apply(&mut current, false);
+            self.steps[at].apply(&mut path, false);
             start = at + 1;
         }
-        Ok((original, current))
+        path
     }
+}
+
+/// The error of a rename whose names can't be read.
+fn refuse((_, names): &(u64, [String; 2])) -> io::Result<()> {
+    for name in names {
+        journal::path(name)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -240,6 +264,40 @@ mod tests {
                     let expected = trace(&effects, e, name).map_err(|e| e.to_string());
                     prop_assert_eq!(found, expected);
                 }
+            }
+        }
+
+        #[test]
+        fn a_name_is_followed_like_through_every_later_rename(
+            steps in proptest::collection::vec((0..4u8, name(), name()), 0..24),
+            split in 0..24usize,
+            start in name(),
+        ) {
+            let Ok(start) = journal::path(&start) else {
+                return Ok(());
+            };
+            let effects: Vec<_> = steps
+                .iter()
+                .enumerate()
+                .map(|(i, (op, a, b))| {
+                    let op = ["rename", "rename", "exchange", "delete"][*op as usize];
+                    effect(i as u64, op, a, b)
+                })
+                .collect();
+            // The names of a rename that can't be read change nothing.
+            let follow = |effects: &[Effect]| {
+                let mut path = start.clone();
+                for e in effects {
+                    let _ = move_name(&mut path, e, false);
+                }
+                path
+            };
+            let (first, rest) = effects.split_at(split.min(effects.len()));
+            let mut renames = Renames::new(first.iter());
+            renames.extend(rest.iter());
+            prop_assert_eq!(renames.all(start.clone()), follow(&effects));
+            for (i, e) in effects.iter().enumerate() {
+                prop_assert_eq!(renames.after(e.seq, start.clone()), follow(&effects[i + 1..]));
             }
         }
     }
