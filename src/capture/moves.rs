@@ -1,9 +1,8 @@
 //! Where an entry was before the command renamed it, and where it is now.
-use super::relocated;
+use super::{known::Made, relocated};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -22,15 +21,14 @@ pub(crate) struct Moves {
 #[derive(Clone, Copy)]
 pub(crate) struct Names<'a> {
     pub(crate) moves: &'a Moves,
-    pub(crate) made: &'a BTreeSet<OsString>,
+    pub(crate) made: &'a Made,
 }
 
 impl Names<'_> {
     /// At `path` is a file from before the command whose first name isn't
     /// `first`: the command only moved it there.
     pub(crate) fn another(&self, path: &Path, first: &Path) -> bool {
-        !self.made.contains(path.as_os_str())
-            && self.moves.first(path).is_some_and(|name| name != first)
+        !self.made.contains(path) && self.moves.first(path).is_some_and(|name| name != first)
     }
 }
 

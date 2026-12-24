@@ -1,0 +1,154 @@
+//! The work for one file must not grow with how many files a command changes.
+//! Each test runs one kind of bulk change on n files and on 8n files. Linear
+//! growth is 8 times; a loop over all files for each file is far more.
+mod common;
+use common::*;
+use std::{
+    ffi::OsStr,
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const STEP: usize = 8;
+const MOST: f64 = 16.0;
+const RUNS: usize = 3;
+const LIMIT: Duration = Duration::from_secs(60);
+/// One measurement at a time: two would slow each other down.
+static ALONE: Mutex<()> = Mutex::new(());
+
+struct Project {
+    s: Sandbox,
+    p: PathBuf,
+    n: usize,
+}
+
+impl Project {
+    fn new(name: &str, n: usize) -> Self {
+        let (mut s, p) = capture_fixture(name);
+        s.env.remove(OsStr::new("SAQTA_RULES"));
+        let project = Self { s, p, n };
+        project.git(&["init", "-q"]);
+        project.git(&["config", "user.name", "Saqta"]);
+        project.git(&["config", "user.email", "saqta@example.invalid"]);
+        project.git(&["config", "gc.auto", "0"]);
+        project
+    }
+
+    fn git(&self, args: &[&str]) {
+        let mut c = self.s.command("git");
+        c.current_dir(&self.p).arg("--no-optional-locks").args(args);
+        assert_success(&finish(c));
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", "files"]);
+    }
+
+    /// 100 files in each folder, in the order that the commands use.
+    fn files(&self, root: &str) -> impl Iterator<Item = PathBuf> {
+        let root = self.p.join(root);
+        (0..self.n).map(move |i| root.join(format!("d{}/f{i}", i / 100)))
+    }
+
+    fn write(&self, root: &str, text: &str) {
+        for (i, path) in self.files(root).enumerate() {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("{text} {i}\n")).unwrap();
+        }
+    }
+
+    fn folders(&self, root: &str) {
+        for path in self.files(root).step_by(100) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    fn committed(&self) {
+        self.write("t", "committed");
+        self.commit();
+    }
+
+    fn exec(&self, program: &str, text: &str) -> Duration {
+        let mut c = self
+            .s
+            .exec(&["--session", "size", "--", program, "-c", text]);
+        c.current_dir(&self.p);
+        timed(c)
+    }
+
+    /// `names` holds every file of `files`, without its root.
+    fn python(&self, text: &str) -> Duration {
+        let names = format!(
+            "import os\nnames = [f'd{{i // 100}}/f{{i}}' for i in range({})]\n",
+            self.n
+        );
+        self.exec("python3", &(names + text))
+    }
+}
+
+fn finish(c: Command) -> Output {
+    Running::spawn(c, None).output_with_timeout(LIMIT)
+}
+
+fn timed(c: Command) -> Duration {
+    let started = Instant::now();
+    assert_success(&finish(c));
+    started.elapsed()
+}
+
+/// `measure` prepares a project and returns the time of each part it checks.
+fn grows_in_proportion<const PARTS: usize>(
+    name: &str,
+    n: usize,
+    parts: [&str; PARTS],
+    measure: impl Fn(&Project) -> [Duration; PARTS],
+) {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !python(&Project::new(name, 0).s) {
+        return;
+    }
+    let mut best = [f64::INFINITY; PARTS];
+    for _ in 0..RUNS {
+        let [small, large] = [n, n * STEP].map(|n| measure(&Project::new(name, n)));
+        for (i, part) in parts.iter().enumerate() {
+            let times = large[i].as_secs_f64() / small[i].as_secs_f64();
+            note(format!(
+                "{name}, {part}: {n} files {:.3?}, {} files {:.3?}: {times:.1} times",
+                small[i],
+                n * STEP,
+                large[i]
+            ));
+            best[i] = best[i].min(times);
+        }
+        if best.iter().all(|times| *times <= MOST) {
+            return;
+        }
+    }
+    panic!("{name} {parts:?} took {best:.1?} times as long for {STEP} times the files");
+}
+
+const RENAME: &str = "for p in names:
+    with open('t/' + p + '.tmp', 'w') as f: f.write('new\\n')
+    os.rename('t/' + p + '.tmp', 't/' + p)";
+
+#[test]
+fn a_new_file_written_as_a_temp_file_and_renamed() {
+    grows_in_proportion("size-rename", 500, ["command"], |p| {
+        p.folders("t");
+        [p.python(RENAME)]
+    });
+}
+
+#[test]
+fn links_that_are_all_renamed() {
+    grows_in_proportion("size-link-rename", 500, ["command"], |p| {
+        p.committed();
+        [p.python(
+            "os.system('cp -rl t u')\nfor p in names: os.rename('u/' + p, 'u/' + p + '.moved')",
+        )]
+    });
+}
