@@ -46,18 +46,22 @@ fn cstr(p: &OsStr) -> io::Result<CString> {
     CString::new(p.as_bytes()).map_err(io::Error::other)
 }
 fn data_handle_path(home: &Path, path: &Path) -> bool {
-    let Ok(tail) = path.strip_prefix(home) else {
-        return false;
-    };
+    recovery_folder(home, path).is_some()
+}
+/// The recovery folder that `path`, a file an undo moved aside, is in. None
+/// for any other path.
+fn recovery_folder(home: &Path, path: &Path) -> Option<PathBuf> {
+    let tail = path.strip_prefix(home).ok()?;
     let parts: Vec<_> = tail.iter().map(OsStr::as_bytes).collect();
     let digits = |value: &[u8]| !value.is_empty() && value.iter().all(u8::is_ascii_digit);
-    let slot = match parts.as_slice() {
-        [b"q", b"main", undo, slot, ..] if undo.starts_with(b"undo-") => *slot,
-        [b"holds", id, b"restore", slot, ..] if digits(id) => *slot,
-        [b"holds", id, b"release", b"recovery", slot, ..] if digits(id) => *slot,
-        _ => return false,
+    let (depth, slot) = match parts.as_slice() {
+        [b"q", b"main", undo, slot, ..] if undo.starts_with(b"undo-") => (3, *slot),
+        [b"holds", id, b"restore", slot, ..] if digits(id) => (3, *slot),
+        [b"holds", id, b"release", b"recovery", slot, ..] if digits(id) => (4, *slot),
+        _ => return None,
     };
     digits(slot.strip_prefix(b"inode-").unwrap_or(slot))
+        .then(|| home.join(tail.iter().take(depth).collect::<PathBuf>()))
 }
 
 struct Parent {
@@ -833,18 +837,32 @@ impl Undo {
     fn save_alias_observations(
         &self,
         home: &Path,
+        r: &journal::Record,
         restored: BTreeMap<String, State>,
-        mut alias_posts: AliasPosts,
+        alias_posts: AliasPosts,
         mut times: AliasTimes,
     ) -> io::Result<()> {
         let now = journal::now();
-        alias_posts
-            .retain(|name, _| journal::path(name).is_ok_and(|path| !path.starts_with(&self.home)));
+        let (mut alias_posts, mut retained) = alias_posts
+            .into_iter()
+            .filter(|(name, _)| journal::path(name).is_ok())
+            .partition::<AliasPosts, _>(|(name, _)| {
+                journal::path(name).is_ok_and(|path| !path.starts_with(home))
+            });
+        // The files that this undo or its command had to do with.
+        let mut files: HashSet<Inode> = r
+            .effects
+            .iter()
+            .flat_map(|e| [&e.note.before, &e.note.before2])
+            .flatten()
+            .map(names::inode)
+            .collect();
         for (path, (origin, repaired)) in self.recovery.repaired_aliases.iter() {
             if !path.starts_with(home)
                 && let Some(actual) = self.state(path)?
                 && actual.same_inode(repaired)
             {
+                files.insert(names::inode(&actual));
                 let name = journal::display(path);
                 times.insert(name.clone(), now);
                 alias_posts.insert(name, (origin.clone(), actual));
@@ -858,32 +876,48 @@ impl Undo {
                 && let Some(actual) = self.state(&journal::path(&name)?)?
                 && actual.mode & libc::S_IFMT == libc::S_IFREG
             {
+                files.insert(names::inode(&actual));
                 times.insert(name.clone(), now);
                 alias_posts.insert(name, (origin, actual));
             }
         }
+        let own = &self.recovery.data_handles;
+        files.extend(own.iter().map(|(_, state)| names::inode(state)));
         let mut handles = self.data_handles.clone();
         handles.extend(
-            self.recovery
-                .data_handles
-                .iter()
+            own.iter()
                 .map(|(path, state)| (journal::display(path), state.clone())),
         );
+        let mut folders: HashMap<PathBuf, bool> = HashMap::new();
         let mut verified = BTreeMap::new();
-        for (name, retained) in handles {
+        for (name, handle) in handles {
             let path = journal::path(&name)?;
-            if data_handle_path(home, &path)
-                && let Some(actual) = self.state(&path)?
-                && actual.same_inode(&retained)
+            let Some(folder) = recovery_folder(home, &path) else {
+                continue;
+            };
+            let known = self.recovery.origins.get(&path);
+            let earlier = retained.remove(&name);
+            if known.is_none() && !files.contains(&names::inode(&handle)) {
+                // Another undo's file. Who uses the entry checks it then;
+                // here it only has to be in a folder that is still there.
+                let there = *folders.entry(folder).or_insert_with_key(|folder| {
+                    let state = self.state(folder);
+                    state.is_ok_and(|state| state.is_some_and(|state| state.directory()))
+                });
+                if there {
+                    let post = earlier.unwrap_or_else(|| (handle.clone(), handle.clone()));
+                    times.entry(name.clone()).or_insert(now);
+                    verified.insert(name.clone(), handle);
+                    alias_posts.insert(name, post);
+                }
+            } else if let Some(actual) = self.state(&path)?
+                && actual.same_inode(&handle)
             {
-                verified.insert(name.clone(), actual.clone());
-                let origin = self
-                    .recovery
-                    .origins
-                    .get(&path)
-                    .or_else(|| alias_posts.get(&name))
-                    .map_or_else(|| actual.clone(), |(origin, _)| origin.clone());
+                let origin = known
+                    .map(|(origin, _)| origin.clone())
+                    .unwrap_or_else(|| actual.clone());
                 times.insert(name.clone(), now);
+                verified.insert(name.clone(), actual.clone());
                 alias_posts.insert(name, (origin, actual));
             }
         }
@@ -1150,6 +1184,20 @@ fn write_aliases(path: &Path, posts: AliasPosts, times: &AliasTimes) -> io::Resu
         })
         .collect();
     journal::synced_json_write(path, &entries)
+}
+/// What the store knew about folders and aliases before an undo, which the
+/// undo keeps in its recovery folder. A resume must start from the same.
+const FOR_A_RESUME: [&str; 3] = [
+    "directory-observations.json",
+    "alias-observations.json",
+    "alias-times.json",
+];
+/// The command is marked undone: no resume follows. When a file can't be
+/// removed, it only takes space.
+fn forget_resume(backup: &Path) {
+    for name in FOR_A_RESUME {
+        let _ = fs::remove_file(backup.join(name));
+    }
 }
 /// Map alias names back to how they were before command `r` ran. Only
 /// entries written after the command started use its names; an entry an
@@ -1642,11 +1690,15 @@ fn undo(
             bail!("release for command {held} is incomplete. Run `saqta release {held}` to resume");
         }
     }
+    let backup_path = home
+        .join("q/main")
+        .join(format!("undo-{id}-{}", r.meta.start_ns));
     let lock = journal::private_file(&folder.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true).context("another undo is in progress")?;
     if folder.join("undone").exists() {
         if resume && folder.join("undo-in-progress").exists() {
             crate::stats::ledger::note_undo(&folder, force, true);
+            forget_resume(&backup_path);
             fs::remove_file(folder.join("undo-in-progress"))?;
             output.line(format_args!("finished undoing command {id}"));
             return Ok(0);
@@ -1687,9 +1739,6 @@ fn undo(
         .filter(|name| !posts.contains_key(name))
         .collect();
     let folders = crate::hold::closed_folders(&home, held)?;
-    let backup_path = home
-        .join("q/main")
-        .join(format!("undo-{id}-{}", r.meta.start_ns));
     let qpath = home.join("q/main").join(id.to_string());
     let (result, began) = apply_tracked(
         r,
@@ -1784,6 +1833,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     };
     if folder.join("undone").exists() {
         if resume {
+            forget_resume(&backup_path);
             let _ = fs::remove_file(folder.join("undo-in-progress"));
             return Ok(0);
         }
@@ -2255,15 +2305,14 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     }
     // Reuse the same input map after interruption, even if publishing the final
     // home observations succeeded before undo was marked complete.
-    let observed_before = backup_path.join("directory-observations.json");
+    let [observed_before, alias_before, times_before] =
+        FOR_A_RESUME.map(|name| backup_path.join(name));
     let observations = if observed_before.exists() {
         journal::read_json(&observed_before)?
     } else {
         journal::synced_json_write(&observed_before, &observations)?;
         observations
     };
-    let alias_before = backup_path.join("alias-observations.json");
-    let times_before = backup_path.join("alias-times.json");
     let alias_times = match journal::read_json_optional(&times_before)? {
         Some(times) => times,
         None => {
@@ -2302,7 +2351,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         let restored = restored_origins(&r)?;
         undo.save_directory_observations(home, &r, &restored, observations)?;
         let (alias_posts, alias_times) = reverse_alias_names(&r, alias_posts, &alias_times)?;
-        undo.save_alias_observations(home, restored, alias_posts, alias_times)?;
+        undo.save_alias_observations(home, &r, restored, alias_posts, alias_times)?;
         if let Some(path) = seal {
             crate::hold::seal_posts(undo.root.as_raw_fd(), &r.effects, path)?;
         }
@@ -2320,6 +2369,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         {
             sys::exit(86);
         }
+        forget_resume(&backup_path);
         fs::remove_file(folder.join("undo-in-progress"))?;
         Ok(())
     });

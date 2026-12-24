@@ -220,6 +220,18 @@ fn a_second_undo_after_the_first_moved_the_files() {
     });
 }
 
+/// The first undo leaves an entry for each file in the store's records.
+#[test]
+fn one_file_after_an_earlier_large_undo() {
+    grows_in_proportion("size-one-after", 500, ["undo"], |p| {
+        p.committed();
+        p.exec("sh", SED);
+        p.undo(&["1"]);
+        p.exec("sh", "echo more >> t/d0/f0");
+        [p.undo(&["2"])]
+    });
+}
+
 #[test]
 fn deleted_files_that_changed_under_another_name() {
     grows_in_proportion("size-kept-names", 300, ["undo"], |p| {
