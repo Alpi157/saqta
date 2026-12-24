@@ -131,6 +131,7 @@ fn grows_in_proportion<const PARTS: usize>(
     panic!("{name} {parts:?} took {best:.1?} times as long for {STEP} times the files");
 }
 
+const SED: &str = "find t -type f -print0 | xargs -0 sed -i s/committed/changed/";
 const RENAME: &str = "for p in names:
     with open('t/' + p + '.tmp', 'w') as f: f.write('new\\n')
     os.rename('t/' + p + '.tmp', 't/' + p)";
@@ -140,6 +141,14 @@ fn a_new_file_written_as_a_temp_file_and_renamed() {
     grows_in_proportion("size-rename", 500, ["command"], |p| {
         p.folders("t");
         [p.python(RENAME)]
+    });
+}
+
+#[test]
+fn tracked_files_that_sed_edits() {
+    grows_in_proportion("size-sed", 500, ["command"], |p| {
+        p.committed();
+        [p.exec("sh", SED)]
     });
 }
 

@@ -1845,6 +1845,44 @@ fn breaker_checks_a_short_git_batch_when_the_tracee_goes_idle() {
     same_bytes(&paths[1..], b"dirty tracked contents\n");
 }
 
+#[test]
+fn an_edit_comes_back_beside_a_file_named_like_pathspec_magic() {
+    for name in [":(x", ":!x"] {
+        let (s, p) = fixture("rules-pathspec-magic");
+        repo(&s, &p);
+        fs::write(p.join("src/app.ts"), "local edit\n").unwrap();
+        fs::write(p.join(name), "untracked\n").unwrap();
+        let o = script(&s, &p, &format!("rm src/app.ts '{name}'"));
+        held(&o, "[saqta 1] Restored 1 file with uncommitted edits");
+        assert_eq!(fs::read(p.join("src/app.ts")).unwrap(), b"local edit\n");
+        assert!(!p.join(name).exists());
+    }
+}
+
+#[test]
+fn a_tracked_file_that_an_ignore_rule_names_is_not_ignored() {
+    let (s, p) = fixture("rules-tracked-ignored");
+    repo(&s, &p);
+    fs::write(p.join(".gitignore"), "*.log\n/named/\n").unwrap();
+    fs::create_dir(p.join("named")).unwrap();
+    for name in ["kept.log", "named/kept"] {
+        fs::write(p.join(name), "committed\n").unwrap();
+        git(&s, &p, &["add", "-f", name]);
+    }
+    git(&s, &p, &["commit", "-qam", "ignored but tracked"]);
+    for name in ["kept.log", "named/kept", "output.log", "named/output"] {
+        fs::write(p.join(name), "local edit\n").unwrap();
+    }
+    let change = "for f in kept.log output.log named/kept named/output; do echo new > $f; done";
+    let o = script(&s, &p, change);
+    assert_success(&o);
+    // The two that git tracks count, and the two that it ignores don't.
+    assert_eq!(
+        err(&o),
+        "[saqta 1] kept the old versions of 2 files (undo: saqta undo 1)\n"
+    );
+}
+
 const DISMISS_DENIAL: &str = "saqta: dismiss must be run by a person in their own terminal\n";
 const DISMISSED: &str = "dismissed hold on command 1: your files stay as they are\n";
 const NO_OPEN_HOLD: &str = "saqta: command 1 has no open hold\n";

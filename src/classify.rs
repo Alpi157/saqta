@@ -842,11 +842,7 @@ fn git_classify(
         .iter()
         .flat_map(|p| p.iter().copied().chain([0]))
         .collect();
-    let (code, ignored) = git(root, folder, &["check-ignore", "-z", "--stdin"], &stdin)?;
-    if code > 1 {
-        bail!("git ignore query failed");
-    }
-    let ignored: HashSet<_> = ignored.split(|&b| b == 0).collect();
+    let ignored = git_ignored(root, folder, &names)?;
     let stash_objects = stash_objects(root, folder)?;
     let stash_blobs: HashSet<_> = stash_objects.split(|&b| b == b'\n').collect();
     let attributes = git_attributes(root, folder, &stdin, names.len())?;
@@ -913,7 +909,7 @@ fn git_classify(
                 head.is_some_and(|v| v.contains(&hash))
                     && indexed.is_some_and(|v| v.len() == 1 && v.contains(&hash))
             });
-        current.ignored = ignored.contains(name);
+        current.ignored = ignored.contains(name) && !in_index(&index, name);
         current.in_stash = old_hashes.clone().any(|hash| stash_blobs.contains(hash));
         let known = previous_clean
             || old_hashes.any(|hash| index_blobs.contains(hash) || head_blobs.contains(hash))
@@ -932,6 +928,37 @@ fn git_classify(
         head: head_tree,
         stash: stash_objects,
     })
+}
+
+/// Which of `names` git's ignore rules match, whatever its index says: git
+/// compares each name with the whole index, and `in_index` looks it up.
+fn git_ignored(root: &Path, folder: &Path, names: &[&[u8]]) -> Result<HashSet<Vec<u8>>> {
+    // A name that starts with a colon would be pathspec magic.
+    const PLAIN: &[u8] = b"./";
+    let input: Vec<u8> = names
+        .iter()
+        .flat_map(|name| [PLAIN, name, b"\0"].concat())
+        .collect();
+    let args = ["check-ignore", "-z", "--no-index", "--stdin"];
+    let (code, ignored) = git(root, folder, &args, &input)?;
+    if code > 1 {
+        bail!("git ignore query failed");
+    }
+    Ok(ignored
+        .split(|&b| b == 0)
+        .filter_map(|name| Some(name.strip_prefix(PLAIN)?.to_vec()))
+        .collect())
+}
+
+/// Git's index has `name`, as a file or as a folder of files.
+fn in_index<T>(index: &BTreeMap<&[u8], T>, name: &[u8]) -> bool {
+    // `a-b` sorts between `a` and `a/x`, so these are two lookups.
+    let below = [name, b"/"].concat();
+    index.contains_key(name)
+        || index
+            .range(below.as_slice()..)
+            .next()
+            .is_some_and(|(next, _)| next.starts_with(&below))
 }
 
 /// A deletion whose index stat could not prove that Git has the retained bytes.
@@ -1280,6 +1307,29 @@ fn hash_path(input: &mut Vec<u8>, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::ffi::OsStr;
+
+    fn indexed() -> impl Strategy<Value = Vec<u8>> {
+        let part = prop::sample::select(vec!["a", "a-b", "a.", "a0", "b"]);
+        proptest::collection::vec(part, 1..4).prop_map(|parts| parts.join("/").into_bytes())
+    }
+
+    proptest! {
+        #[test]
+        fn a_name_is_in_the_index_like_in_a_plain_list(
+            names in proptest::collection::vec(indexed(), 0..12),
+            asked in proptest::collection::vec(indexed(), 1..12),
+        ) {
+            let index: BTreeMap<&[u8], ()> = names.iter().map(|n| (n.as_slice(), ())).collect();
+            for name in &asked {
+                let plain = names.iter().any(|known| {
+                    Path::new(OsStr::from_bytes(known)).starts_with(OsStr::from_bytes(name))
+                });
+                prop_assert_eq!(in_index(&index, name), plain);
+            }
+        }
+    }
 
     fn effect(path: &str, before: Option<journal::State>) -> Effect {
         Effect {
