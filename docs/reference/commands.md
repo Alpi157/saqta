@@ -78,7 +78,8 @@ saqta show [--json] ID
 
 Lists everything a command did, in order, with how each old version was kept.
 The first line sums it up, and `ran under` names the Saqta version. A held
-command also names its rule and your options.
+command also names its rule and your options, what else the hold undid to put
+the files back, and any folder whose permissions it could not set back.
 
 The `KEPT` column says how Saqta kept each old version: `hard link`, `copy`,
 `size` (the command only made the file longer, so its old length is enough),

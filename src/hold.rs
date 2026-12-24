@@ -1,5 +1,7 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
+mod folders;
 mod leave;
+mod undid;
 use crate::{
     classify::{self, Decision, Skip},
     database,
@@ -26,6 +28,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use folders::Folder;
+pub use folders::{closed_folders, permissions_not_put_back};
+pub use undid::undid;
+
 type Posts = BTreeMap<String, Option<State>>;
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +47,11 @@ struct Hold {
     /// Other names of a held file the hold put back (decision 0048).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     also: BTreeSet<String>,
+    /// Folders that the command made again, or another program did, and
+    /// that the hold puts files into (decision 0069). `effects` has none of
+    /// theirs. A plan of an older Saqta has none here, and reverses them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    folders: BTreeMap<String, Folder>,
 }
 
 pub(crate) fn directory(home: &Path, id: u64) -> PathBuf {
@@ -176,7 +187,16 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
     let folder = directory(home, record.meta.id);
     if folder.join("ready").exists() {
         let plan: Hold = read(&folder.join("plan"))?;
-        record.effects.retain(|e| !plan.effects.contains(&e.seq));
+        // A folder that the command made again holds what the hold put into
+        // it: nothing takes it away any more (decision 0069).
+        let mut left_alone = plan.effects;
+        for folder in plan.folders.into_values() {
+            let own = |e: &&Effect| folder.effects.contains(&e.seq);
+            if record.effects.iter().filter(own).any(|e| e.op == "create") {
+                left_alone.extend(folder.effects);
+            }
+        }
+        record.effects.retain(|e| !left_alone.contains(&e.seq));
         let restored: Posts = read(&folder.join("restored-posts"))?;
         // A folder that the command removed and that was there again when
         // the hold put files back into it (decision 0066): it stands, so
@@ -599,7 +619,7 @@ pub fn start(
     // The paths that changed under a plan, each with the reason.
     let mut changed = BTreeMap::new();
     let mut replans = 0;
-    let prepared = loop {
+    let mut prepared = loop {
         if decision.rule().is_none() {
             return Ok(Outcome::Nothing);
         }
@@ -642,6 +662,9 @@ pub fn start(
         }
     };
     decision.skip(&prepared.left, &prepared.roots);
+    // The files are back. A record that can't be read again only costs the
+    // message this one sentence.
+    prepared.beyond.undid = undid(&j.home, &record).unwrap_or_default();
     Ok(Outcome::Held(prepared.beyond))
 }
 
@@ -980,34 +1003,32 @@ fn prepare(
     // path out changes which names the plan looks at, so look until nothing
     // new turns up.
     let mut roots = changed.clone();
-    let mut made_again = BTreeSet::new();
+    let removed = folders::removed(record, &all)?;
+    let mut standing = BTreeMap::new();
     let mut effects = all.clone();
     let (posts, left) = loop {
+        // A folder that stands needs nothing but its permissions. Its own
+        // effects are no part of the hold (decision 0069).
+        standing.extend(folders::standing(root.as_raw_fd(), &removed, &observed)?);
+        let mut wanted = all.clone();
+        for folder in standing.values() {
+            wanted.retain(|seq| !folder.effects.contains(seq));
+        }
+        effects.retain(|seq| wanted.contains(seq));
         let posts = guarded_posts(root.as_raw_fd(), names(record, &effects))?;
         let found = leave::troubles(record, &j.quarantine, &effects, &posts, &observed)?;
-        let known = (roots.len(), made_again.len());
-        for (name, why) in found.roots {
+        let known = roots.len();
+        for (name, why) in found {
             roots.entry(name).or_insert(why);
         }
-        made_again.extend(found.made_again);
-        let left = leave::tied(record, &all, &roots, &decision.sets, &decision.names())?;
-        made_again.extend(leave::folders_in_place(
-            record,
-            &effects,
-            &posts,
-            &left.names,
-        )?);
-        let rest: BTreeSet<u64> = all
-            .iter()
-            .filter(|seq| !left.effects.contains(seq) && !made_again.contains(seq))
-            .copied()
-            .collect();
+        let left = leave::tied(record, &wanted, &roots, &decision.sets, &decision.names())?;
+        let rest: BTreeSet<u64> = wanted.difference(&left.effects).copied().collect();
         // `posts` must be those of the plan's own effects. A path that an
         // earlier plan found changed can look unchanged at this moment: it
         // stays out, and so does its state.
         let settled = rest == effects;
         effects = rest;
-        if settled && known == (roots.len(), made_again.len()) {
+        if settled && known == roots.len() {
             break (posts, left);
         }
     };
@@ -1074,6 +1095,15 @@ fn prepare(
         .into_iter()
         .filter(|name| posts.contains_key(name))
         .collect();
+    let touched = names(record, &effects)
+        .iter()
+        .map(|name| journal::path(name))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+    let folders = standing
+        .into_iter()
+        .filter(|(path, _)| folders::holds_one(path, &touched))
+        .map(|(path, folder)| (journal::display(&path), folder))
+        .collect();
     journal::synced_json_write(
         &dir.join("plan"),
         &Hold {
@@ -1085,12 +1115,14 @@ fn prepare(
             interrupted_locks,
             detached,
             also: also.clone(),
+            folders,
         },
     )?;
     Ok(Prepared {
         beyond: Beyond {
             also,
             rest,
+            undid: BTreeSet::new(),
             left: String::new(),
         },
         left: left.names,
@@ -1107,11 +1139,12 @@ pub fn resume(home: &Path, record: Record, force: bool) -> Result<()> {
 fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, bool) {
     let id = record.meta.id;
     let dir = directory(home, id);
-    let plan: Hold = match read(&dir.join("plan")) {
+    let mut plan: Hold = match read(&dir.join("plan")) {
         Ok(plan) => plan,
         Err(e) => return (Err(e), false),
     };
     record.effects.retain(|e| plan.effects.contains(&e.seq));
+    let folders = plan.permissions();
     let (result, began) = restore::apply_tracked(
         record,
         Apply {
@@ -1119,7 +1152,7 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             folder: &dir,
             backup_path: dir.join("restore"),
             qpath: home.join("q/main").join(id.to_string()),
-            posts: plan.posts,
+            posts: plan.posts.clone(),
             unknown: BTreeSet::new(),
             dry_run: false,
             force,
@@ -1127,9 +1160,20 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             resume: true,
             automatic: true,
             seal: Some(&dir.join("restored-posts")),
+            folders: folders.clone(),
         },
     );
     let result = result.and_then(|_| {
+        // For `saqta show`: permissions that Saqta may not change.
+        let refused = restore::folders::close(&folders)?;
+        if !refused.is_empty() {
+            for (name, mode) in refused {
+                if let Some(folder) = plan.folders.get_mut(&name) {
+                    folder.refused = Some(mode);
+                }
+            }
+            journal::synced_json_write(&dir.join("plan"), &plan)?;
+        }
         journal::synced_json_write(&dir.join("ready"), &journal::now())?;
         Ok(())
     });
@@ -1191,15 +1235,33 @@ pub fn dismiss(id: u64) -> Result<i32> {
 pub fn release(id: u64) -> Result<i32> {
     require_person("release")?;
     let home = paths::home()?;
-    let folder = directory(&home, id);
     let original = home.join("cmd").join(id.to_string());
     let lock = journal::private_file(&original.join("undo.lock"))?;
     sys::flock_exclusive(lock.as_raw_fd(), true).context("another restore is in progress")?;
     require_open(&home, id)?;
+    // The checks look into the folders too, so open them first.
+    let folders = closed_folders(&home, id)?;
+    let opened = restore::folders::open(&folders)?;
+    let released = release_open(&home, id, folders);
+    if released.is_err() {
+        opened.put_back();
+    }
+    let release_id = released?;
+    crate::output::Progress::new(io::stdout()).line(format_args!(
+        "released command {id} (undo: saqta undo {release_id})"
+    ));
+    Ok(0)
+}
+
+/// Release the hold of command `id`, whose undo lock the caller has.
+/// `folders` are those that the hold put files into, opened for the owner.
+/// Returns the command that is the release.
+fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Result<u64> {
+    let folder = directory(home, id);
     let plan: Hold = read(&folder.join("plan"))?;
     let mut restored: Posts = read(&folder.join("restored-posts"))?;
     restored.retain(|name, _| !plan.interrupted_locks.contains(name));
-    let mut record = journal::load(&home, id)?;
+    let mut record = journal::load(home, id)?;
     let names = plan.agent.iter().map(|e| e.path.clone()).collect();
     let root = root()?;
     let release = folder.join("release");
@@ -1235,7 +1297,7 @@ pub fn release(id: u64) -> Result<i32> {
             );
         }
         let args = [OsString::from("saqta release"), id.to_string().into()];
-        let mut j = Journal::start(home.clone(), &args, &std::env::current_dir()?, -1)?;
+        let mut j = Journal::start(home.to_owned(), &args, &std::env::current_dir()?, -1)?;
         // What tools don't rebuild stays so in the release's own record. The
         // hold put it back at its first name (decisions 0061 and 0064).
         let renames = classify::Renames::new(
@@ -1270,13 +1332,13 @@ pub fn release(id: u64) -> Result<i32> {
         journal::synced_json_write(&release.join("id"), &j.meta.id)?;
         j.meta.id
     };
-    let j = Journal::reopen(home.clone(), release_id)?;
+    let j = Journal::reopen(home.to_owned(), release_id)?;
     record.effects = plan.agent;
     record.outcomes.clear();
     restore::apply(
         record,
         Apply {
-            home: &home,
+            home,
             folder: &release,
             backup_path: release.join("recovery"),
             qpath: folder.join("agent"),
@@ -1288,6 +1350,7 @@ pub fn release(id: u64) -> Result<i32> {
             resume: true,
             automatic: true,
             seal: Some(&release.join("released-posts")),
+            folders,
         },
     )?;
     let posts: Posts = read(&release.join("released-posts"))?;
@@ -1302,8 +1365,5 @@ pub fn release(id: u64) -> Result<i32> {
     journal::synced_json_write(&j.folder.join("recovered-post.json"), &posts)?;
     j.end(0)?;
     journal::synced_json_write(&folder.join("released"), &release_id)?;
-    crate::output::Progress::new(io::stdout()).line(format_args!(
-        "released command {id} (undo: saqta undo {release_id})"
-    ));
-    Ok(0)
+    Ok(release_id)
 }

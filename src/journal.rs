@@ -882,6 +882,14 @@ pub struct Record {
     /// Other names of a held file the hold put back (decision 0048).
     #[serde(skip_serializing_if = "BTreeSet::is_empty", default)]
     pub hold_also: BTreeSet<String>,
+    /// What else the hold reversed to put its files back (decision 0069).
+    /// Only `show` fills it in.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty", default)]
+    pub hold_undid: BTreeSet<String>,
+    /// Folders that hold the hold's files and whose permissions Saqta may
+    /// not change, each with what it has and had. Only `show` fills it in.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub hold_permissions: BTreeMap<String, String>,
     pub released: bool,
     pub dismissed: bool,
     /// Undoing the command closed its open hold (decision 0058).
@@ -1251,6 +1259,8 @@ fn load_with(
         held: hold_rule.is_some(),
         hold_rule,
         hold_also: crate::hold::also_restored(home, id)?,
+        hold_undid: BTreeSet::new(),
+        hold_permissions: BTreeMap::new(),
         released: crate::hold::directory(home, id).join("released").exists(),
         dismissed: crate::hold::directory(home, id).join("dismissed").exists(),
         hold_closed_by_undo: crate::hold::closed_by_undo(home, id),
@@ -1698,6 +1708,11 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
     } else {
         refresh(&home, id)?
     };
+    r.hold_undid = crate::hold::undid(&home, &r)?
+        .iter()
+        .map(|path| display(path))
+        .collect();
+    r.hold_permissions = crate::hold::permissions_not_put_back(&home, id)?;
     r.effects
         .retain(|e| e.op != "not protected" || r.outcomes.get(&e.seq) != Some(&false));
     if json {
@@ -1734,6 +1749,24 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
                 println!(
                     "also put back, as other names of the same files: {}",
                     also.join(", ")
+                );
+            }
+            if !r.hold_undid.is_empty() {
+                let undid: Vec<&str> = r.hold_undid.iter().map(String::as_str).collect();
+                println!(
+                    "to put its files back, the hold also undid the command's changes to: {}",
+                    undid.join(", ")
+                );
+            }
+            if !r.hold_permissions.is_empty() {
+                let folders: Vec<String> = r
+                    .hold_permissions
+                    .iter()
+                    .map(|(name, bits)| format!("{name} ({bits})"))
+                    .collect();
+                println!(
+                    "permissions not put back, because the folder belongs to another user: {}",
+                    folders.join(", ")
                 );
             }
             if r.dismissed {

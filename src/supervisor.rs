@@ -668,6 +668,13 @@ fn held(
     }
     beyond.left = crate::rules::left_as_it_is(id, &decision.left, &policy.project)
         + &crate::rules::left_out(id, &decision.skipped, &policy.project);
+    // What stays behind already points to `saqta show`.
+    let mut not_protected = not_protected && beyond.left.is_empty();
+    if not_protected && !beyond.undid.is_empty() {
+        // On the same line, so that the message stays at five lines.
+        beyond.left = format!(" Some effects could not be protected. See: saqta show {id}.");
+        not_protected = false;
+    }
     let mut message = rule.message(
         id,
         &decision.names(),
@@ -676,8 +683,7 @@ fn held(
         &capture.breaker,
         &beyond,
     );
-    // What stays behind already points to `saqta show`.
-    if not_protected && beyond.left.is_empty() {
+    if not_protected {
         message.push_str(&format!(
             "  Some effects could not be protected. See: saqta show {id}\n"
         ));
