@@ -1883,6 +1883,38 @@ fn a_tracked_file_that_an_ignore_rule_names_is_not_ignored() {
     );
 }
 
+#[test]
+fn r1_stops_a_command_whose_first_files_were_in_the_stash() {
+    // The losses end before the second question is due, or go on after it.
+    for lost in [300, 700] {
+        let (s, p) = fixture("rules-breaker-after-stash");
+        repo(&s, &p);
+        let files = |first: char, count: usize| -> Vec<PathBuf> {
+            let name = |i| p.join(format!("{first}-{i:03}"));
+            (0..count).map(name).collect()
+        };
+        let (stashed, unknown) = (files('a', 300), files('b', lost));
+        let write = |paths: &[PathBuf], text: &[u8]| {
+            for path in paths {
+                fs::write(path, text).unwrap();
+            }
+        };
+        write(&stashed, b"in the stash\n");
+        git(&s, &p, &["stash", "-u", "-q"]);
+        write(&stashed, b"in the stash\n");
+        write(&unknown, b"nowhere in git\n");
+        let o = script(&s, &p, "rm -- a-* b-*");
+        held(
+            &o,
+            "[saqta 1] Stopped this command: it discarded more than 200 files that git can't bring back.",
+        );
+        same_bytes(&unknown, b"nowhere in git\n");
+        assert_success(&undo(&s, 1));
+        same_bytes(&stashed, b"in the stash\n");
+        same_bytes(&unknown, b"nowhere in git\n");
+    }
+}
+
 const DISMISS_DENIAL: &str = "saqta: dismiss must be run by a person in their own terminal\n";
 const DISMISSED: &str = "dismissed hold on command 1: your files stay as they are\n";
 const NO_OPEN_HOLD: &str = "saqta: command 1 has no open hold\n";

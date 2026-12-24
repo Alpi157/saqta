@@ -5,6 +5,7 @@ mod known;
 mod moves;
 mod procfs;
 mod shared;
+mod waiting;
 use crate::{
     classify::{self, GitDeletion, Indexes},
     git,
@@ -31,6 +32,8 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
+use waiting::Waiting;
+pub use waiting::When;
 
 const DEFAULT_MAX_COPY: u64 = 256 * 1024 * 1024;
 const MAX_SYMLINKS: usize = 40;
@@ -395,8 +398,7 @@ pub struct Capture {
     pub retention: Option<Rc<Policy>>,
     pub(crate) breaker: Breaker,
     pub indexes: Indexes,
-    pending_git_deletions: Vec<GitDeletion>,
-    checked_git_batch: bool,
+    waiting: Waiting,
     git_locks: BTreeMap<PathBuf, (u64, State)>,
     /// Shared settings files that the trusted git made in this command.
     git_settings: BTreeMap<PathBuf, State>,
@@ -445,8 +447,7 @@ impl Capture {
             retention: None,
             breaker: Breaker::default(),
             indexes: Indexes::default(),
-            pending_git_deletions: Vec::new(),
-            checked_git_batch: false,
+            waiting: Waiting::default(),
             git_locks: BTreeMap::new(),
             git_settings: BTreeMap::new(),
             last_rule_candidate: 0,
@@ -1653,11 +1654,11 @@ impl Capture {
                             self.breaker.observe(policy, &path, &before, false);
                         }
                         Destruction::CheckGit(candidate) => {
-                            self.pending_git_deletions.push(candidate);
+                            self.waiting.push(candidate, policy);
                         }
                     }
                 }
-                self.check_git_deletions(false);
+                self.check_git_deletions(When::Deleted);
             }
         }
         if applied {
@@ -1725,33 +1726,24 @@ impl Capture {
             .collect())
     }
 
-    pub fn check_git_deletions(&mut self, flush: bool) {
+    /// Ask git about the deletions that wait, once they could decide R1.
+    pub fn check_git_deletions(&mut self, when: When) {
         let Some(policy) = &self.policy else { return };
-        let pending = &self.pending_git_deletions;
-        if pending.is_empty() {
-            return;
-        }
-        // The first potentially decisive batch runs immediately. If its
-        // stat misses included clean files, collect another bounded batch
-        // before retrying so a near-threshold command cannot spawn Git per file.
-        if !flush && self.checked_git_batch && pending.len() < 32 {
-            return;
-        }
-        let mut bytes = 0u64;
-        let mut irreplaceable = 0;
-        for c in pending {
-            bytes = bytes.saturating_add(c.before.size.max(0) as u64);
-            irreplaceable += usize::from(policy.irreplaceable(&c.path));
-        }
-        if self
-            .breaker
-            .over(policy, pending.len(), bytes, irreplaceable)
-            .is_none()
+        let waiting = &mut self.waiting;
+        if !waiting.due(when)
+            || self
+                .breaker
+                .over(
+                    policy,
+                    waiting.files.len(),
+                    waiting.bytes,
+                    waiting.irreplaceable,
+                )
+                .is_none()
         {
             return;
         }
-        self.checked_git_batch = true;
-        let candidates = std::mem::take(&mut self.pending_git_deletions);
+        let candidates = waiting.take(when);
         let folder = &self.journal.folder;
         for c in classify::confirm_deletions(candidates, &self.indexes, &self.moves, folder) {
             self.breaker.observe(policy, &c.path, &c.before, c.tracked);
@@ -1826,7 +1818,7 @@ impl Capture {
         for pid in pids {
             self.complete(pid);
         }
-        self.check_git_deletions(true);
+        self.check_git_deletions(When::End);
     }
     pub fn snapshot(&mut self) {
         if self.policy.is_some() {
