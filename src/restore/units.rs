@@ -43,24 +43,25 @@ impl Recovery {
     /// stays one unit.
     pub(super) fn begin_unit(&mut self, repair: Option<String>) {
         let start = self.pending.len();
-        match self.units.last_mut() {
-            Some(unit) if unit.start == start => {
-                if repair.is_some() {
-                    unit.repair = repair;
-                }
+        if self.units.last().is_some_and(|unit| unit.start == start) {
+            if repair.is_some()
+                && let Some(unit) = self.units.change(self.units.len() - 1)
+            {
+                unit.repair = repair;
             }
-            _ => self.units.push(Unit {
-                start,
-                repair,
-                book: Vec::new(),
-            }),
+            return;
         }
+        self.units.push(Unit {
+            start,
+            repair,
+            book: Vec::new(),
+        });
     }
     fn book(&mut self, entry: Book) {
         if self.units.is_empty() {
             self.begin_unit(None);
         }
-        if let Some(unit) = self.units.last_mut() {
+        if let Some(unit) = self.units.change(self.units.len() - 1) {
             unit.book.push(entry);
         }
     }
@@ -78,36 +79,45 @@ impl Recovery {
         }
         taken
     }
-    pub(super) fn set_handle(&mut self, name: String, state: State) {
-        let old = self.data_handles.insert(name.clone(), state);
-        self.book(Book::Handle(name, old));
+    pub(super) fn set_handle(&mut self, name: impl Into<PathBuf>, state: State) {
+        let name = name.into();
+        let text = journal::display(&name);
+        let old = self.data_handles.insert(name, state);
+        self.book(Book::Handle(text, old));
     }
-    pub(super) fn set_repaired(&mut self, name: String, value: (State, State)) {
-        let old = self.repaired_aliases.insert(name.clone(), value);
-        self.book(Book::Repaired(name, old));
+    pub(super) fn set_repaired(&mut self, name: impl Into<PathBuf>, value: (State, State)) {
+        let name = name.into();
+        let text = journal::display(&name);
+        let old = self.repaired_aliases.insert(name, value);
+        self.book(Book::Repaired(text, old));
     }
-    pub(super) fn set_parent(&mut self, name: String, state: State) {
-        let old = self.alias_parents.insert(name.clone(), state);
-        self.book(Book::Parent(name, old));
+    pub(super) fn set_parent(&mut self, name: impl Into<PathBuf>, state: State) {
+        let name = name.into();
+        let text = journal::display(&name);
+        let old = self.alias_parents.insert(name, state);
+        self.book(Book::Parent(text, old));
     }
     /// Give up the plan of an effect that never started: a hold took the
     /// effect out of its plan (decision 0068).
-    pub(super) fn give_up_unstarted(&mut self) {
-        self.revert_units(0);
+    pub(super) fn give_up_unstarted(&mut self) -> io::Result<()> {
+        self.revert_units(0)?;
         self.pending.clear();
         self.finished.clear();
         self.expected.clear();
         self.before = None;
         self.noted = false;
+        Ok(())
     }
     /// Drop the units that start at or after `cursor`, and undo what
     /// planning them changed, newest change first.
-    pub(super) fn revert_units(&mut self, cursor: usize) {
-        fn put<T>(map: &mut BTreeMap<String, T>, name: String, old: Option<T>) {
+    pub(super) fn revert_units(&mut self, cursor: usize) -> io::Result<()> {
+        fn put<T: names::About>(map: &mut Names<T>, name: &str, old: Option<T>) -> io::Result<()> {
+            let name = journal::path(name)?;
             match old {
                 Some(value) => map.insert(name, value),
                 None => map.remove(&name),
             };
+            Ok(())
         }
         let split = self
             .units
@@ -123,12 +133,13 @@ impl Recovery {
                     Book::GitIndex(name) => {
                         self.git_indexes.insert(name);
                     }
-                    Book::Handle(name, old) => put(&mut self.data_handles, name, old),
-                    Book::Repaired(name, old) => put(&mut self.repaired_aliases, name, old),
-                    Book::Parent(name, old) => put(&mut self.alias_parents, name, old),
+                    Book::Handle(name, old) => put(&mut self.data_handles, &name, old)?,
+                    Book::Repaired(name, old) => put(&mut self.repaired_aliases, &name, old)?,
+                    Book::Parent(name, old) => put(&mut self.alias_parents, &name, old)?,
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -207,7 +218,7 @@ fn changed_paths(
     home: &Path,
     recovery: &Recovery,
     from: usize,
-    skip: &BTreeSet<&String>,
+    skip: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut changed = Vec::new();
@@ -215,7 +226,7 @@ fn changed_paths(
         if skip.contains(name) || !in_project(home, name) || !seen.insert(name) {
             continue;
         }
-        let Some(expected) = recovery.expected.get(name) else {
+        let Some(expected) = recovery.expected.named(name) else {
             continue;
         };
         let same = journal::path(name)
@@ -321,7 +332,7 @@ pub(super) fn resume_check(
     let mut skip = BTreeSet::new();
     if !unstarted {
         let action = &recovery.pending[at];
-        skip.extend(named(action));
+        skip.extend(named(action).into_iter().cloned());
         if let Action::Write { to, .. } = action
             && let Some(written) = journal::path(to)
                 .ok()
@@ -331,9 +342,9 @@ pub(super) fn resume_check(
             skip.extend(
                 recovery
                     .expected
-                    .iter()
+                    .of(names::inode(&written))
                     .filter(|(_, s)| s.as_ref().is_some_and(|s| same_entry(s, &written)))
-                    .map(|(name, _)| name),
+                    .map(|(name, _)| journal::display(name)),
             );
         }
     }
@@ -406,7 +417,7 @@ impl Undo {
     /// at a project path, the entry itself in the store.
     pub(super) fn input_state(&self, from: &str) -> io::Result<Option<State>> {
         if self.project(from)
-            && let Some(expected) = self.recovery.expected.get(from)
+            && let Some(expected) = self.recovery.expected.named(from)
         {
             return Ok(expected.clone());
         }
@@ -419,16 +430,22 @@ impl Undo {
         if let Action::Write { to, .. } = action
             && let Some(written) = self.state(&journal::path(to)?)?
         {
-            for state in self.recovery.expected.values_mut().flatten() {
-                if same_entry(state, &written) {
-                    *state = written.clone();
-                }
+            let names: Vec<_> = self
+                .recovery
+                .expected
+                .of(names::inode(&written))
+                .filter(|(_, s)| s.as_ref().is_some_and(|s| same_entry(s, &written)))
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in names {
+                self.recovery.expected.insert(name, Some(written.clone()));
             }
         }
         for name in named(action) {
-            if self.project(name) && self.recovery.expected.contains_key(name) {
-                let now = self.state(&journal::path(name)?)?;
-                self.recovery.expected.insert(name.clone(), now);
+            if self.project(name) && self.recovery.expected.named(name).is_some() {
+                let path = journal::path(name)?;
+                let now = self.state(&path)?;
+                self.recovery.expected.insert(path, now);
             }
         }
         Ok(())
@@ -437,7 +454,7 @@ impl Undo {
     /// the plan expects.
     pub(super) fn exchange_input(&self, name: &str) -> io::Result<State> {
         let now = self.state(&journal::path(name)?)?;
-        let expected = self.recovery.expected.get(name);
+        let expected = self.recovery.expected.named(name);
         match now {
             Some(now) if expected.is_none_or(|e| unchanged(e.as_ref(), Some(&now))) => Ok(now),
             _ => Err(self.stale(vec![name.to_owned()])),
@@ -467,7 +484,7 @@ impl Undo {
             } else {
                 self.state(&path)?
             };
-            self.recovery.expected.insert(name, state);
+            self.recovery.expected.insert(path, state);
         }
         self.recovery.before = match self.recovery.pending.get(start) {
             Some(Action::Move { from, .. }) => self.input_state(from)?,
@@ -501,8 +518,10 @@ impl Undo {
             .filter(|u| u.start < cursor)
             .filter_map(|u| u.repair.clone())
             .collect();
-        self.recovery.finished.extend(done);
-        self.recovery.revert_units(cursor);
+        for name in done {
+            self.recovery.finished.insert(name);
+        }
+        self.recovery.revert_units(cursor)?;
         // Only a path some effect names can be a conflict: those are the
         // only ones planning looks up.
         for name in changed.iter().filter(|name| self.aliases.contains(name)) {
@@ -511,7 +530,7 @@ impl Undo {
                 self.recovery.git_indexes.insert(name.clone());
             }
         }
-        self.recovery.pending.truncate(cursor);
+        self.recovery.pending.split_off(cursor);
         self.recovery.before = None;
         // Absences proved earlier may no longer hold.
         self.absent.clear();
@@ -698,7 +717,7 @@ mod tests {
                 apply(&mut r, c);
             }
             let (cursor, expected) = &starts[pick % starts.len()];
-            r.revert_units(*cursor);
+            r.revert_units(*cursor).unwrap();
             prop_assert_eq!(&bookkeeping(&r), expected);
             prop_assert!(r.units.iter().all(|u| u.start < *cursor));
         }

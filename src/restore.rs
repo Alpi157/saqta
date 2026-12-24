@@ -3,6 +3,7 @@ mod checkpoints;
 pub mod dependencies;
 pub mod folders;
 pub(crate) mod kept;
+mod names;
 mod relocate;
 mod steps;
 mod units;
@@ -13,6 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use folders::Folders;
+use names::{List, Marks, Names, Subtrees};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
@@ -54,7 +56,7 @@ struct Parent {
     fd: Rc<OwnedFd>,
     name: CString,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 enum Action {
     Move {
         from: String,
@@ -80,13 +82,17 @@ enum Action {
         second: State,
     },
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Recovery {
+    /// The last line of the undo log that this state contains. None in a
+    /// state that alpha.3 wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logged: Option<u64>,
     completed_through: Option<u64>,
-    origins: BTreeMap<String, (State, State)>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    alias_parents: BTreeMap<String, State>,
+    origins: Names<(State, State)>,
+    #[serde(skip_serializing_if = "Names::is_empty")]
+    alias_parents: Names<State>,
     /// Paths an earlier command's undo moved after this command ran, and
     /// their names now (`relocate`). Kept so a resumed undo uses the same.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -95,32 +101,32 @@ struct Recovery {
     /// the recovery folder and the path is left as it is.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     changed_preimages: BTreeSet<u64>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    repaired_aliases: BTreeMap<String, (State, State)>,
+    #[serde(skip_serializing_if = "Names::is_empty")]
+    repaired_aliases: Names<(State, State)>,
     serial: u64,
-    conflicts: HashSet<String>,
-    git_indexes: HashSet<String>,
-    pending: Vec<Action>,
+    conflicts: Marks,
+    git_indexes: Marks,
+    pending: List<Action>,
     effect: u64,
     cursor: usize,
     before: Option<State>,
     steps: u64,
-    data_handles: BTreeMap<String, State>,
+    data_handles: Names<State>,
     /// Paths under a folder that is gone or is now a file (--force makes it).
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     orphans: HashSet<String>,
     /// The current effect's plan in units, with what planning each changed
     /// in the bookkeeping (decision 0052).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    units: Vec<units::Unit>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    units: List<units::Unit>,
     /// What the plan expects at each project path it names: the state when
     /// planned, or after the last action that changed it.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    expected: BTreeMap<String, Option<State>>,
+    #[serde(skip_serializing_if = "Names::is_empty")]
+    expected: Names<Option<State>>,
     /// Names the current modify or size effect already put back. Planning
     /// it again skips them.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    finished: BTreeSet<String>,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    finished: Marks,
     /// The current effect's plan leaves a path as it is: the summary doesn't
     /// count the effect.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -214,7 +220,7 @@ impl Undo {
         current_secure(self.root.as_raw_fd(), p)
     }
     fn save_state(&mut self) -> io::Result<()> {
-        self.checkpoints.record(&self.recovery)
+        self.checkpoints.record(&mut self.recovery)
     }
     fn push_move(&mut self, from: &Path, to: &Path) {
         self.recovery.pending.push(Action::Move {
@@ -281,7 +287,7 @@ impl Undo {
             return Ok(());
         };
         if state.mode & libc::S_IFMT == libc::S_IFREG && state.incarnation.available() {
-            self.recovery.set_handle(journal::display(retained), state);
+            self.recovery.set_handle(retained, state);
         } else if state.directory() {
             for entry in fs::read_dir(source)? {
                 let entry = entry?;
@@ -291,13 +297,15 @@ impl Undo {
         Ok(())
     }
     fn verified_handle(&self, name: &str, current: &State) -> bool {
-        journal::path(name).is_ok_and(|path| data_handle_path(&self.home, &path))
-            && self
-                .recovery
-                .data_handles
-                .get(name)
-                .or_else(|| self.data_handles.get(name))
-                .is_some_and(|recorded| current.same_inode(recorded))
+        journal::path(name).is_ok_and(|path| {
+            data_handle_path(&self.home, &path)
+                && self
+                    .recovery
+                    .data_handles
+                    .get(&path)
+                    .or_else(|| self.data_handles.get(name))
+                    .is_some_and(|recorded| current.same_inode(recorded))
+        })
     }
     /// Copy a kept file that changed since its command into the recovery
     /// folder, logged like a displaced version: the store's copy may be
@@ -795,7 +803,14 @@ impl Undo {
     }
     fn alias_paths(&self, p: &Path, before: &State) -> io::Result<BTreeSet<PathBuf>> {
         let mut aliases = BTreeSet::from([p.to_owned()]);
-        for name in self.aliases.iter().chain(self.recovery.origins.keys()) {
+        let mut learned: Vec<String> = self
+            .recovery
+            .origins
+            .iter()
+            .map(|(name, _)| journal::display(name))
+            .collect();
+        learned.sort();
+        for name in self.aliases.iter().chain(&learned) {
             let candidate = journal::path(name)?;
             if let Ok(Some(current)) = self.state(&candidate) {
                 // A folder is never another name of a file, whatever an
@@ -806,13 +821,13 @@ impl Undo {
                 if candidate.starts_with(&self.home) && !self.verified_handle(name, &current) {
                     continue;
                 }
-                let restored = self
-                    .recovery
-                    .origins
-                    .get(name)
-                    .is_some_and(|(origin, actual)| {
-                        origin.same_inode(before) && current.same_inode(actual)
-                    });
+                let restored =
+                    self.recovery
+                        .origins
+                        .get(&candidate)
+                        .is_some_and(|(origin, actual)| {
+                            origin.same_inode(before) && current.same_inode(actual)
+                        });
                 // Same inode number, but both identities known and different:
                 // a new file reused the number, not an alias. Only an
                 // identity that can't be read leaves it unknown.
@@ -835,44 +850,31 @@ impl Undo {
                 }
             }
         }
-        for (name, retained) in &self.recovery.data_handles {
-            if retained.same_inode(before) {
-                let path = journal::path(name)?;
-                if !data_handle_path(&self.home, &path) {
-                    continue;
-                }
-                if self
-                    .state(&path)?
+        for (path, retained) in self.recovery.data_handles.of(names::inode(before)) {
+            if retained.same_inode(before)
+                && data_handle_path(&self.home, path)
+                && self
+                    .state(path)?
                     .is_some_and(|current| current.same_inode(retained))
-                {
-                    aliases.insert(path);
-                }
+            {
+                aliases.insert(path.clone());
             }
         }
         Ok(aliases)
     }
     fn remember_origins(&mut self, e: &Effect) -> io::Result<()> {
         if matches!(e.op.as_str(), "create" | "rename" | "exchange") {
-            reverse_repair_names(&mut self.recovery.alias_parents, e)?;
-            reverse_repair_names(&mut self.recovery.repaired_aliases, e)?;
+            if !self.recovery.alias_parents.is_empty() {
+                reverse_names(&mut self.recovery.alias_parents, e)?;
+            }
+            if !self.recovery.repaired_aliases.is_empty() {
+                reverse_names(&mut self.recovery.repaired_aliases, e)?;
+            }
         }
         if matches!(e.op.as_str(), "rename" | "exchange") {
             let a = journal::path(&e.path)?;
             let b = journal::path(&e.path2)?;
-            let old = std::mem::take(&mut self.recovery.origins);
-            for (name, value) in old {
-                let p = journal::path(&name)?;
-                let p = if let Ok(tail) = p.strip_prefix(&b) {
-                    under(&a, tail)
-                } else if e.op == "exchange"
-                    && let Ok(tail) = p.strip_prefix(&a)
-                {
-                    under(&b, tail)
-                } else {
-                    p
-                };
-                self.recovery.origins.insert(journal::display(&p), value);
-            }
+            self.recovery.origins.move_back(&a, &b, e.op == "exchange");
         }
         for (name, before) in [
             (&e.path, e.note.before.as_ref()),
@@ -890,9 +892,7 @@ impl Undo {
             {
                 let p = journal::path(name)?;
                 if let Some(actual) = self.state(&p)? {
-                    self.recovery
-                        .origins
-                        .insert(name.clone(), (before.clone(), actual));
+                    self.recovery.origins.insert(p, (before.clone(), actual));
                 }
             }
         }
@@ -919,12 +919,11 @@ impl Undo {
             if name != e.path && !p.starts_with(&self.backup_path) {
                 // The effect log cannot refresh lineage or directory state for
                 // an alias it never named.
-                self.recovery
-                    .set_repaired(name.clone(), (before.clone(), st));
+                self.recovery.set_repaired(p, (before.clone(), st));
                 if let Some(parent) = p.parent()
                     && let Ok(Some(state)) = self.state(parent)
                 {
-                    self.recovery.set_parent(journal::display(parent), state);
+                    self.recovery.set_parent(parent, state);
                 }
             }
             self.push_copy(&live, &post);
@@ -1154,13 +1153,12 @@ impl Undo {
                 observations.insert(name, Some(st));
             }
         }
-        for (name, before) in &self.recovery.alias_parents {
-            let p = journal::path(name)?;
-            if let Ok(Some(current)) = self.state(&p)
+        for (p, before) in self.recovery.alias_parents.iter() {
+            if let Ok(Some(current)) = self.state(p)
                 && current.directory()
                 && current.same_inode(before)
             {
-                observations.insert(name.clone(), Some(current));
+                observations.insert(journal::display(p), Some(current));
             }
         }
         journal::synced_json_write(&home.join("undo-posts.json"), &observations)?;
@@ -1176,14 +1174,14 @@ impl Undo {
         let now = journal::now();
         alias_posts
             .retain(|name, _| journal::path(name).is_ok_and(|path| !path.starts_with(&self.home)));
-        for (name, (origin, repaired)) in &self.recovery.repaired_aliases {
-            let path = journal::path(name)?;
+        for (path, (origin, repaired)) in self.recovery.repaired_aliases.iter() {
             if !path.starts_with(home)
-                && let Some(actual) = self.state(&path)?
+                && let Some(actual) = self.state(path)?
                 && actual.same_inode(repaired)
             {
+                let name = journal::display(path);
                 times.insert(name.clone(), now);
-                alias_posts.insert(name.clone(), (origin.clone(), actual));
+                alias_posts.insert(name, (origin.clone(), actual));
             }
         }
         for (name, origin) in restored {
@@ -1199,7 +1197,12 @@ impl Undo {
             }
         }
         let mut handles = self.data_handles.clone();
-        handles.extend(self.recovery.data_handles.clone());
+        handles.extend(
+            self.recovery
+                .data_handles
+                .iter()
+                .map(|(path, state)| (journal::display(path), state.clone())),
+        );
         let mut verified = BTreeMap::new();
         for (name, retained) in handles {
             let path = journal::path(&name)?;
@@ -1211,7 +1214,7 @@ impl Undo {
                 let origin = self
                     .recovery
                     .origins
-                    .get(&name)
+                    .get(&path)
                     .or_else(|| alias_posts.get(&name))
                     .map_or_else(|| actual.clone(), |(origin, _)| origin.clone());
                 times.insert(name.clone(), now);
@@ -1516,21 +1519,24 @@ fn reverse_alias_names(
     times: &AliasTimes,
 ) -> io::Result<(AliasPosts, AliasTimes)> {
     let mut earlier = Vec::new();
-    let mut later: BTreeMap<String, ((State, State), Option<u64>)> = BTreeMap::new();
+    let mut later: BTreeMap<PathBuf, ((State, State), Option<u64>)> = BTreeMap::new();
     for (name, post) in posts {
         match times.get(&name) {
             Some(&time) if time < r.meta.start_ns => earlier.push((name, post, time)),
             time => {
-                later.insert(name, (post, time.copied()));
+                later.insert(journal::path(&name)?, (post, time.copied()));
             }
         }
     }
-    for effect in applied_effects(r).rev() {
-        reverse_repair_names(&mut later, effect)?;
+    if !later.is_empty() {
+        for effect in applied_effects(r).rev() {
+            reverse_names(&mut later, effect)?;
+        }
     }
     let mut posts = AliasPosts::new();
     let mut times = AliasTimes::new();
-    for (name, (post, time)) in later {
+    for (path, (post, time)) in later {
+        let name = journal::display(&path);
         if let Some(time) = time {
             times.insert(name.clone(), time);
         }
@@ -1544,65 +1550,26 @@ fn reverse_alias_names(
     }
     Ok((posts, times))
 }
-fn reverse_repair_names<T>(names: &mut BTreeMap<String, T>, e: &Effect) -> io::Result<()> {
-    if !names.is_empty() {
-        let mut paths = std::mem::take(names)
-            .into_iter()
-            .map(|(name, value)| Ok((journal::path(&name)?, value)))
-            .collect::<io::Result<_>>()?;
-        reverse_names(&mut paths, e)?;
-        names.extend(
-            paths
-                .into_iter()
-                .map(|(path, value)| (journal::display(&path), value)),
-        );
-    }
-    Ok(())
-}
-fn take_subtree<T>(names: &mut BTreeMap<PathBuf, T>, source: &Path) -> Vec<(PathBuf, T)> {
-    let keys: Vec<_> = names
-        .range(source.to_owned()..)
-        .take_while(|(name, _)| name.starts_with(source))
-        .map(|(name, _)| name.clone())
-        .collect();
-    keys.into_iter()
-        .filter_map(|name| names.remove(&name).map(|value| (name, value)))
-        .collect()
-}
-fn reverse_names<T>(names: &mut BTreeMap<PathBuf, T>, e: &Effect) -> io::Result<()> {
+fn reverse_names<T>(names: &mut impl Subtrees<T>, e: &Effect) -> io::Result<()> {
     if !matches!(e.op.as_str(), "create" | "rename" | "exchange") {
         return Ok(());
     }
     let source = journal::path(&e.path)?;
     if e.op == "create" {
-        take_subtree(names, &source);
-    } else {
-        let dest = journal::path(&e.path2)?;
-        let to_source = take_subtree(names, &dest);
-        let to_dest = take_subtree(names, &source);
-        for (name, value) in to_source {
-            let tail = name.strip_prefix(&dest).map_err(io::Error::other)?;
-            names.insert(
-                if tail.as_os_str().is_empty() {
-                    source.clone()
-                } else {
-                    source.join(tail)
-                },
-                value,
-            );
-        }
-        if e.op == "exchange" {
-            for (name, value) in to_dest {
-                let tail = name.strip_prefix(&source).map_err(io::Error::other)?;
-                names.insert(
-                    if tail.as_os_str().is_empty() {
-                        dest.clone()
-                    } else {
-                        dest.join(tail)
-                    },
-                    value,
-                );
-            }
+        names.take_below(&source);
+        return Ok(());
+    }
+    let dest = journal::path(&e.path2)?;
+    let to_source = names.take_below(&dest);
+    let to_dest = names.take_below(&source);
+    for (name, value) in to_source {
+        let tail = name.strip_prefix(&dest).map_err(io::Error::other)?;
+        names.put(under(&source, tail), value);
+    }
+    if e.op == "exchange" {
+        for (name, value) in to_dest {
+            let tail = name.strip_prefix(&source).map_err(io::Error::other)?;
+            names.put(under(&dest, tail), value);
         }
     }
     Ok(())
@@ -1915,7 +1882,7 @@ fn restore_effects(
     }
     // Flush the final completion too, including an empty command.
     undo.save_state()?;
-    undo.checkpoints.publish(&undo.recovery)?;
+    undo.checkpoints.publish(&mut undo.recovery)?;
     Ok(())
 }
 
@@ -2263,7 +2230,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                     "the pending step of this restore is not part of its plan; kept both versions"
                 );
             }
-            recovery.give_up_unstarted();
+            recovery.give_up_unstarted()?;
         }
         Some(recovery)
     } else {
@@ -2567,7 +2534,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                         || before.same_inode(origin))
             })
     };
-    let recovery = if let Some(recovery) = resumed {
+    let mut recovery = if let Some(recovery) = resumed {
         recovery
     } else {
         let named: BTreeSet<_> = r
@@ -2631,7 +2598,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700).recursive(automatic && resume);
         builder.create(&backup_path)?;
-        let mut origins = BTreeMap::new();
+        let mut origins = Names::default();
         for (name, (origin, actual)) in &alias_posts {
             let path = journal::path(name)?;
             if (!path.starts_with(home)
@@ -2641,13 +2608,13 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                 && origin.incarnation.available()
                 && actual.incarnation.available()
                 && relevant_origin(origin)
-                && current_secure(root.as_raw_fd(), &journal::path(name)?)
+                && current_secure(root.as_raw_fd(), &path)
                     .ok()
                     .flatten()
                     .as_ref()
                     == Some(actual)
             {
-                origins.insert(name.clone(), (origin.clone(), actual.clone()));
+                origins.insert(path, (origin.clone(), actual.clone()));
             }
         }
         Recovery {
@@ -2688,7 +2655,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                 .map(|(name, _)| journal::path(name))
                 .collect::<io::Result<_>>()?
         },
-        checkpoints: checkpoints::Checkpoints::open(&backup_path, &recovery)?,
+        checkpoints: checkpoints::Checkpoints::open(&backup_path, &mut recovery)?,
         log,
         recovery,
         backup_path: backup_path.clone(),
@@ -2720,7 +2687,6 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         crate::stats::ledger::note_undo(folder, force, resuming);
     }
     if !resuming {
-        undo.save_state()?;
         journal::synced_json_write(
             &folder.join("undo-in-progress"),
             &journal::display(&backup_path),

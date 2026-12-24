@@ -338,11 +338,10 @@ impl Undo {
         } else if !moved {
             self.copy_atomic(&from, &to)?;
         }
-        let name = journal::display(&to);
         if self
             .recovery
             .data_handles
-            .get(&name)
+            .get(&to)
             .is_some_and(|retained| retained.same_inode(&expected))
             && let Some(actual) = self.state(&to)?
             && actual.incarnation.available()
@@ -352,8 +351,8 @@ impl Undo {
             // publication marker proves this is our retained data, not reuse.
             self.recovery
                 .data_handles
-                .insert(name.clone(), actual.clone());
-            self.recovery.origins.insert(name, (expected, actual));
+                .insert(to.clone(), actual.clone());
+            self.recovery.origins.insert(to, (expected, actual));
         }
         Ok(())
     }
@@ -430,12 +429,14 @@ impl Undo {
             first = self.exchange_input(&a)?;
             second = self.exchange_input(&b)?;
             self.recovery.before = Some(first.clone());
-            self.recovery.pending[self.recovery.cursor] = Action::Exchange {
-                a: a.clone(),
-                b: b.clone(),
-                first: first.clone(),
-                second: second.clone(),
-            };
+            if let Some(action) = self.recovery.pending.change(self.recovery.cursor) {
+                *action = Action::Exchange {
+                    a: a.clone(),
+                    b: b.clone(),
+                    first: first.clone(),
+                    second: second.clone(),
+                };
+            }
             self.save_state()?;
         }
         let a = path_a;

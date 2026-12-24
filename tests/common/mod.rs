@@ -3,6 +3,7 @@
 #[path = "../../src/sys/test_support.rs"]
 mod test_support;
 mod timeout;
+pub mod undo_log;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -101,6 +102,8 @@ impl Sandbox {
             "SAQTA_TEST_LINK_GONE",
             "SAQTA_TEST_HOLD_FLICKER",
             "SAQTA_TEST_ABORT_BEFORE_SIZES",
+            "SAQTA_TEST_ABORT_WHOLE",
+            "SAQTA_TEST_WHOLE_AFTER",
             "SAQTA_TEST_BOOT_ID",
             "SAQTA_TEST_HIDE_SYSTEM_GIT",
             "SAQTA_TEST_OTHER_FILESYSTEM",

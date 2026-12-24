@@ -47,6 +47,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0046](0046-undo-follows-an-earlier-undos-moves.md) Undo follows the moves of an earlier command's undo
 - [0047](0047-force-undo-keeps-changed-kept-copies.md) --force undo keeps a kept copy that changed
 - [0052](0052-a-resume-plans-a-changed-unit-again.md) A resume plans a changed unit again
+- [0070](0070-the-undo-log-holds-changes.md) The undo log holds only what changed
 
 ## Rules and holds
 

@@ -42,3 +42,6 @@ the command lock. Working-tree parents keep their secure walks.
 state.log holds one checkpoint interval. Recovery state is
 written once per plan, with far fewer file creations. Timeout diagnostics read
 the latest complete log frame as well as the checkpoint.
+
+Amended by 0070: a line holds only what changed, and the whole state is
+written again when the log has outgrown it.
