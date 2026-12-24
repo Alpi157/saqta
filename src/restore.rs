@@ -11,6 +11,7 @@ mod relocate;
 mod removed;
 mod steps;
 mod units;
+mod unreached;
 use crate::{
     journal::{self, Effect, State},
     output::Progress,
@@ -1339,57 +1340,6 @@ fn report_unrestored(output: &mut Progress<io::Stdout>, record: &journal::Record
     }
 }
 
-/// For a resumed automatic restore: the names of effects not started yet
-/// whose state no longer is what the command left. Only names that no later
-/// effect touches, at, above or below them, are checked: reversing a later
-/// effect may change the others legitimately, and the actions themselves
-/// refuse to replace what they don't expect (`Undo::occupied`).
-fn changed_since_restore_started(
-    root: i32,
-    r: &journal::Record,
-    posts: &BTreeMap<String, Option<State>>,
-    recovery: &Recovery,
-) -> Vec<String> {
-    let in_progress = (recovery.effect != 0 && recovery.completed_through != Some(recovery.effect))
-        .then_some(recovery.effect);
-    let applied: Vec<&Effect> = applied_effects(r).collect();
-    let related = |a: &str, b: &str| {
-        let (Ok(a), Ok(b)) = (journal::path(a), journal::path(b)) else {
-            return true;
-        };
-        a.starts_with(&b) || b.starts_with(&a)
-    };
-    let mut changed = BTreeSet::new();
-    for e in &applied {
-        if recovery.completed_through.is_some_and(|done| e.seq >= done)
-            || Some(e.seq) == in_progress
-        {
-            continue;
-        }
-        for name in [&e.path, &e.path2].into_iter().filter(|n| !n.is_empty()) {
-            let touched_later = applied.iter().any(|later| {
-                later.seq > e.seq
-                    && [&later.path, &later.path2]
-                        .into_iter()
-                        .any(|other| !other.is_empty() && related(name, other))
-            });
-            let Some(expected) = posts.get(name) else {
-                continue;
-            };
-            if touched_later {
-                continue;
-            }
-            let now = journal::path(name)
-                .ok()
-                .and_then(|p| current_unfollowed(root, &p).ok());
-            if now.as_ref() != Some(expected) {
-                changed.insert(name.clone());
-            }
-        }
-    }
-    changed.into_iter().collect()
-}
-
 /// The marker of a cross-device copy for the step at `cursor` of `effect`.
 fn copy_marker(backup: &Path, effect: u64, cursor: usize) -> PathBuf {
     backup.join(format!("copy-{effect}-{cursor}.json"))
@@ -1897,12 +1847,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             // An automatic restore also compares the files it hasn't
             // reached with what the command left there.
             if automatic {
-                changed.extend(changed_since_restore_started(
-                    root.as_raw_fd(),
-                    &r,
-                    &posts,
-                    recovery,
-                ));
+                changed.extend(unreached::changed(root.as_raw_fd(), &r, &posts, recovery));
             }
             changed.sort();
             changed.dedup();
