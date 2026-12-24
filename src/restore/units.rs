@@ -280,8 +280,11 @@ fn unstarted(root: i32, home: &Path, backup: &Path, recovery: &Recovery) -> bool
                 !state(to).is_some_and(|s| same_entry(&s, before))
             }
         }
-        // No marker: the copy never began.
-        Action::Copy { .. } => true,
+        // No marker: a copy into the project never began.
+        Action::Copy { from, to } => {
+            let kept = journal::path(from).and_then(|from| Ok((from, journal::path(to)?)));
+            !kept.is_ok_and(|(from, to)| kept_copy(home, &from, &to)) || state(to).is_none()
+        }
         Action::Exchange {
             a,
             b,
@@ -299,6 +302,11 @@ fn unstarted(root: i32, home: &Path, backup: &Path, recovery: &Recovery) -> bool
         // unit.
         Action::Directory { .. } | Action::Write { .. } => false,
     }
+}
+
+/// Whether a copy stays in the store, so that it has no marker.
+pub(super) fn kept_copy(home: &Path, from: &Path, to: &Path) -> bool {
+    from.starts_with(home) && to.starts_with(home)
 }
 
 /// What a resume found at the paths its plan names.

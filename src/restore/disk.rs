@@ -63,8 +63,10 @@ impl MovedLog {
 
 /// Files with new bytes that are not synced yet.
 pub(super) struct Written {
-    /// An open folder on the filesystem that most of them are on.
+    /// An open folder on the filesystem that most of them are on, and that
+    /// filesystem.
     folder: File,
+    device: u64,
     files: Vec<(names::Inode, File)>,
     /// One open file for each filesystem, once there are more than a few.
     filesystems: BTreeMap<u64, File>,
@@ -72,8 +74,10 @@ pub(super) struct Written {
 
 impl Written {
     pub(super) fn new(folder: &Path) -> io::Result<Self> {
+        let folder = File::open(folder)?;
         Ok(Self {
-            folder: File::open(folder)?,
+            device: folder.metadata()?.dev(),
+            folder,
             files: Vec::new(),
             filesystems: BTreeMap::new(),
         })
@@ -89,10 +93,13 @@ impl Written {
         self.files.push((inode, file));
         if self.files.len() > FEW || !self.filesystems.is_empty() {
             for ((device, _), file) in std::mem::take(&mut self.files) {
-                if self.folder.metadata()?.dev() == device {
+                if self.filesystems.contains_key(&device) {
+                    continue;
+                }
+                if self.device == device {
                     self.filesystems.insert(device, self.folder.try_clone()?);
                 } else {
-                    self.filesystems.entry(device).or_insert(file);
+                    self.filesystems.insert(device, file);
                 }
             }
         }

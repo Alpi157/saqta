@@ -49,6 +49,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0052](0052-a-resume-plans-a-changed-unit-again.md) A resume plans a changed unit again
 - [0070](0070-the-undo-log-holds-changes.md) The undo log holds only what changed
 - [0071](0071-undo-syncs-in-groups.md) An undo syncs in groups
+- [0073](0073-copies-within-the-store-have-no-marker.md) Copies within the store have no marker
 
 ## Rules and holds
 

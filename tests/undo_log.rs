@@ -124,6 +124,45 @@ fn a_kill_before_the_undo_is_marked_as_begun() {
     }
 }
 
+/// A copy within the store has no marker: its name says that it is done. Kill
+/// the undo inside each copy, and after each step before the log says so.
+#[test]
+fn a_kill_at_a_copy_within_the_store() {
+    for hook in ["SAQTA_TEST_ABORT_COPYING", "SAQTA_TEST_ABORT_AFTER"] {
+        let mut stops = 0;
+        for step in 0..20 {
+            let (s, p) = capture_fixture("log-copy");
+            fs::write(p.join("a"), "before\n").unwrap();
+            fs::hard_link(p.join("a"), p.join("b")).unwrap();
+            let before = tree_hash(&p);
+            assert_success(&script(&s, &p, "echo after > a; echo made > c"));
+            let o = undo_with(&s, &[], &[(hook, &step.to_string())]);
+            if o.status.code() == Some(86) {
+                stops += 1;
+                resumed(&s, &p, &before);
+            }
+            assert_tree(&before, &p);
+            // What the undo moved aside is there, under its number.
+            let kept: Vec<_> = contents(&backup(&s))
+                .into_iter()
+                .filter(|(path, _)| {
+                    let name = path.file_name().unwrap().to_str().unwrap();
+                    name.parse::<u64>().is_ok()
+                })
+                .map(|(_, bytes)| bytes)
+                .collect();
+            for text in ["after\n", "made\n"] {
+                assert!(
+                    kept.iter().any(|bytes| bytes == text.as_bytes()),
+                    "{hook}={step}: {text:?} is not in {kept:?}"
+                );
+            }
+        }
+        // Two copies, among more steps.
+        assert!(stops >= 2, "{hook}: {stops}");
+    }
+}
+
 /// Write the log as alpha.3 did: a whole state on each line, no numbers.
 fn as_alpha_3(folder: &Path) {
     let mut states = undo_states(folder);

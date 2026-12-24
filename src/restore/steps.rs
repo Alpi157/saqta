@@ -141,6 +141,32 @@ impl Undo {
         fs::rename(&marker, self.backup_path.join(retired))
     }
 
+    /// Copy one kept version within the store. The copy gets its name in one
+    /// step, once it is whole, and only this step makes that name. So the
+    /// name itself says that the step ran, and the copy needs no marker.
+    fn copy_kept(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.resuming
+            && let Some(there) = self.state(to)?
+        {
+            let whole = self.state(from)?.is_some_and(|source| {
+                source.mode == there.mode
+                    && (source.mtime, source.mtime_ns) == (there.mtime, there.mtime_ns)
+                    && (source.directory() || source.size == there.size)
+            });
+            if whole {
+                return Ok(());
+            }
+            self.keep_partial(to)?;
+        }
+        let temp = to.with_file_name(format!(".saqta-restore-{}-{}", sys::pid(), journal::now()));
+        let a = self.parent(from)?;
+        let b = self.parent(&temp)?;
+        Self::copy_tree(a.fd.as_raw_fd(), &a.name, b.fd.as_raw_fd(), &b.name)?;
+        #[cfg(debug_assertions)]
+        units::abort_at("SAQTA_TEST_ABORT_COPYING", self.recovery.steps);
+        self.rename(&temp, to)
+    }
+
     fn copy_atomic(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let marker = copy_marker(
             &self.backup_path,
@@ -204,7 +230,14 @@ impl Undo {
             match action {
                 Action::Move { from, to } => self.execute_move(from, to)?,
                 Action::Copy { from, to } => {
-                    self.copy_atomic(&journal::path(&from)?, &journal::path(&to)?)?
+                    let (from, to) = (journal::path(&from)?, journal::path(&to)?);
+                    if units::kept_copy(&self.home, &from, &to)
+                        && matches!(copying(&self.backup_path, &self.recovery)?, Copying::No)
+                    {
+                        self.copy_kept(&from, &to)?
+                    } else {
+                        self.copy_atomic(&from, &to)?
+                    }
                 }
                 Action::Directory { path, before } => self.execute_directory(path, before)?,
                 Action::Write { from, to, before } => self.execute_write(from, to, before)?,
