@@ -122,6 +122,10 @@ impl<T: About> Names<T> {
     pub(super) fn iter(&self) -> impl Iterator<Item = (&PathBuf, &T)> {
         self.entries.iter()
     }
+    /// The names of the entry at `folder` and of those below it.
+    pub(super) fn below<'a>(&'a self, folder: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+        below(&self.entries, folder)
+    }
     /// The entries about `file`, by name.
     pub(super) fn of(&self, file: Inode) -> impl Iterator<Item = (&PathBuf, &T)> {
         self.files

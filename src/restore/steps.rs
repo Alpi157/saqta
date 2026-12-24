@@ -219,7 +219,7 @@ impl Undo {
             match &knowledge {
                 Action::Move { from, to } => {
                     if self.recovery.before.as_ref().is_some_and(State::directory) {
-                        self.absent.clear();
+                        self.absent = HashSet::new();
                     }
                     self.absent.remove(&journal::path(to)?);
                     self.absent.insert(journal::path(from)?);
@@ -230,7 +230,10 @@ impl Undo {
                 Action::Write { to, .. } => {
                     self.absent.remove(&journal::path(to)?);
                 }
-                Action::Copy { .. } | Action::Exchange { .. } => self.absent.clear(),
+                Action::Copy { .. } | Action::Exchange { .. } => self.absent = HashSet::new(),
+            }
+            for name in units::named(&knowledge) {
+                self.changed(&journal::path(name)?);
             }
             self.expect_after(&knowledge)?;
             // Abort after the mutation but before its completion record. Resume must identify it.
@@ -352,7 +355,8 @@ impl Undo {
             self.recovery
                 .data_handles
                 .insert(to.clone(), actual.clone());
-            self.recovery.origins.insert(to, (expected, actual));
+            self.recovery.origins.insert(to.clone(), (expected, actual));
+            self.learned(&to);
         }
         Ok(())
     }

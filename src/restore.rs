@@ -3,6 +3,7 @@ mod checkpoints;
 pub mod dependencies;
 pub mod folders;
 pub(crate) mod kept;
+mod known;
 mod names;
 mod relocate;
 mod steps;
@@ -14,11 +15,12 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use folders::Folders;
-use names::{List, Marks, Names, Subtrees};
+use known::Known;
+use names::{Inode, List, Marks, Names, Subtrees};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{CString, OsStr},
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -144,7 +146,11 @@ struct Undo {
     recovery: Recovery,
     backup_path: PathBuf,
     qpath: PathBuf,
-    aliases: Vec<String>,
+    /// Every name in the command's effects, with its first place among them.
+    aliases: HashMap<String, usize>,
+    /// Where the files are that these names and the origins hold. Built when
+    /// a modify or size effect first asks.
+    known: Option<Known>,
     alias_keys: BTreeSet<(u64, u64)>,
     output: Progress<io::Stdout>,
     /// Size-only growth whose original bytes are gone: the file was replaced
@@ -706,8 +712,11 @@ impl Undo {
         {
             return Prefix::Copy(p.clone());
         }
-        self.aliases
-            .iter()
+        let mut recorded: Vec<_> = self.aliases.iter().collect();
+        recorded.sort_unstable_by_key(|(_, place)| **place);
+        recorded
+            .into_iter()
+            .map(|(name, _)| name)
             .chain(self.data_handles.keys())
             .filter_map(|name| journal::path(name).ok().map(|p| (name, p)))
             .find(|(name, p)| {
@@ -801,24 +810,80 @@ impl Undo {
             })
         })
     }
-    fn alias_paths(&self, p: &Path, before: &State) -> io::Result<BTreeSet<PathBuf>> {
-        let mut aliases = BTreeSet::from([p.to_owned()]);
-        let mut learned: Vec<String> = self
-            .recovery
-            .origins
-            .iter()
-            .map(|(name, _)| journal::display(name))
+    fn regular_file(&self, p: &Path) -> Option<Inode> {
+        let state = self.state(p).ok().flatten()?;
+        (state.mode & libc::S_IFMT == libc::S_IFREG).then(|| names::inode(&state))
+    }
+    fn know_names(&mut self) -> io::Result<()> {
+        if self.known.is_some() {
+            return Ok(());
+        }
+        let mut known = Known::default();
+        let mut recorded: Vec<_> = self.aliases.iter().collect();
+        recorded.sort_unstable_by_key(|(_, place)| **place);
+        for (name, _) in recorded {
+            known.add(&journal::path(name)?, &|p| self.regular_file(p));
+        }
+        for (name, _) in self.recovery.origins.iter() {
+            known.add(name, &|p| self.regular_file(p));
+        }
+        self.known = Some(known);
+        Ok(())
+    }
+    /// The undo changed `path`: names there and below it hold other files.
+    fn changed(&mut self, path: &Path) {
+        // A plan of an older Saqta can hold an empty name. Every path is
+        // below that.
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(mut known) = self.known.take() {
+            known.refresh(path, &|p| self.regular_file(p));
+            self.known = Some(known);
+        }
+    }
+    /// `path` and the names below it have other origins now.
+    fn learned(&mut self, path: &Path) {
+        if let Some(mut known) = self.known.take() {
+            for name in self.recovery.origins.below(path) {
+                known.add(name, &|p| self.regular_file(p));
+            }
+            self.known = Some(known);
+        }
+    }
+    /// The names that may hold the file `before` or what an undo put in its
+    /// place: first those of the effects, in their order, then the others.
+    fn candidates(&mut self, before: &State) -> io::Result<Vec<(String, PathBuf)>> {
+        self.know_names()?;
+        let file = names::inode(before);
+        let origins = &self.recovery.origins;
+        let now = self.known.iter().flat_map(|known| known.at(file));
+        let mut found: Vec<_> = now
+            .chain(origins.of(file).map(|(path, _)| path))
+            .filter_map(|path| {
+                let name = journal::display(path);
+                let place = self.aliases.get(&name).copied();
+                (place.is_some() || origins.get(path).is_some())
+                    .then(|| (place.unwrap_or(usize::MAX), name, path.clone()))
+            })
             .collect();
-        learned.sort();
-        for name in self.aliases.iter().chain(&learned) {
-            let candidate = journal::path(name)?;
+        found.sort_unstable();
+        found.dedup();
+        Ok(found
+            .into_iter()
+            .map(|(_, name, path)| (name, path))
+            .collect())
+    }
+    fn alias_paths(&mut self, p: &Path, before: &State) -> io::Result<BTreeSet<PathBuf>> {
+        let mut aliases = BTreeSet::from([p.to_owned()]);
+        for (name, candidate) in self.candidates(before)? {
             if let Ok(Some(current)) = self.state(&candidate) {
                 // A folder is never another name of a file, whatever an
                 // older entry says.
                 if current.mode & libc::S_IFMT != libc::S_IFREG {
                     continue;
                 }
-                if candidate.starts_with(&self.home) && !self.verified_handle(name, &current) {
+                if candidate.starts_with(&self.home) && !self.verified_handle(&name, &current) {
                     continue;
                 }
                 let restored =
@@ -875,6 +940,8 @@ impl Undo {
             let a = journal::path(&e.path)?;
             let b = journal::path(&e.path2)?;
             self.recovery.origins.move_back(&a, &b, e.op == "exchange");
+            self.learned(&a);
+            self.learned(&b);
         }
         for (name, before) in [
             (&e.path, e.note.before.as_ref()),
@@ -892,7 +959,10 @@ impl Undo {
             {
                 let p = journal::path(name)?;
                 if let Some(actual) = self.state(&p)? {
-                    self.recovery.origins.insert(p, (before.clone(), actual));
+                    self.recovery
+                        .origins
+                        .insert(p.clone(), (before.clone(), actual));
+                    self.learned(&p);
                 }
             }
         }
@@ -1452,6 +1522,17 @@ fn restored_origins(record: &journal::Record) -> io::Result<BTreeMap<String, Sta
         .into_iter()
         .map(|(p, s)| (journal::display(&p), s))
         .collect())
+}
+/// Every name in `effects`, with its first place among them.
+fn first_places(effects: &[Effect]) -> HashMap<String, usize> {
+    let mut places = HashMap::new();
+    for name in effects.iter().flat_map(|e| [&e.path, &e.path2]) {
+        if !name.is_empty() {
+            let next = places.len();
+            places.entry(name.clone()).or_insert(next);
+        }
+    }
+    places
 }
 fn applied_effects(record: &journal::Record) -> impl DoubleEndedIterator<Item = &Effect> {
     record.effects.iter().filter(|e| {
@@ -2661,12 +2742,8 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         backup_path: backup_path.clone(),
         qpath,
         alias_keys,
-        aliases: r
-            .effects
-            .iter()
-            .flat_map(|e| [e.path.clone(), e.path2.clone()])
-            .filter(|s| !s.is_empty())
-            .collect(),
+        aliases: first_places(&r.effects),
+        known: None,
         folders,
         checked: None,
         output,

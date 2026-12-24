@@ -80,6 +80,12 @@ impl Project {
         timed(c)
     }
 
+    fn undo(&self, args: &[&str]) -> Duration {
+        let mut c = self.s.saqta(&["undo"]);
+        c.args(args).current_dir(&self.p);
+        timed(c)
+    }
+
     /// `names` holds every file of `files`, without its root.
     fn python(&self, text: &str) -> Duration {
         let names = format!(
@@ -135,6 +141,8 @@ const SED: &str = "find t -type f -print0 | xargs -0 sed -i s/committed/changed/
 const RENAME: &str = "for p in names:
     with open('t/' + p + '.tmp', 'w') as f: f.write('new\\n')
     os.rename('t/' + p + '.tmp', 't/' + p)";
+const REWRITE: &str = "for p in names:
+    with open('t/' + p, 'w') as f: f.write('rewritten\\n')";
 
 #[test]
 fn a_new_file_written_as_a_temp_file_and_renamed() {
@@ -149,6 +157,15 @@ fn tracked_files_that_sed_edits() {
     grows_in_proportion("size-sed", 500, ["command"], |p| {
         p.committed();
         [p.exec("sh", SED)]
+    });
+}
+
+#[test]
+fn files_rewritten_in_place() {
+    grows_in_proportion("size-rewrite", 150, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(REWRITE);
+        [command, p.undo(&["1"])]
     });
 }
 

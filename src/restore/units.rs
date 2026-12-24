@@ -189,7 +189,7 @@ pub(super) fn unchanged(expected: Option<&State>, now: Option<&State>) -> bool {
 }
 
 /// The names an action reads or writes.
-fn named(action: &Action) -> Vec<&String> {
+pub(super) fn named(action: &Action) -> Vec<&String> {
     match action {
         Action::Move { from, to } | Action::Copy { from, to } | Action::Write { from, to, .. } => {
             vec![from, to]
@@ -524,7 +524,11 @@ impl Undo {
         self.recovery.revert_units(cursor)?;
         // Only a path some effect names can be a conflict: those are the
         // only ones planning looks up.
-        for name in changed.iter().filter(|name| self.aliases.contains(name)) {
+        for name in changed {
+            self.changed(&journal::path(name)?);
+            if !self.aliases.contains_key(name) {
+                continue;
+            }
             self.recovery.conflicts.insert(name.clone());
             if !self.automatic && journal::path(name).is_ok_and(|p| is_git_index(&p)) {
                 self.recovery.git_indexes.insert(name.clone());
