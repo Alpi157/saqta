@@ -13,7 +13,7 @@
 //! Git has any version on it. That is what stopping at the first known version
 //! would decide, since every version after it was the agent's change.
 use super::{
-    Attributes, GitView, HashBatch, git_attributes,
+    Attributes, Birth, GitView, HashBatch, git_attributes,
     history::{Command, History},
     index::Indexes,
     repository,
@@ -83,14 +83,15 @@ pub(super) fn decide(
     };
     let history = History::load(ctx.home, session, ctx.current);
     stats.commands_read = history.commands_read;
+    let evidence = Evidence::new(&history);
     let mut walks = Vec::with_capacity(queries.len());
     for (q, verdict) in queries.iter().zip(&mut verdicts) {
-        let walk = Walk::run(&history, &journal::display(q.path), q.version);
+        let walk = Walk::run(&evidence, &journal::display(q.path), q.version);
         stats.chains += walk.chains.len();
         if walk.proven_without_git() {
             *verdict = Some(change(q, "version chain", walk.commands()));
         } else if !q.tracked
-            && let Some(id) = lineage(&history, &journal::display(q.path), q.version)
+            && let Some(id) = lineage(&evidence, &journal::display(q.path), q.version)
         {
             *verdict = Some(change(q, "file lineage", vec![id]));
         }
@@ -209,16 +210,111 @@ fn start_at(c: &Command, path: &str) -> Start {
 /// A "not protected" or failed-lookup record on any of these paths, or one
 /// with no readable path.
 fn unclear(c: &Command, route: &[String]) -> bool {
-    c.unclear.iter().any(|u| {
-        u.is_empty()
-            || route.iter().any(|name| {
-                name == u
-                    || journal::path(name)
-                        .ok()
-                        .zip(journal::path(u).ok())
-                        .is_some_and(|(n, u)| n.starts_with(u))
-            })
-    })
+    route.iter().any(|name| c.unclear.about(name))
+}
+
+// ------------------------------------------------------------- the evidence
+
+type Inode = (u64, u64);
+/// What two states of one version have in common.
+type Version = (Inode, i64, i64, i64);
+
+fn inode(state: &State) -> Inode {
+    (state.dev, state.ino)
+}
+
+fn version_key(state: &State) -> Version {
+    (inode(state), state.size, state.mtime, state.mtime_ns)
+}
+
+/// The history by version and by file, so that a file's owner is found
+/// without going through every command and every file of the session. The
+/// commands are in the history's order.
+struct Evidence<'h> {
+    history: &'h History,
+    /// The commands that left a version at a path.
+    left: HashMap<(&'h str, Version), Vec<(&'h Command, &'h State)>>,
+    /// The commands that made a file, and the names it had after each.
+    births: HashMap<Inode, Vec<(&'h Command, &'h Birth)>>,
+    names: HashMap<(u64, Inode), Vec<(&'h String, &'h State)>>,
+    /// The running commands that made something at a path.
+    running: HashMap<&'h str, Vec<&'h Command>>,
+    person: HashMap<Inode, Vec<&'h State>>,
+}
+
+impl<'h> Evidence<'h> {
+    fn new(history: &'h History) -> Self {
+        let mut evidence = Self {
+            history,
+            left: HashMap::new(),
+            births: HashMap::new(),
+            names: HashMap::new(),
+            running: HashMap::new(),
+            person: HashMap::new(),
+        };
+        for c in &history.agents {
+            evidence.add(c);
+        }
+        for file in &history.person_files {
+            evidence.person.entry(inode(file)).or_default().push(file);
+        }
+        evidence
+    }
+
+    fn add(&mut self, c: &'h Command) {
+        for (path, state) in &c.posts {
+            let Some(state) = state else { continue };
+            let left = self.left.entry((path, version_key(state))).or_default();
+            left.push((c, state));
+            let names = self.names.entry((c.id, inode(state))).or_default();
+            names.push((path, state));
+        }
+        for birth in &c.births {
+            let file = (birth.dev, birth.ino);
+            self.births.entry(file).or_default().push((c, birth));
+        }
+        if c.end_ns.is_none() {
+            for e in c.effects.iter().filter(|e| e.op == "create") {
+                self.running.entry(&e.path).or_default().push(c);
+            }
+        }
+    }
+
+    /// Step 1: the agent command whose post-state at `path` is `version`.
+    fn candidate(&self, path: &str, version: &State, used: &[u64]) -> Option<&'h Command> {
+        self.left
+            .get(&(path, version_key(version)))?
+            .iter()
+            .filter(|(c, state)| !used.contains(&c.id) && same_version(state, version))
+            .map(|(c, _)| *c)
+            .filter(
+                |c| !matches!(start_at(c, path), Start::Present(s, _) if same_version(&s, version)),
+            )
+            .max_by_key(|c| c.id)
+    }
+
+    /// A person's command of the session changed the file.
+    fn person_changed(&self, file: &State) -> bool {
+        self.person
+            .get(&inode(file))
+            .is_some_and(|states| states.iter().any(|s| same_file(s, file)))
+    }
+
+    /// The agent commands that made `file`.
+    fn makers(&self, file: &State) -> impl Iterator<Item = &'h Command> {
+        let born = self.births.get(&inode(file)).into_iter().flatten();
+        born.filter(|(_, birth)| birth.matches(file))
+            .map(|(c, _)| *c)
+            .filter(|c| born_during(c, file))
+    }
+
+    /// The names at which `c` left `file`.
+    fn names(&self, c: &Command, file: &State) -> impl Iterator<Item = &'h String> {
+        let names = self.names.get(&(c.id, inode(file))).into_iter().flatten();
+        names
+            .filter(|(_, state)| same_file(state, file))
+            .map(|(name, _)| *name)
+    }
 }
 
 // ------------------------------------------------------------- the walk
@@ -386,16 +482,16 @@ struct Chain {
 }
 
 struct Walk<'h> {
-    history: &'h History,
+    evidence: &'h Evidence<'h>,
     nodes: Vec<Node>,
     chains: Vec<Chain>,
     used: BTreeSet<u64>,
 }
 
 impl<'h> Walk<'h> {
-    fn run(history: &'h History, path: &str, version: &State) -> Self {
+    fn run(evidence: &'h Evidence<'h>, path: &str, version: &State) -> Self {
         let mut walk = Self {
-            history,
+            evidence,
             nodes: Vec::new(),
             chains: Vec::new(),
             used: BTreeSet::new(),
@@ -408,31 +504,14 @@ impl<'h> Walk<'h> {
         self.chains.push(Chain { nodes, reached });
     }
 
-    /// Step 1: the agent command whose post-state at `path` is `version`.
-    fn candidate(&self, path: &str, version: &State, used: &[u64]) -> Option<&'h Command> {
-        self.history
-            .agents
-            .iter()
-            .filter(|c| !used.contains(&c.id))
-            .filter(|c| {
-                c.posts
-                    .get(path)
-                    .is_some_and(|post| post.as_ref().is_some_and(|s| same_version(s, version)))
-            })
-            .filter(
-                |c| !matches!(start_at(c, path), Start::Present(s, _) if same_version(&s, version)),
-            )
-            .max_by_key(|c| c.id)
-    }
-
     fn step(&mut self, path: &str, version: &State, used: &[u64], prefix: Vec<usize>) {
         if self.chains.len() >= MAX_CHAINS || self.nodes.len() >= MAX_NODES {
             return self.end(prefix, false);
         }
-        if self.history.open.contains(path) {
+        if self.evidence.history.open.contains(path) {
             return self.end(prefix, false);
         }
-        let Some(c) = self.candidate(path, version, used) else {
+        let Some(c) = self.evidence.candidate(path, version, used) else {
             return self.end(prefix, false);
         };
         self.used.insert(c.id);
@@ -500,30 +579,27 @@ impl<'h> Walk<'h> {
 
 /// The agent command that created this file at a new path, if no person's
 /// command of the session changed the file since.
-fn lineage(history: &History, path: &str, version: &State) -> Option<u64> {
-    if history.person_unreadable
-        || history.person_files.iter().any(|s| same_file(s, version))
-        || history.open.contains(path)
+fn lineage(evidence: &Evidence<'_>, path: &str, version: &State) -> Option<u64> {
+    if evidence.history.person_unreadable
+        || evidence.person_changed(version)
+        || evidence.history.open.contains(path)
         || version.incarnation.birth.is_none()
     {
         return None;
     }
-    history
-        .agents
-        .iter()
-        .filter(|c| c.births.iter().any(|b| b.matches(version)) && born_during(c, version))
+    evidence
+        .makers(version)
         .find(|c| {
-            c.posts.iter().any(|(left, post)| {
+            evidence.names(c, version).any(|left| {
                 !c.moves.contains_key(left)
-                    && post.as_ref().is_some_and(|s| same_file(s, version))
                     && matches!(start_at(c, left), Start::Absent)
                     && !unclear(c, std::slice::from_ref(left))
             })
         })
         .or_else(|| {
-            history
-                .agents
-                .iter()
+            let running = evidence.running.get(path).into_iter().flatten().copied();
+            running
+                .into_iter()
                 .find(|c| created_while_running(c, path, version))
         })
         .map(|c| c.id)
@@ -676,4 +752,190 @@ fn hash_known(
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{classify::history::Unclear, restore::random};
+    use proptest::{collection::vec, prelude::*};
+    use std::time::{Duration, SystemTime};
+
+    /// Few names and few files, so that they meet. `a-b` sorts between `a`
+    /// and `a/x`, and `%Z1` can't be decoded.
+    fn name() -> impl Strategy<Value = String> {
+        let names = ["/a", "/a/x", "/a/x/y", "/a-b", "/b", "/b/x", "/a%Z1"];
+        prop::sample::select(names.to_vec()).prop_map(str::to_owned)
+    }
+
+    /// The number of an inode can be used again, and a birth can be unknown.
+    fn file() -> impl Strategy<Value = State> {
+        (1..4u64, 0..3u32, 0..2i64).prop_map(|(ino, birth, size)| State {
+            size,
+            incarnation: crate::sys::Incarnation {
+                birth: (birth > 0).then_some((1, birth)),
+                ..Default::default()
+            },
+            ..random::state(ino)
+        })
+    }
+
+    fn effect() -> impl Strategy<Value = journal::Effect> {
+        let before = || prop::option::of(file());
+        (random::effect(), name(), name(), before(), before()).prop_map(
+            |(mut e, path, path2, before, before2)| {
+                e.path = path;
+                if matches!(e.op.as_str(), "rename" | "exchange") {
+                    e.path2 = path2;
+                } else {
+                    e.path2.clear();
+                }
+                e.time_ns = 1_000_000_000;
+                e.note.before = before;
+                e.note.before2 = before2;
+                e
+            },
+        )
+    }
+
+    fn command() -> impl Strategy<Value = (Command, Vec<String>)> {
+        let unclear = prop_oneof![5 => name(), 1 => Just(String::new())];
+        (
+            any::<bool>(),
+            vec(effect(), 0..5),
+            vec((name(), prop::option::weighted(0.9, file())), 0..5),
+            vec(file(), 0..4),
+            vec(unclear, 0..2),
+            vec((name(), name()), 0..2),
+        )
+            .prop_map(|(running, effects, posts, births, names, moves)| {
+                let births = births.iter().filter_map(|file| {
+                    let (sec, nsec) = file.incarnation.birth?;
+                    let since = Duration::new(u64::try_from(sec).ok()?, nsec);
+                    Some(Birth {
+                        dev: file.dev,
+                        ino: file.ino,
+                        created: SystemTime::UNIX_EPOCH + since,
+                    })
+                });
+                let mut unclear = Unclear::default();
+                for name in &names {
+                    unclear.add(name.clone());
+                }
+                let command = Command {
+                    id: 0,
+                    tool: false,
+                    start_ns: 0,
+                    end_ns: (!running).then_some(2_000_000_000),
+                    effects,
+                    posts: posts.into_iter().collect(),
+                    births: births.collect(),
+                    quarantine: PathBuf::new(),
+                    unclear,
+                    moves: moves.into_iter().collect(),
+                    by_path: Default::default(),
+                };
+                (command, names)
+            })
+    }
+
+    fn plain_unclear(unclear: &[String], name: &str) -> bool {
+        unclear.iter().any(|u| {
+            u.is_empty()
+                || name == u
+                || journal::path(name)
+                    .ok()
+                    .zip(journal::path(u).ok())
+                    .is_some_and(|(n, u)| n.starts_with(u))
+        })
+    }
+
+    fn plain_candidate(
+        history: &History,
+        path: &str,
+        version: &State,
+        used: &[u64],
+    ) -> Option<u64> {
+        history
+            .agents
+            .iter()
+            .filter(|c| !used.contains(&c.id))
+            .filter(|c| {
+                c.posts
+                    .get(path)
+                    .is_some_and(|post| post.as_ref().is_some_and(|s| same_version(s, version)))
+            })
+            .filter(
+                |c| !matches!(start_at(c, path), Start::Present(s, _) if same_version(&s, version)),
+            )
+            .map(|c| c.id)
+            .max()
+    }
+
+    fn plain_lineage(
+        history: &History,
+        unclear: &[Vec<String>],
+        path: &str,
+        version: &State,
+    ) -> Option<u64> {
+        if history.person_unreadable
+            || history.person_files.iter().any(|s| same_file(s, version))
+            || history.open.contains(path)
+            || version.incarnation.birth.is_none()
+        {
+            return None;
+        }
+        let made = history.agents.iter().zip(unclear).find(|(c, unclear)| {
+            c.births.iter().any(|b| b.matches(version))
+                && born_during(c, version)
+                && c.posts.iter().any(|(left, post)| {
+                    !c.moves.contains_key(left)
+                        && post.as_ref().is_some_and(|s| same_file(s, version))
+                        && matches!(start_at(c, left), Start::Absent)
+                        && !plain_unclear(unclear, left)
+                })
+        });
+        let running = || {
+            let mut agents = history.agents.iter();
+            agents.find(|c| created_while_running(c, path, version))
+        };
+        made.map(|(c, _)| c).or_else(running).map(|c| c.id)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+        #[test]
+        fn owners_are_those_that_a_loop_finds(
+            commands in vec(command(), 0..5),
+            person_files in vec(file(), 0..2),
+            open in prop::option::weighted(0.2, name()),
+            used in vec(1..6u64, 0..2),
+            asked in vec((name(), file()), 1..8),
+        ) {
+            let (mut agents, unclear): (Vec<_>, Vec<_>) = commands.into_iter().unzip();
+            for (c, id) in agents.iter_mut().zip(1..) {
+                c.id = id;
+            }
+            let history = History {
+                agents,
+                person_files,
+                open: open.into_iter().collect(),
+                ..History::default()
+            };
+            let evidence = Evidence::new(&history);
+            for (path, version) in asked {
+                for (c, unclear) in history.agents.iter().zip(&unclear) {
+                    prop_assert_eq!(c.unclear.about(&path), plain_unclear(unclear, &path));
+                }
+                prop_assert_eq!(
+                    evidence.candidate(&path, &version, &used).map(|c| c.id),
+                    plain_candidate(&history, &path, &version, &used)
+                );
+                prop_assert_eq!(
+                    lineage(&evidence, &path, &version),
+                    plain_lineage(&history, &unclear, &path, &version)
+                );
+            }
+        }
+    }
 }

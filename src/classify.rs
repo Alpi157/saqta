@@ -69,6 +69,7 @@ pub fn tracked_now(path: &Path, folder: &Path) -> Result<bool> {
     Ok(listed.split(|&b| b == 0).any(|n| n == name.as_bytes()))
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Birth {
     dev: u64,

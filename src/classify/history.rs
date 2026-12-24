@@ -17,6 +17,7 @@ use std::{
 };
 
 /// One finished agent command: a candidate for the ownership tests.
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct Command {
     pub(super) id: u64,
     /// A Claude Code file call or a Codex patch. Its effects come from
@@ -33,11 +34,11 @@ pub(super) struct Command {
     pub(super) quarantine: PathBuf,
     /// Paths of "not protected" and failed-lookup records. An empty string
     /// stands for a record whose path Saqta couldn't read.
-    pub(super) unclear: Vec<String>,
+    pub(super) unclear: Unclear,
     /// A Codex patch's moves: destination to source.
     pub(super) moves: HashMap<String, String>,
     /// Effect positions by recorded path, built on first use.
-    by_path: OnceCell<HashMap<String, Vec<usize>>>,
+    pub(super) by_path: OnceCell<HashMap<String, Vec<usize>>>,
 }
 
 impl Command {
@@ -56,6 +57,32 @@ impl Command {
             })
             .get(path)
             .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The names that a command's records say nothing certain about.
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) struct Unclear {
+    /// A record names no path: every name is unclear.
+    all: bool,
+    names: HashSet<String>,
+    paths: HashSet<PathBuf>,
+}
+
+impl Unclear {
+    pub(super) fn add(&mut self, name: String) {
+        self.all |= name.is_empty();
+        self.paths.extend(journal::path(&name).ok());
+        self.names.insert(name);
+    }
+    /// The name itself, or a folder above it.
+    pub(super) fn about(&self, name: &str) -> bool {
+        self.all
+            || self.names.contains(name)
+            || (!self.paths.is_empty()
+                && journal::path(name)
+                    .is_ok_and(|path| path.ancestors().any(|above| self.paths.contains(above))))
     }
 }
 
@@ -177,7 +204,7 @@ fn read_command(
         posts,
         births,
         quarantine: home.join("q/main").join(id.to_string()),
-        unclear: Vec::new(),
+        unclear: Unclear::default(),
         moves: journal::read_json_optional::<Vec<(String, String)>>(
             &folder.join(crate::hook::PATCH_MOVES),
         )
@@ -201,13 +228,13 @@ fn read_command(
         // nothing about the file at its path (decision 0067).
         if e.note.lookup_failed || e.op == "not protected" || e.fault.is_some() {
             // "<pathname unavailable ...>" names no path: it is unclear for all.
-            command.unclear.push(if e.path.starts_with('<') {
+            command.unclear.add(if e.path.starts_with('<') {
                 String::new()
             } else {
                 e.path.clone()
             });
             if !e.path2.is_empty() {
-                command.unclear.push(e.path2.clone());
+                command.unclear.add(e.path2.clone());
             }
         } else if e.op != "blocked" {
             command.effects.push(e);
