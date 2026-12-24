@@ -15,6 +15,24 @@ alpha releases may change behavior between versions.
   read-only. That used to stop the restore partway.
 - When Saqta has to undo more of a command than the files it puts back, the
   message says what. `saqta show` lists everything.
+- Big commands and big undos are much faster. The time now grows in step with
+  the number of files. Before, four times the files could take fifteen times as
+  long, so an undo of a few thousand changed files took minutes.
+- A command costs the same in a long session as in a new one.
+- Undoing a small change no longer gets slower, or takes more room in the store,
+  because an earlier undo was big.
+- A file with a name such as `:(x` no longer turns the rules off for the other
+  files that the same command changed. Your uncommitted edits come back there
+  too.
+- Saqta may notice a little later that a command deletes too much. It still
+  stops the command for the same losses and puts the same files back.
+- An undo that was killed just as it began can now be finished with
+  `saqta undo ID --resume`, without an error at the end.
+- When you resume an undo after a power cut, Saqta checks the files that it had
+  written in place. It writes a file again if its bytes had not reached the disk,
+  and says so.
+- Finish an interrupted undo before you go back to an older version. Older
+  versions refuse to resume an undo that this one started, and change nothing.
 
 ## 0.1.0-alpha.3 (2026-12-23)
 

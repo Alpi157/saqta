@@ -80,6 +80,10 @@ Claude Code's hooks. `scripts/check-models.sh` runs them with TLC; it needs Java
 disposable fixtures: 20,000 operations, three times. `N` and `REPS` change
 those numbers. CI doesn't run it.
 
+`scripts/size.py target/release/saqta 1000 4000` measures bulk changes and
+their undos at each size you name. Build the release binary first. The tests in
+`tests/size.rs` fail when a command or an undo grows faster than its files.
+
 ## Decision records
 
 Write a record in `docs/decisions/` for a choice a reviewer would question

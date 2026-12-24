@@ -11,7 +11,7 @@ hard-link names also complicate reversal.
 Persist each effect's action plan before changing names. Atomic checkpoints hold
 the effect, action cursor, inode identities and completed reverse prefix. Resume
 checks whether a move or exchange already happened before repeating it. Copies
-publish from staging entries with a separate publication record. Partial copies
+publish from staging entries with a separate publication record, except within the store (0073). Partial copies
 are retained before retrying.
 
 Keep the synced recovery map (0071) before displacing current entries. Checkpoints use

@@ -87,6 +87,11 @@ operations with the release build and kernel 6.6's synchronous wake-up.
 Without that wake-up, on older kernels, paused calls take longer.
 `scripts/overhead.sh` measures it on your machine.
 
+The work for one file doesn't depend on how many other files the command
+changed, how long the session is or how much the store holds. So a command or
+an undo with four times the files takes about four times as long.
+`scripts/size.py` measures that for many kinds of changes.
+
 ## How it's tested
 
 - About 660 tests run on every pull request, on a real kernel, including
