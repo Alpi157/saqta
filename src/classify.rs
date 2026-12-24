@@ -8,6 +8,7 @@ use crate::{
     capture::{Moves, Names},
     database,
     journal::{self, AgentChange, Effect, Record},
+    lookup::ByName,
     rules::{Breaker, Policy, Rule},
 };
 use anyhow::{Result, bail};
@@ -585,12 +586,17 @@ pub fn evaluate(
             decision.valuable += 1;
         }
     }
-    decision.sets = sets::named(&decision.names(), &changes, &ends, record);
+    let names = decision.names();
+    if names.is_empty() {
+        return Ok(decision);
+    }
+    let effects = ByName::new(&record.effects);
+    decision.sets = sets::named(&names, &changes, &ends, &effects);
     // An earlier assessment covered the effects up to `after`, unless R1 puts
     // back everything.
     let since = if breaker.is_some() { 0 } else { after };
     for base in decision.sets.clone() {
-        if let Some(reason) = sets::incomplete(&base, record, &posts, quarantine, since) {
+        if let Some(reason) = sets::incomplete(&base, record, &effects, &posts, quarantine, since) {
             decision.leave(&base, Why::Incomplete(reason));
         }
     }

@@ -6,6 +6,7 @@ use crate::{
     classify::{self, Decision, Skip},
     database,
     journal::{self, Detail, Effect, Journal, Record, State},
+    lookup::{ByName, Files, Moving},
     notices::{self, Kind},
     paths,
     restore::{self, Apply},
@@ -191,9 +192,12 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
         // A folder that the command made again holds what the hold put into
         // it: nothing takes it away any more (decision 0069).
         let mut left_alone = plan.effects;
+        let creates: BTreeSet<u64> = (record.effects.iter())
+            .filter(|e| e.op == "create")
+            .map(|e| e.seq)
+            .collect();
         for folder in plan.folders.into_values() {
-            let own = |e: &&Effect| folder.effects.contains(&e.seq);
-            if record.effects.iter().filter(own).any(|e| e.op == "create") {
+            if !folder.effects.is_disjoint(&creates) {
                 left_alone.extend(folder.effects);
             }
         }
@@ -203,13 +207,15 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
         // the hold put files back into it (decision 0066): it stands, so
         // nothing is left to undo for it.
         let mut stands = BTreeSet::new();
+        let present: BTreeSet<PathBuf> = (restored.iter())
+            .filter(|(_, state)| state.is_some())
+            .filter_map(|(name, _)| journal::path(name).ok())
+            .collect();
         for e in record.effects.iter().filter(|e| e.op == "rmdir") {
             let folder = journal::path(&e.path)?;
-            let holds_one = restored.iter().any(|(name, state)| {
-                state.is_some()
-                    && journal::path(name).is_ok_and(|p| p != folder && p.starts_with(&folder))
-            });
-            if holds_one && fs::symlink_metadata(&folder).is_ok_and(|now| now.is_dir()) {
+            if folders::holds_one(&folder, &present)
+                && fs::symlink_metadata(&folder).is_ok_and(|now| now.is_dir())
+            {
                 stands.insert(e.seq);
             }
         }
@@ -527,7 +533,7 @@ fn select(
         [e.note.before.as_ref(), e.note.before2.as_ref()]
             .into_iter()
             .flatten()
-            .any(|state| files.iter().any(|file| file.same_inode(state)))
+            .any(|state| files.find(state).is_some())
     };
     loop {
         let previous = selected.len();
@@ -583,33 +589,25 @@ fn select(
 fn held_files(
     effects: &[(&Effect, PathBuf, Option<PathBuf>)],
     paths: &BTreeSet<PathBuf>,
-) -> Vec<State> {
+) -> Files<()> {
     // Each held name not resolved yet, under its name at this point.
-    let mut open: Vec<PathBuf> = paths.iter().cloned().collect();
-    let mut files = Vec::new();
+    let mut open = Moving::new(paths.iter().cloned());
+    let mut files = Files::default();
     for (e, first, second) in effects {
         for (name, state) in [
             (Some(first), e.note.before.as_ref()),
             (second.as_ref(), e.note.before2.as_ref()),
         ] {
-            let Some(name) = name else { continue };
-            if let Some(at) = open.iter().position(|held| held == name) {
-                open.swap_remove(at);
-                files.extend(state.filter(|s| !s.directory()).cloned());
+            if name.is_some_and(|name| open.take(name))
+                && let Some(state) = state.filter(|s| !s.directory())
+            {
+                files.add(state.clone(), ());
             }
         }
         if let Some(second) = second
             && matches!(e.op.as_str(), "rename" | "exchange")
         {
-            for held in &mut open {
-                if let Ok(tail) = held.strip_prefix(first) {
-                    *held = second.join(tail);
-                } else if e.op == "exchange"
-                    && let Ok(tail) = held.strip_prefix(second)
-                {
-                    *held = first.join(tail);
-                }
-            }
+            open.rename(first, second, e.op == "exchange");
         }
     }
     files
@@ -822,11 +820,10 @@ fn narrow(
     }
     // Release removes what the hold made. A folder among that must not
     // hold a path that stays as it is.
-    let made_by_hold = |name: &Path| {
-        plan.agent.iter().any(|agent| {
-            journal::path(&agent.path).is_ok_and(|made| name != made && name.starts_with(&made))
-        })
-    };
+    let made: BTreeSet<PathBuf> = (plan.agent.iter())
+        .filter_map(|agent| journal::path(&agent.path).ok())
+        .collect();
+    let made_by_hold = |name: &Path| name.ancestors().skip(1).any(|a| made.contains(a));
     if left.names.keys().any(|name| made_by_hold(name)) {
         return Ok(false);
     }
@@ -858,10 +855,14 @@ fn narrow(
 /// program outside the command has open. A file that only gets its name
 /// back doesn't count, and neither does one that the restore doesn't touch.
 fn leave_open(j: &Journal, record: &Record, decision: &mut Decision) -> bool {
+    if decision.sets.is_empty() {
+        return false;
+    }
+    let effects = ByName::new(&record.effects);
     let files: Vec<(PathBuf, BTreeSet<database::File>)> = decision
         .sets
         .iter()
-        .map(|base| (base.clone(), leave::touched(j, record, base)))
+        .map(|base| (base.clone(), leave::touched(j, record, &effects, base)))
         .collect();
     let all = files.iter().flat_map(|(_, files)| files).copied().collect();
     let open = database::open_elsewhere(&all);
@@ -1061,8 +1062,8 @@ fn prepare(
         // effects are no part of the hold (decision 0069).
         standing.extend(folders::standing(root.as_raw_fd(), &removed, &observed)?);
         let mut wanted = all.clone();
-        for folder in standing.values() {
-            wanted.retain(|seq| !folder.effects.contains(seq));
+        for seq in standing.values().flat_map(|folder| &folder.effects) {
+            wanted.remove(seq);
         }
         effects.retain(|seq| wanted.contains(seq));
         let posts = guarded_posts(root.as_raw_fd(), names(record, &effects))?;
@@ -1327,12 +1328,13 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
         // Files that a running program changed since the restore, and that
         // are still the files the hold put back (decision 0066).
         let mut moved_on = BTreeMap::new();
+        let effects = ByName::new(&record.effects);
         for (name, state) in &sealed {
             let current = now(name)?;
             if current == *state {
                 continue;
             }
-            if !leave::moved_on(&record, &plan.effects, &sealed, name, &now)? {
+            if !leave::moved_on(&effects, &plan.effects, &sealed, name, &now)? {
                 bail!(
                     "changed after automatic restore: {name}. Hold kept. To keep your files as they are and close the hold, run saqta dismiss {id}."
                 );

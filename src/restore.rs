@@ -6,6 +6,8 @@ pub mod folders;
 pub(crate) mod kept;
 mod known;
 mod names;
+#[cfg(test)]
+pub(crate) use names::tests as random;
 mod origins;
 mod prefixes;
 mod relocate;

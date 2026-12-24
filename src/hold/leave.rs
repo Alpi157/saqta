@@ -125,7 +125,7 @@ pub(super) fn tied(
     // Folders that don't go back: nothing below them can.
     let mut folders: BTreeSet<PathBuf> = BTreeSet::new();
     // The files that stay as they are, by identity.
-    let mut files: Vec<(State, Skip)> = Vec::new();
+    let mut files: Files<Skip> = Files::default();
     loop {
         let size = (out.len(), names.len());
         for base in sets {
@@ -167,12 +167,7 @@ pub(super) fn tied(
                 [e.note.before.as_ref(), e.note.before2.as_ref()]
                     .into_iter()
                     .flatten()
-                    .find_map(|state| {
-                        files
-                            .iter()
-                            .find(|(file, _)| file.same_inode(state))
-                            .map(|(_, why)| *why)
-                    })
+                    .find_map(|state| files.find(state).copied())
             };
             let Some(why) = by_name.or_else(by_file) else {
                 continue;
@@ -196,7 +191,7 @@ pub(super) fn tied(
                     (Some(p), Some(state)) if state.directory() => {
                         folders.insert(p.clone());
                     }
-                    (_, Some(state)) => files.push((state.clone(), why)),
+                    (_, Some(state)) => files.add(state.clone(), why),
                     _ => {}
                 }
             }
@@ -217,13 +212,16 @@ pub(super) fn tied(
 /// command changed, and a kept file that the command also wrote into, whose
 /// old content would go back in place. A kept file that only gets its name
 /// back is none: linking it writes into no file.
-pub(super) fn touched(j: &Journal, record: &Record, base: &Path) -> BTreeSet<database::File> {
+pub(super) fn touched(
+    j: &Journal,
+    record: &Record,
+    effects: &ByName<'_>,
+    base: &Path,
+) -> BTreeSet<database::File> {
     let members = database::members(base);
     let names = members.each_ref().map(|member| journal::display(member));
-    let effects: Vec<&Effect> = record
-        .effects
-        .iter()
-        .filter(|e| names.contains(&e.path) || names.contains(&e.path2))
+    let effects: Vec<&Effect> = effects
+        .any_of(&names)
         .filter(|e| record.outcomes.get(&e.seq) != Some(&false) && e.op != "blocked")
         .collect();
     let file = |path: &Path| {
@@ -265,7 +263,7 @@ pub(super) fn touched(j: &Journal, record: &Record, base: &Path) -> BTreeSet<dat
 /// time. A database's -wal, -shm and -journal count with their database:
 /// SQLite makes and removes them as it likes.
 pub(super) fn moved_on(
-    record: &Record,
+    record: &ByName<'_>,
     effects: &BTreeSet<u64>,
     sealed: &Posts,
     name: &str,
@@ -282,7 +280,7 @@ pub(super) fn moved_on(
 }
 
 fn same_file(
-    record: &Record,
+    record: &ByName<'_>,
     effects: &BTreeSet<u64>,
     sealed: &Posts,
     name: &str,
@@ -298,8 +296,7 @@ fn same_file(
     // The state that the command recorded when it deleted the file, when
     // the hold put that very file back.
     let before = record
-        .effects
-        .iter()
+        .any_of(&[name.to_owned()])
         .filter(|e| effects.contains(&e.seq) && e.path == name)
         .filter(|e| e.op == "delete" && e.note.kept == "hard link")
         .filter_map(|e| e.note.before.as_ref())

@@ -444,11 +444,11 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for List<T> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    pub(in crate::restore) fn state(n: u64) -> State {
+    pub(crate) fn state(n: u64) -> State {
         State {
             mode: libc::S_IFREG | 0o644,
             dev: 1,
@@ -462,13 +462,13 @@ pub(super) mod tests {
 
     // `a-b` and `a.` sort around `a/`, and `%FF` is one byte in a path but
     // three in a recorded name.
-    pub(in crate::restore) fn name() -> impl Strategy<Value = String> {
+    pub(crate) fn name() -> impl Strategy<Value = String> {
         let part = prop::sample::select(vec!["a", "a-b", "a.", "b", "%FF"]);
         proptest::collection::vec(part, 1..4).prop_map(|parts| format!("/{}", parts.join("/")))
     }
 
     /// Also with a name that can't be read, as in a damaged record.
-    pub(in crate::restore) fn effect() -> impl Strategy<Value = Effect> {
+    pub(crate) fn effect() -> impl Strategy<Value = Effect> {
         let op = prop::sample::select(vec![
             "create", "modify", "size", "rename", "exchange", "delete", "rmdir",
         ]);

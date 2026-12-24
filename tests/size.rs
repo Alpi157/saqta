@@ -331,3 +331,24 @@ fn a_switch_to_another_branch() {
         [command, p.undo(&["1"])]
     });
 }
+
+/// A rule holds every database that the command deleted (decision 0065).
+#[test]
+fn databases_that_a_hold_puts_back() {
+    grows_in_proportion("size-hold", 500, ["command"], |p| {
+        for path in p.files("t") {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path.with_extension("db"), "a person's\n").unwrap();
+        }
+        p.commit();
+        let mut c =
+            p.s.exec(&["--session", "size", "--", "sh", "-c", "rm -rf t"]);
+        c.current_dir(&p.p);
+        let started = Instant::now();
+        let o = finish(c);
+        let took = started.elapsed();
+        assert_eq!(o.status.code(), Some(77), "{o:?}");
+        assert!(p.files("t").all(|path| path.with_extension("db").exists()));
+        [took]
+    });
+}
