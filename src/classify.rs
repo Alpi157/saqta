@@ -2,6 +2,7 @@
 mod history;
 mod index;
 mod ownership;
+mod renames;
 mod sets;
 use crate::{
     capture::{Moves, Names},
@@ -12,6 +13,7 @@ use crate::{
 use anyhow::{Result, bail};
 use index::Index;
 pub use index::Indexes;
+pub use renames::Renames;
 use serde::{Deserialize, Serialize};
 pub use sets::{Left, Skip, Skipped, Why};
 use std::{
@@ -217,66 +219,6 @@ fn rebuilt(e: &Effect, path: &Path, policy: &Policy) -> bool {
 pub fn applied(record: &Record, e: &Effect) -> bool {
     record.outcomes.get(&e.seq) == Some(&true)
         && !matches!(e.op.as_str(), "blocked" | "not protected" | "expired")
-}
-
-fn map_name(path: &mut PathBuf, from: &Path, to: &Path) -> bool {
-    if let Ok(tail) = path.strip_prefix(from) {
-        *path = if tail.as_os_str().is_empty() {
-            to.to_owned()
-        } else {
-            to.join(tail)
-        };
-        true
-    } else {
-        false
-    }
-}
-
-fn move_name(path: &mut PathBuf, e: &Effect, reverse: bool) -> io::Result<()> {
-    if matches!(e.op.as_str(), "rename" | "exchange") {
-        let first = journal::path(&e.path)?;
-        let second = journal::path(&e.path2)?;
-        let (from, to) = if reverse {
-            (&second, &first)
-        } else {
-            (&first, &second)
-        };
-        if !map_name(path, from, to) && e.op == "exchange" {
-            map_name(path, to, from);
-        }
-    }
-    Ok(())
-}
-
-/// The renames and exchanges of a command, in order.
-pub struct Renames<'a>(Vec<&'a Effect>);
-
-impl<'a> Renames<'a> {
-    pub fn new(effects: impl Iterator<Item = &'a Effect>) -> Self {
-        Self(
-            effects
-                .filter(|e| matches!(e.op.as_str(), "rename" | "exchange"))
-                .collect(),
-        )
-    }
-
-    /// The name that the file which `e` changed is judged by (decision 0064),
-    /// and the name it would have now. `name` is its name at that moment: the
-    /// command keeps judging what it made itself by that one.
-    pub fn trace(&self, e: &Effect, name: &str) -> io::Result<(PathBuf, PathBuf)> {
-        let path = journal::path(name)?;
-        let mut original = path.clone();
-        if !e.note.agent_created {
-            for m in self.0.iter().rev().filter(|m| m.seq < e.seq) {
-                move_name(&mut original, m, true)?;
-            }
-        }
-        let mut current = path;
-        for m in self.0.iter().filter(|m| m.seq > e.seq) {
-            move_name(&mut current, m, false)?;
-        }
-        Ok((original, current))
-    }
 }
 
 /// What is where the command left a file.
