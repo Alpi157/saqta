@@ -32,6 +32,7 @@ entries out if you changed them since. The backups stay.
 | `holds/ID/` | The versions held back when Saqta put files back after command ID. |
 | `journal.db` | An index of the commands, for `log` and `status`. Saqta can rebuild it from `cmd/`. |
 | `sessions/` | Which commands belong to which agent session. |
+| `notices/` | For each session, what its next command still has to tell the agent about background jobs. |
 | `bin/claude-shell` | The script Claude Code runs commands through. |
 | `claude-installs.json`, `codex-installs.json`, `projects` | The projects Saqta set up, and the original bytes of each file it changed there. |
 | `stats.json` | The counts that `saqta stats` prints. |

@@ -23,12 +23,16 @@ fn folder(home: &Path) -> PathBuf {
 /// The list's file name: the session id when it is short and plain, else a
 /// hash of it. A hash collision only adds ids that readers then skip.
 fn file(home: &Path, session: &str) -> PathBuf {
+    folder(home).join(list_name(session))
+}
+
+pub fn list_name(session: &str) -> String {
     let plain = !session.is_empty()
         && session.len() <= 100
         && session
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    let name = if plain {
+    if plain {
         format!("s-{session}")
     } else {
         // FNV-1a, 64 bit.
@@ -36,8 +40,7 @@ fn file(home: &Path, session: &str) -> PathBuf {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
         format!("h-{hash:016x}")
-    };
-    folder(home).join(name)
+    }
 }
 
 /// Mark a new store's lists complete: it has no commands yet.

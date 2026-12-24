@@ -6,6 +6,7 @@ use crate::{
     classify::{self, Decision, Skip},
     database,
     journal::{self, Detail, Effect, Journal, Record, State},
+    notices::{self, Kind},
     paths,
     restore::{self, Apply},
     rules::{Beyond, Rule},
@@ -222,14 +223,6 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
     Ok(())
 }
 
-fn session_commands(home: &Path, session: &str, before: u64) -> Result<Vec<(u64, PathBuf)>> {
-    Ok(crate::sessions::commands(home, session)?
-        .into_iter()
-        .filter(|(id, _, _)| *id < before)
-        .map(|(id, folder, _)| (id, folder))
-        .collect())
-}
-
 /// An automatic restore that could not finish: status lists it while it
 /// needs an exit. A pending one is listed as unfinished, so only a
 /// background phase records that kind. After a background phase the
@@ -237,13 +230,16 @@ fn session_commands(home: &Path, session: &str, before: u64) -> Result<Vec<(u64,
 /// already had the message, so its notice starts out read.
 pub fn failed_notice(home: &Path, id: u64, partway: bool, background: bool) {
     let folder = home.join("cmd").join(id.to_string());
-    if !background {
-        let _ = journal::json_write(&folder.join(NOTICE_READ), &true);
+    let read = !background && journal::json_write(&folder.join(NOTICE_READ), &true).is_ok();
+    if !read {
+        notices::expect(home, id, Kind::Failed);
     }
     let _ = journal::json_write(&folder.join(FAILED), &partway);
 }
 const FAILED: &str = "restore-failed";
 const NOTICE_READ: &str = "restore-failed-read";
+/// In the folder of a hold.
+const HOLD_NOTICE_READ: &str = "notice-read";
 
 /// The exit for an automatic restore that could not finish, while it still
 /// needs one: `saqta undo N --resume` while pending, `saqta undo N` until
@@ -260,35 +256,89 @@ pub fn failed_exit(home: &Path, id: u64) -> Option<String> {
     }
 }
 
+/// The command has a failed restore that no command told the agent about.
+pub fn has_failed_notice(home: &Path, id: u64) -> bool {
+    let folder = home.join("cmd").join(id.to_string());
+    folder.join(FAILED).exists() && !folder.join(NOTICE_READ).exists()
+}
+
+/// The command has a hold that nobody was told about.
+pub fn has_held_notice(home: &Path, id: u64) -> bool {
+    let folder = directory(home, id);
+    folder.join("ready").exists() && !folder.join(HOLD_NOTICE_READ).exists()
+}
+
+/// Before a command of `session` runs: give each notice of the commands
+/// before it, once.
 pub fn notices(home: &Path, session: &str) {
-    if let Ok(commands) = session_commands(home, session, u64::MAX) {
-        for (id, folder) in &commands {
-            if let Some(exit) = failed_exit(home, *id)
-                && OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(folder.join(NOTICE_READ))
-                    .is_ok()
-            {
-                sys::write(2, format!("[saqta {id}] An automatic restore after a background job could not finish. The user can run {exit} in their own terminal (details: saqta show {id})\n").as_bytes());
-            }
+    let Ok(waiting) = notices::waiting(home, session) else {
+        return;
+    };
+    for (kind, id) in waiting {
+        let given = match kind {
+            Kind::Failed => give_failed_notice(home, id),
+            Kind::Held => give_held_notice(home, id),
+            Kind::Running => false,
+        };
+        if given {
+            notices::settle(home, session, kind, id);
         }
-        for (id, _) in commands {
-            let folder = directory(home, id);
-            if folder.join("ready").exists()
-                && !closed_by_undo(home, id)
-                && read::<Hold>(&folder.join("plan")).is_ok_and(|p| p.detached)
-                && OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(folder.join("notice-read"))
-                    .is_ok()
-            {
-                sys::write(2, format!("[saqta {id}] Restored files discarded by a background job (details: saqta show {id})\n").as_bytes());
-            }
+    }
+}
+
+/// True when this notice is given, or can't come any more.
+fn give_failed_notice(home: &Path, id: u64) -> bool {
+    let folder = home.join("cmd").join(id.to_string());
+    if !has_failed_notice(home, id) {
+        return folder.join(NOTICE_READ).exists();
+    }
+    let Some(exit) = failed_exit(home, id) else {
+        // Undone, or the restore was finished.
+        return folder.join("undone").exists() || directory(home, id).join("ready").exists();
+    };
+    give(
+        &folder.join(NOTICE_READ),
+        &format!(
+            "[saqta {id}] An automatic restore after a background job could not finish. The user can run {exit} in their own terminal (details: saqta show {id})\n"
+        ),
+    )
+}
+
+/// True when this notice is given, or can't come any more.
+fn give_held_notice(home: &Path, id: u64) -> bool {
+    let folder = directory(home, id);
+    if !has_held_notice(home, id) {
+        return folder.join(HOLD_NOTICE_READ).exists();
+    }
+    if closed_by_undo(home, id) {
+        return true;
+    }
+    match read::<Hold>(&folder.join("plan")) {
+        Ok(plan) if plan.detached => give(
+            &folder.join(HOLD_NOTICE_READ),
+            &format!(
+                "[saqta {id}] Restored files discarded by a background job (details: saqta show {id})\n"
+            ),
+        ),
+        // Its command said it.
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Of the commands that start now, only the one that makes `read` speaks.
+fn give(read: &Path, text: &str) -> bool {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(read)
+    {
+        Ok(_) => {
+            sys::write(2, text.as_bytes());
+            true
         }
+        Err(e) => e.kind() == io::ErrorKind::AlreadyExists,
     }
 }
 
@@ -1174,6 +1224,9 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             }
             journal::synced_json_write(&dir.join("plan"), &plan)?;
         }
+        if plan.detached {
+            notices::expect(home, id, Kind::Held);
+        }
         journal::synced_json_write(&dir.join("ready"), &journal::now())?;
         Ok(())
     });
@@ -1219,7 +1272,7 @@ pub fn dismiss(id: u64) -> Result<i32> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(folder.join("notice-read"))
+        .open(folder.join(HOLD_NOTICE_READ))
     {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
