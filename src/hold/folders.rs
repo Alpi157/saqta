@@ -162,3 +162,23 @@ pub fn closed_folders(home: &Path, id: u64) -> Result<restore::folders::Folders>
     }
     Ok(needed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restore::random::name;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn a_folder_holds_what_a_loop_finds_below_it(
+            names in prop::collection::btree_set(name(), 0..8),
+            folder in name(),
+        ) {
+            let names: BTreeSet<PathBuf> = names.into_iter().map(PathBuf::from).collect();
+            let folder = Path::new(&folder);
+            let plain = names.iter().any(|name| name != folder && name.starts_with(folder));
+            prop_assert_eq!(holds_one(folder, &names), plain);
+        }
+    }
+}
