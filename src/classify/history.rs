@@ -184,6 +184,13 @@ fn read_command(
 ) -> Option<Command> {
     let effects = journal::read_effects(folder).ok()?;
     let mut posts = journal::post_states(folder).ok()?.known;
+    // The states at the names from the end of the command are for undo
+    // (decision 0074). Whose a file is depends on the names in the effects.
+    let named: HashSet<&str> = effects
+        .iter()
+        .flat_map(|e| [e.path.as_str(), e.path2.as_str()])
+        .collect();
+    posts.retain(|name, _| named.contains(name.as_str()));
     let failed = journal::failed_outcomes(folder)?;
     // A held command's restored paths are back to their earlier versions.
     let restored = hold::restored(home, id).ok()?;

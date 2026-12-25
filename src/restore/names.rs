@@ -479,18 +479,22 @@ pub(crate) mod tests {
                 1 => Just("/a%Z1".to_owned()),
             ]
         };
-        (op, names(), names()).prop_map(|(op, path, path2)| Effect {
+        (op, names(), names()).prop_map(|(op, path, path2)| effect_named(op, &path, &path2))
+    }
+
+    pub(crate) fn effect_named(op: &str, path: &str, path2: &str) -> Effect {
+        Effect {
             seq: 1,
             time_ns: 0,
             pid: 0,
             op: op.into(),
-            path,
-            path2,
+            path: path.into(),
+            path2: path2.into(),
             quarantine: String::new(),
             flags: 0,
             note: journal::Detail::default(),
             fault: None,
-        })
+        }
     }
 
     fn under_text(base: &Path, tail: &Path) -> String {

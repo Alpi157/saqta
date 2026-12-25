@@ -6,6 +6,7 @@ mod database;
 mod doctor;
 mod exec;
 mod filter;
+mod finals;
 mod gc;
 mod git;
 #[cfg(debug_assertions)]

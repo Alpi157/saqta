@@ -3,7 +3,8 @@
 //! main lost.
 mod common;
 use common::*;
-use std::{ffi::OsStr, fs, path::PathBuf, process::Output, time::Duration};
+use serde_json::Value;
+use std::{collections::BTreeMap, ffi::OsStr, fs, path::PathBuf, process::Output, time::Duration};
 
 /// A project below its own home folder, with a repository of its own: the
 /// rules hold deletions there.
@@ -39,6 +40,10 @@ impl Project {
         };
         project.person("git --no-optional-locks init -q .");
         project
+    }
+
+    fn home(&self) -> PathBuf {
+        PathBuf::from(&self.s.env[OsStr::new("SAQTA_HOME")])
     }
 
     /// Files as they are before the first command.
@@ -267,5 +272,31 @@ fn e1_a_link_where_only_a_new_file_was() {
     if !o.status.success() {
         assert!(said.contains("changed after automatic restore"), "{said}");
         assert_tree(&before, &t.p);
+    }
+}
+
+// ------------------------------------------------- the required behavior
+
+/// Point 2: the record says how each thing was at its last name.
+#[test]
+fn p02_the_record_has_the_last_names() {
+    let t = Project::new("p02-record");
+    t.seed(&[("b/f", "f\n")]);
+    t.agent("mkdir -p s/t; echo g > s/t/g; echo x > s/t/gone; rm s/t/gone; mv s r; echo x >> b/f; mv b a; mv a c");
+    let posts = fs::read_to_string(t.home().join("cmd/1/post.log")).unwrap();
+    let posts: BTreeMap<String, Value> = posts
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|post| (post["path"].as_str().unwrap().into(), post["state"].clone()))
+        .collect();
+    let at = |name: &str| posts.get(t.p.join(name).to_str().unwrap());
+    for name in ["r", "r/t", "r/t/g", "c", "c/f"] {
+        assert!(
+            at(name).is_some_and(|state| state["size"].is_u64()),
+            "{name}: {posts:?}"
+        );
+    }
+    for name in ["r/t/gone", "s", "s/t/g", "b", "b/f", "a"] {
+        assert_eq!(at(name), Some(&Value::Null), "{name}");
     }
 }

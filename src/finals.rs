@@ -1,0 +1,401 @@
+//! Where the things that a command touched are when it ends (decision 0074).
+//!
+//! The effect log names each thing as it was called at that moment. When the
+//! command renames a folder above it later, the thing has another name in the
+//! end, and so has a name that the command left empty. This follows them all.
+//!
+//! The names are a tree of path components. A rename moves one branch, so it
+//! costs the same for a folder with many names below it as for one with none.
+use crate::journal::{self, Effect};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    ffi::OsString,
+    io, mem,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// What the tree keeps at a name.
+pub trait Mark: Default {
+    /// A branch landed on names that are there already. `moved` came with it.
+    fn land(there: Self, moved: Self) -> Self;
+}
+
+struct Node<M> {
+    below: HashMap<OsString, usize>,
+    mark: Option<M>,
+}
+
+impl<M> Default for Node<M> {
+    fn default() -> Self {
+        Self {
+            below: HashMap::new(),
+            mark: None,
+        }
+    }
+}
+
+pub struct Tree<M> {
+    /// The first one is the root. A branch that was joined into another one
+    /// leaves empty nodes.
+    nodes: Vec<Node<M>>,
+}
+
+impl<M> Default for Tree<M> {
+    fn default() -> Self {
+        Self {
+            nodes: vec![Node::default()],
+        }
+    }
+}
+
+impl<M: Mark> Tree<M> {
+    fn grow(&mut self) -> usize {
+        self.nodes.push(Node::default());
+        self.nodes.len() - 1
+    }
+
+    fn node(&mut self, path: &Path) -> usize {
+        let mut at = 0;
+        for part in path.components().map(|part| part.as_os_str()) {
+            at = match self.nodes[at].below.get(part) {
+                Some(&next) => next,
+                None => {
+                    let next = self.grow();
+                    self.nodes[at].below.insert(part.to_owned(), next);
+                    next
+                }
+            };
+        }
+        at
+    }
+
+    /// The mark at `path`.
+    pub fn at(&mut self, path: &Path) -> &mut M {
+        let node = self.node(path);
+        self.nodes[node].mark.get_or_insert_with(M::default)
+    }
+
+    /// Take the branch at `path` out of the tree.
+    fn take(&mut self, path: &Path) -> Option<usize> {
+        let (parent, name) = (path.parent()?, path.file_name()?);
+        let parent = self.node(parent);
+        self.nodes[parent].below.remove(name)
+    }
+
+    /// Put a branch at `path`, and join it with what is there.
+    fn put(&mut self, path: &Path, branch: usize) {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let parent = self.node(parent);
+        let there = self.nodes[parent].below.remove(name);
+        let joined = there.map_or(branch, |there| self.land(there, branch));
+        self.nodes[parent].below.insert(name.to_owned(), joined);
+    }
+
+    /// Join the branch `moved` with the one that is `there`, and return the
+    /// result. Only names that both have cost anything, and of two folders
+    /// only the one with fewer names is gone through.
+    fn land(&mut self, there: usize, moved: usize) -> usize {
+        let mut open = vec![(there, moved)];
+        while let Some((there, moved)) = open.pop() {
+            let mut landed = mem::take(&mut self.nodes[moved]);
+            let into = &mut self.nodes[there];
+            into.mark = match (into.mark.take(), landed.mark) {
+                (Some(old), new) => Some(M::land(old, new.unwrap_or_default())),
+                (None, new) => new,
+            };
+            // Go through the smaller one, whichever it is.
+            let swapped = landed.below.len() > into.below.len();
+            if swapped {
+                mem::swap(&mut landed.below, &mut into.below);
+            }
+            for (name, node) in landed.below {
+                match self.nodes[there].below.entry(name) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(node);
+                    }
+                    Entry::Occupied(mut slot) if swapped => {
+                        // The joined branch is always the one that was there.
+                        let moved = slot.insert(node);
+                        open.push((node, moved));
+                    }
+                    Entry::Occupied(slot) => open.push((*slot.get(), node)),
+                }
+            }
+        }
+        there
+    }
+
+    /// `from` was renamed to `to`, or exchanged with it.
+    pub fn moved(&mut self, from: &Path, to: &Path, exchange: bool) {
+        // The kernel refuses this one. Its outcome can still be unknown.
+        if from.starts_with(to) || to.starts_with(from) {
+            return;
+        }
+        let branch = self.take(from);
+        if exchange && let Some(other) = self.take(to) {
+            self.put(from, other);
+        }
+        if let Some(branch) = branch {
+            self.put(to, branch);
+        }
+    }
+
+    /// Every marked name, with its mark.
+    pub fn into_marks(mut self) -> Vec<(PathBuf, M)> {
+        let mut found = Vec::new();
+        let mut open = vec![(PathBuf::new(), 0)];
+        while let Some((path, at)) = open.pop() {
+            let node = mem::take(&mut self.nodes[at]);
+            for (name, next) in node.below {
+                open.push((path.join(name), next));
+            }
+            if let Some(mark) = node.mark {
+                found.push((path, mark));
+            }
+        }
+        found
+    }
+}
+
+impl Mark for () {
+    fn land((): (), (): ()) {}
+}
+
+/// The names that a running command touched, for its end. The journal adds
+/// each effect as it writes it, so the end of the command reads no log.
+#[derive(Default)]
+pub struct Touched {
+    steps: Vec<Step>,
+    /// The names since the last rename: a name that comes again is one step.
+    recent: HashSet<Arc<Path>>,
+    /// The calls that failed. A rename among them moved nothing.
+    failed: HashSet<u64>,
+    renamed: bool,
+}
+
+enum Step {
+    Name(Arc<Path>),
+    Moved {
+        seq: u64,
+        from: Arc<Path>,
+        to: Arc<Path>,
+        exchange: bool,
+    },
+}
+
+impl Touched {
+    /// Add an effect that got its number.
+    pub fn add(&mut self, e: &Effect) -> io::Result<()> {
+        if e.note.lookup_failed {
+            // Its names could not be read.
+            return Ok(());
+        }
+        let mut names = Vec::with_capacity(2);
+        for name in [&e.path, &e.path2] {
+            if !name.is_empty() {
+                names.push(Arc::<Path>::from(journal::path(name)?));
+            }
+        }
+        if let ("rename" | "exchange", [from, to]) = (e.op.as_str(), names.as_slice()) {
+            self.steps.push(Step::Moved {
+                seq: e.seq,
+                from: Arc::clone(from),
+                to: Arc::clone(to),
+                exchange: e.op == "exchange",
+            });
+            self.renamed = true;
+            // Moved away, a name can come again and mean something else.
+            self.recent.clear();
+        }
+        for name in names {
+            if self.recent.insert(Arc::clone(&name)) {
+                self.steps.push(Step::Name(name));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn failed(&mut self, seq: u64) {
+        self.failed.insert(seq);
+    }
+
+    /// Every name that the command touched, and the names that these things
+    /// have now, each once.
+    pub fn names(&self) -> HashSet<PathBuf> {
+        let mut names: HashSet<PathBuf> = self
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Name(name) => Some(name.to_path_buf()),
+                Step::Moved { .. } => None,
+            })
+            .collect();
+        if !self.renamed {
+            return names;
+        }
+        let mut tree = Tree::<()>::default();
+        for step in &self.steps {
+            match step {
+                Step::Name(name) => {
+                    tree.at(name);
+                }
+                Step::Moved {
+                    seq,
+                    from,
+                    to,
+                    exchange,
+                } => {
+                    if !self.failed.contains(seq) {
+                        tree.moved(from, to, *exchange);
+                    }
+                }
+            }
+        }
+        names.extend(tree.into_marks().into_iter().map(|(name, ())| name));
+        names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restore::random;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+
+    fn numbered(effects: Vec<Effect>) -> Vec<Effect> {
+        let mut effects = effects;
+        // Only effects that a command can have: with names that can be read,
+        // and two of them where a call takes two.
+        effects.retain(|e| {
+            let two = matches!(e.op.as_str(), "rename" | "exchange");
+            let named = |name: &String| !name.is_empty() && journal::path(name).is_ok();
+            named(&e.path) && (named(&e.path2) || !two)
+        });
+        for (at, e) in effects.iter_mut().enumerate() {
+            if !matches!(e.op.as_str(), "rename" | "exchange") {
+                e.path2.clear();
+            }
+            e.seq = at as u64 + 1;
+            e.note.before = Some(random::state(at as u64));
+            e.note.before2 = Some(random::state(at as u64 + 100));
+        }
+        effects
+    }
+
+    /// The plain definition of a rename: look at every name.
+    fn plain_moved<T>(
+        names: BTreeMap<PathBuf, T>,
+        from: &Path,
+        to: &Path,
+        exchange: bool,
+        land: impl Fn(Option<T>, Option<T>) -> T,
+    ) -> BTreeMap<PathBuf, T> {
+        if from.starts_with(to) || to.starts_with(from) {
+            return names;
+        }
+        let under = |base: &Path, tail: &Path| base.components().chain(tail.components()).collect();
+        let (mut stay, mut moved) = (BTreeMap::new(), BTreeMap::<PathBuf, T>::new());
+        for (name, value) in names {
+            if let Ok(tail) = name.strip_prefix(from) {
+                moved.insert(under(to, tail), value);
+            } else if exchange && let Ok(tail) = name.strip_prefix(to) {
+                moved.insert(under(from, tail), value);
+            } else {
+                stay.insert(name, value);
+            }
+        }
+        // A folder that came along without a mark of its own is there too.
+        let folders: HashSet<PathBuf> = moved
+            .keys()
+            .flat_map(|name| name.ancestors().skip(1))
+            .filter(|above| above.starts_with(to) || exchange && above.starts_with(from))
+            .map(Path::to_path_buf)
+            .collect();
+        for folder in folders {
+            if !moved.contains_key(&folder)
+                && let Some(there) = stay.remove(&folder)
+            {
+                stay.insert(folder, land(Some(there), None));
+            }
+        }
+        for (name, value) in moved {
+            let there = stay.remove(&name);
+            stay.insert(name, land(there, Some(value)));
+        }
+        stay
+    }
+
+    /// One step for each name and rename would be 400 million here.
+    #[test]
+    fn many_renames_of_many_names() {
+        const MANY: u64 = 20_000;
+        let root = random::effect_named("create", "/p/t", "");
+        let mut effects = vec![root];
+        for i in 0..MANY {
+            effects.push(random::effect_named(
+                "create",
+                &format!("/p/t/d{}/f{i}", i / 100),
+                "",
+            ));
+        }
+        for i in 0..MANY {
+            let names = ["/p/t", "/p/u"];
+            let (from, to) = (names[i as usize % 2], names[(i as usize + 1) % 2]);
+            effects.push(random::effect_named("rename", from, to));
+        }
+        effects.push(random::effect_named("rename", "/p/t", "/p/v"));
+        for (at, e) in effects.iter_mut().enumerate() {
+            e.seq = at as u64 + 1;
+        }
+        let started = std::time::Instant::now();
+        let mut touched = Touched::default();
+        for e in &effects {
+            touched.add(e).unwrap();
+        }
+        assert!(touched.names().contains(Path::new("/p/v/d0/f0")));
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        #[test]
+        fn names_are_followed_like_by_looking_at_each(
+            effects in proptest::collection::vec(random::effect(), 0..14),
+            failed in proptest::collection::hash_set(1..15u64, 0..4),
+        ) {
+            let effects = numbered(effects);
+            let mut now: BTreeMap<PathBuf, ()> = BTreeMap::new();
+            for e in effects.iter().filter(|e| !failed.contains(&e.seq)) {
+                let path = journal::path(&e.path).unwrap();
+                if !e.path2.is_empty() {
+                    let path2 = journal::path(&e.path2).unwrap();
+                    let exchange = e.op == "exchange";
+                    now = plain_moved(now, &path, &path2, exchange, |_, _| ());
+                    now.insert(path2, ());
+                }
+                now.insert(path, ());
+            }
+
+            // It may know more names, never fewer.
+            let mut touched = Touched::default();
+            for e in &effects {
+                touched.add(e).unwrap();
+                if failed.contains(&e.seq) {
+                    touched.failed(e.seq);
+                }
+            }
+            let names = touched.names();
+            for name in now.keys() {
+                prop_assert!(names.contains(name), "{}", name.display());
+            }
+            for e in &effects {
+                prop_assert!(names.contains(&journal::path(&e.path).unwrap()));
+            }
+        }
+    }
+}
