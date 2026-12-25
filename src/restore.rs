@@ -1515,9 +1515,13 @@ fn restore_effects(
         undo.recovery.completed_through = Some(e.seq);
         // The next plan checkpoints this completion before its first mutation.
         // If killed first, replay recognizes the last action from its identities.
-        // A path left as it is (a changed kept copy, or a rename or exchange whose input is gone) was
+        // A path left as it is (a changed kept copy, a grown file without its
+        // original bytes, or a rename or exchange whose input is gone) was
         // not restored.
-        if undo.recovery.changed_preimages.contains(&e.seq) || undo.recovery.noted {
+        if undo.recovery.changed_preimages.contains(&e.seq)
+            || undo.lost_prefixes.contains(&e.seq)
+            || undo.recovery.noted
+        {
             continue;
         }
         summary.record(e);
@@ -2133,6 +2137,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             .iter()
             .rev()
             .filter(|e| r.outcomes.get(&e.seq) != Some(&false))
+            .filter(|e| !changed_preimages.contains(&e.seq))
         {
             summary.record(e);
             if verbose && !matches!(e.op.as_str(), "blocked" | "not protected" | "expired") {

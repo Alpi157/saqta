@@ -176,6 +176,23 @@ fn c4_a_command_in_between_that_took_nothing_away() {
     }
 }
 
+#[test]
+fn c5_a_file_left_as_it_is_does_not_count_as_restored() {
+    let t = Project::new("c5");
+    if !python(&t.s) {
+        return;
+    }
+    t.seed(&[("d/f", ORIGINAL), ("d/h", "h\n")]);
+    t.agent(&format!("{GROW}; rm d/h"));
+    t.person("echo mine > new; mv new d/f");
+    let o = t.ok(&["undo", "1", "--force", "--verbose"]);
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(said.contains("left as it is"), "{said}");
+    assert!(said.contains("restored deleted files: 1"), "{said}");
+    assert!(!said.contains("restored modified files"), "{said}");
+    assert!(!said.contains("restored size"), "{said}");
+}
+
 // ------------------------------------------------------- problems D and E
 
 /// `saqta release` refuses, names `path` and changes nothing.
