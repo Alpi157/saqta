@@ -185,7 +185,9 @@ pub fn restored(home: &Path, id: u64) -> Result<Option<(BTreeSet<u64>, Posts)>> 
     Ok(Some((plan.effects, posts)))
 }
 
-pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> Result<()> {
+/// Leave out what the command's hold took back. Returns what the hold left at
+/// its names.
+pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> Result<Posts> {
     let folder = directory(home, record.meta.id);
     if folder.join("ready").exists() {
         let plan: Hold = read(&folder.join("plan"))?;
@@ -225,8 +227,9 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
                 posts.insert(recorded.clone(), state.clone());
             }
         }
+        return Ok(restored);
     }
-    Ok(())
+    Ok(Posts::new())
 }
 
 /// An automatic restore that could not finish: status lists it while it
@@ -1190,6 +1193,8 @@ pub fn resume(home: &Path, record: Record, force: bool) -> Result<()> {
 fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, bool) {
     let id = record.meta.id;
     let dir = directory(home, id);
+    // While all effects are there.
+    let again = folders::made_again(&record);
     let mut plan: Hold = match read(&dir.join("plan")) {
         Ok(plan) => plan,
         Err(e) => return (Err(e), false),
@@ -1212,6 +1217,7 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             automatic: true,
             seal: Some(&dir.join("restored-posts")),
             folders: folders.clone(),
+            ended: restore::newer::Ended::default(),
         },
     );
     let result = result.and_then(|_| {
@@ -1225,6 +1231,7 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             }
             journal::synced_json_write(&dir.join("plan"), &plan)?;
         }
+        plan.note_standing(home, id, &again);
         if plan.detached {
             notices::expect(home, id, Kind::Held);
         }
@@ -1412,6 +1419,7 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
             automatic: true,
             seal: Some(&release.join("released-posts")),
             folders,
+            ended: restore::newer::Ended::default(),
         },
     )?;
     let posts: Posts = read(&release.join("released-posts"))?;

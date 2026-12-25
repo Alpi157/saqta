@@ -42,6 +42,7 @@ fn inspection_and_undo_json_errors_identify_the_source_file() {
         (&["undo", "1"], "cmd/1/recovered-post.json"),
         (&["undo", "1"], "undo-posts.json"),
         (&["undo", "1"], "undo-aliases.json"),
+        (&["undo", "1"], "undo-folders.log"),
         (&["undo", "1"], "undo-data-handles.json"),
         (&["status"], "codex-installs.json"),
         (&["status"], "last-gc"),

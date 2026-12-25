@@ -120,3 +120,25 @@ fn a_killed_undo_keeps_what_a_resume_needs_until_it_is_done() {
     assert_eq!(there(), [false; 3]);
     assert_tree(&before, &p);
 }
+
+/// gc can't shorten a damaged record of folders. It goes on, leaves the file
+/// as it is, and undo names it.
+#[test]
+fn gc_leaves_a_damaged_record_of_folders() {
+    let (s, p) = capture_fixture("records-folders");
+    assert_success(&script(&s, &p, "mkdir a; echo x > a/x"));
+    assert_success(&script(&s, &p, "rm -r a"));
+    assert_success(&run(s.saqta(&["undo", "2"])));
+    let log = home(&s).join("undo-folders.log");
+    let good = fs::read_to_string(&log).unwrap();
+    let damaged = format!("not json\n{good}");
+    fs::write(&log, &damaged).unwrap();
+    assert_success(&run(s.saqta(&["gc"])));
+    assert_eq!(fs::read_to_string(&log).unwrap(), damaged);
+    let o = run(s.saqta(&["undo", "1"]));
+    assert_eq!(o.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&o.stderr).contains(&encoded_path(&log)));
+    fs::write(&log, good).unwrap();
+    assert_success(&run(s.saqta(&["undo", "1"])));
+    assert!(!p.join("a").exists());
+}

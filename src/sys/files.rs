@@ -442,6 +442,15 @@ pub fn flock_exclusive(fd: i32, nonblocking: bool) -> io::Result<()> {
         }
     }
 }
+pub fn flock_shared(fd: i32) -> io::Result<()> {
+    loop {
+        // SAFETY: flock only changes the lock associated with fd.
+        match cv(unsafe { libc::flock(fd, libc::LOCK_SH) }) {
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+            other => return other.map(|_| ()),
+        }
+    }
+}
 pub fn unlock(fd: i32) {
     // SAFETY: kernel validates fd; unlocking does not access process memory.
     unsafe {

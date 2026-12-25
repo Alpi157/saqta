@@ -6,6 +6,7 @@ pub mod folders;
 pub(crate) mod kept;
 mod known;
 mod names;
+pub mod newer;
 #[cfg(test)]
 pub(crate) use names::tests as random;
 mod origins;
@@ -13,6 +14,7 @@ mod others;
 mod prefixes;
 mod relocate;
 mod removed;
+pub(crate) mod stands;
 mod steps;
 mod units;
 mod unreached;
@@ -151,6 +153,8 @@ struct Recovery {
 struct Undo {
     home: PathBuf,
     data_handles: BTreeMap<String, State>,
+    /// The record of folders that stand for others, once there is one to add.
+    stands: Option<stands::Log>,
     root: OwnedFd,
     qfd: Rc<OwnedFd>,
     backup_fd: Rc<OwnedFd>,
@@ -781,12 +785,23 @@ impl Undo {
         restored: &BTreeMap<String, State>,
         observations: BTreeMap<String, Option<State>>,
     ) -> io::Result<()> {
-        let mut observations: BTreeMap<PathBuf, Option<State>> = observations
+        let earlier: BTreeMap<PathBuf, Option<State>> = observations
             .into_iter()
             .map(|(name, state)| Ok((journal::path(&name)?, state)))
             .collect::<io::Result<_>>()?;
+        let mut observations = earlier.clone();
         for e in applied_effects(r).rev() {
             reverse_names(&mut observations, e)?;
+        }
+        // One from before the command has the name that is right again now.
+        // It stays when the folder is still exactly the one that was seen.
+        for (path, state) in earlier {
+            if state.is_some()
+                && observations.get(&path) != Some(&state)
+                && self.state(&path).is_ok_and(|now| now == state)
+            {
+                observations.insert(path, state);
+            }
         }
         let mut observations: BTreeMap<String, Option<State>> = observations
             .into_iter()
@@ -795,19 +810,22 @@ impl Undo {
         let mut parents = HashSet::new();
         for e in &r.effects {
             for name in [&e.path, &e.path2].into_iter().filter(|s| !s.is_empty()) {
-                let p = journal::path(name)?;
-                parents.extend(p.ancestors().skip(1).map(Path::to_owned));
+                newer::add_folders(journal::path(name)?.parent(), &mut parents);
             }
         }
+        // The command can have changed a folder under a name that it only
+        // had for a moment.
+        newer::parents_after_undo(r, &mut parents);
         // Reverse exchanges can move a changed directory below an ancestor
         // whose name also moved. Observe its final name, not just effect paths.
         for (name, before) in restored {
             let p = journal::path(name)?;
-            parents.extend(
-                p.ancestors()
-                    .skip(usize::from(!before.directory()))
-                    .map(Path::to_owned),
-            );
+            let folder = if before.directory() {
+                Some(p.as_path())
+            } else {
+                p.parent()
+            };
+            newer::add_folders(folder, &mut parents);
         }
         for p in parents {
             if let Ok(Some(mut st)) = self.state(&p)
@@ -1034,15 +1052,8 @@ pub(crate) fn behind_link(root: i32, p: &Path) -> bool {
 pub(crate) fn current_secure(root: i32, p: &Path) -> io::Result<Option<State>> {
     let parent = p
         .parent()
-        .ok_or_else(|| io::Error::other("path has no parent"))?
-        .strip_prefix("/")
-        .map_err(io::Error::other)?;
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let fd = match sys::open_restore_parent(root, &cstr(parent.as_os_str())?) {
+        .ok_or_else(|| io::Error::other("path has no parent"))?;
+    let fd = match journal::open_folder(root, parent) {
         Ok(fd) => fd,
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
             return Ok(None);
@@ -1742,8 +1753,32 @@ fn undo(
     let journal::PostStates {
         known: mut posts,
         unknown,
+        late,
     } = journal::post_states(&folder)?;
-    crate::hold::exclude_restored(&home, &mut r, &mut posts)?;
+    let ended = {
+        let is_held = crate::hold::directory(&home, id).join("ready").exists();
+        let last = is_held.then(|| newer::last_names(&r));
+        let restored = crate::hold::exclude_restored(&home, &mut r, &mut posts)?;
+        if let Some(last) = last {
+            newer::after_hold(&r, &last, &restored, &mut posts);
+        }
+        // What the record of a release has at a name can be a whole folder of
+        // the held command.
+        let own = if held == id {
+            HashSet::new()
+        } else {
+            newer::own_names(&journal::load(&home, held)?)
+        };
+        // Once a command has ended, its states are from its end.
+        let late = if r.status == "incomplete" {
+            late.into_iter()
+                .filter(|name| !restored.contains_key(name))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        newer::Ended { late, own }
+    };
     // A path a hold put back has the state it sealed then.
     let unknown = unknown
         .into_keys()
@@ -1767,6 +1802,7 @@ fn undo(
             automatic: false,
             seal: None,
             folders,
+            ended,
         },
     );
     *refusable &= !began;
@@ -1791,6 +1827,8 @@ pub struct Apply<'a> {
     /// Folders that stand and get files back, with the permission bits that
     /// they end with (decision 0069).
     pub folders: Folders,
+    /// What a plain undo has to know about the end of the command.
+    pub ended: newer::Ended,
 }
 
 pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
@@ -1834,6 +1872,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         automatic,
         seal,
         folders,
+        ended,
     } = options;
     let id = r.meta.id;
     let started = Instant::now();
@@ -1888,11 +1927,25 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     } else {
         None
     };
+    // An automatic restore compares its names itself, and a resume has its
+    // plan already.
+    let things = if automatic || resuming {
+        Vec::new()
+    } else {
+        newer::things(&r)
+    };
     let places = match &resumed {
         Some(recovery) => recovery.places.clone(),
         None if automatic => BTreeMap::new(),
-        None => relocate::places(home, root.as_raw_fd(), &r, &posts, &unknown),
+        None => relocate::places(home, root.as_raw_fd(), &r, &posts, &unknown, &things),
     };
+    let moved: BTreeSet<&String> = r
+        .effects
+        .iter()
+        .flat_map(|e| [&e.path, &e.path2])
+        .filter(|name| places.contains_key(*name))
+        .collect();
+    let moved: Vec<String> = moved.into_iter().cloned().collect();
     relocate::relocate(&mut r, &mut posts, &places);
     // A resume compares what the rest of its plan expects with the disk
     // (decision 0052). Over a change, a plain resume refuses before changing
@@ -1920,19 +1973,27 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
         }
     }
-    if !places.is_empty() && !resuming {
+    if !moved.is_empty() && !resuming {
         output.line(format_args!(
             "following {} path(s) the undo of an earlier command moved since",
-            places.len()
+            moved.len()
         ));
         if verbose {
-            for (from, to) in &places {
-                output.line(format_args!("{from}: now at {to}"));
+            for from in &moved {
+                output.line(format_args!("{from}: now at {}", places[from]));
             }
         }
     }
     let observations: std::collections::BTreeMap<String, Option<State>> =
         journal::read_json_optional(&home.join("undo-posts.json"))?.unwrap_or_default();
+    let stands = if automatic {
+        stands::Stands::default()
+    } else {
+        stands::Stands::read(home)?
+    };
+    let check = newer::Check::new(root.as_raw_fd(), &r, &posts, &ended, &observations, &stands);
+    let mut compared = HashSet::new();
+    let mut unrecorded = Vec::new();
     let mut conflicts = Vec::new();
     // Names whose post-state is unknown or missing. They are conflicts
     // that only --force passes, never git-index exceptions.
@@ -1961,6 +2022,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             if name.is_empty() {
                 continue;
             }
+            compared.insert(name.as_str());
             let p = journal::path(name)?;
             let current = current_secure(root.as_raw_fd(), &p);
             if matches!(current, Ok(None))
@@ -1978,15 +2040,13 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                         let matches = if automatic {
                             expected == &current
                         } else {
-                            same_post(expected.as_ref(), current.as_ref())
-                                || (expected.as_ref().is_some_and(State::directory)
-                                    && observations.get(name) == Some(&current))
+                            check.unchanged(name, expected.as_ref(), current.as_ref())
                         };
                         if !matches {
                             conflicts.push(name.clone());
                         }
                     } else if r.status == "incomplete" {
-                        posts.insert(name.clone(), current);
+                        unrecorded.push((name.clone(), current));
                     } else {
                         // The post-state snapshot failed: what the command
                         // left here is unknown.
@@ -2015,6 +2075,8 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
         }
     }
+    conflicts.extend(check.newer(&things, &places, &|name| compared.contains(name)));
+    posts.extend(unrecorded);
     // A path undo must make again under a folder that is gone or is now a
     // file, unless this command brings that folder back: a conflict. --force
     // moves a blocking file aside and makes the folders (`make_parents`).
@@ -2273,6 +2335,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     let mut undo = Undo {
         home: home.to_owned(),
         data_handles,
+        stands: None,
         root,
         qfd: Rc::new(q),
         backup_fd: Rc::new(sys::open_at(
@@ -2281,7 +2344,9 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
             0,
         )?),
-        absent: if resuming {
+        // Over newer work the names may not be as the command left them: one
+        // of them can be below a folder that goes back first.
+        absent: if resuming || !recovery.conflicts.is_empty() {
             HashSet::new()
         } else {
             posts

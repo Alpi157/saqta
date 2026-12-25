@@ -120,6 +120,68 @@ impl Hold {
     }
 }
 
+/// The folders that the command removed and that it made again last, each with
+/// its state from before.
+pub(super) fn made_again(record: &Record) -> BTreeMap<String, State> {
+    let mut found: BTreeMap<&str, (&State, bool)> = BTreeMap::new();
+    for e in &record.effects {
+        if record.outcomes.get(&e.seq) == Some(&false) || e.op == "blocked" {
+            continue;
+        }
+        if e.op == "rmdir"
+            && let Some(before) = &e.note.before
+        {
+            found.entry(&e.path).or_insert((before, false)).1 = false;
+        } else if e.op == "create"
+            && let Some((_, there)) = found.get_mut(e.path.as_str())
+        {
+            *there = true;
+        }
+    }
+    found
+        .into_iter()
+        .filter(|(_, (_, there))| *there)
+        .map(|(name, (before, _))| (name.to_owned(), before.clone()))
+        .collect()
+}
+
+impl Hold {
+    /// A folder that the command made `again` and that the hold leaves
+    /// standing stands for the one from before (decision 0074). One that
+    /// another program made since does not. Without this note a later undo
+    /// refuses, so a failure never stops the hold.
+    pub(super) fn note_standing(&self, home: &Path, id: u64, again: &BTreeMap<String, State>) {
+        let folder = home.join("cmd").join(id.to_string());
+        let note = || -> Result<()> {
+            let names: Vec<&String> = self
+                .folders
+                .keys()
+                .filter(|name| again.contains_key(*name))
+                .collect();
+            if names.is_empty() {
+                return Ok(());
+            }
+            let root = root()?;
+            let left = journal::post_states(&folder)?.known;
+            let mut log = restore::stands::Log::open(home)?;
+            for name in names {
+                let now = restore::current_unfollowed(root.as_raw_fd(), &journal::path(name)?)?;
+                if let Some(now) = now
+                    && let Some(Some(left)) = left.get(name)
+                    && now.directory()
+                    && restore::stands::Folder::of(&now).is(&restore::stands::Folder::of(left))
+                {
+                    log.add(&now, &again[name])?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = note() {
+            journal::warn_at(&folder, &format!("folder record: {e:#}"));
+        }
+    }
+}
+
 /// For `saqta show`: the folders whose permissions the hold of command `id`
 /// could not set, because they belong to another user, each with its bits
 /// after the restore and before the command.

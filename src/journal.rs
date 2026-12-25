@@ -468,6 +468,9 @@ impl Post {
 pub struct PostStates {
     pub known: BTreeMap<String, Option<State>>,
     pub unknown: BTreeMap<String, String>,
+    /// Paths whose state was only read when Saqta first looked at a command
+    /// that never ended. Someone else may have changed them before that.
+    pub late: BTreeSet<String>,
 }
 impl PostStates {
     fn insert(&mut self, post: Post) {
@@ -1322,12 +1325,15 @@ pub fn post_states(folder: &Path) -> Result<PostStates> {
     let mut states = PostStates::default();
     if let Some(posts) = read_json_optional::<Vec<Post>>(&folder.join("recovered-post.json"))? {
         for p in posts {
+            states.late.insert(p.path.clone());
             states.insert(p);
         }
     }
     if let Ok(text) = fs::read_to_string(folder.join("post.log")) {
         for line in text.lines() {
-            states.insert(parse_json(&folder.join("post.log"), line.as_bytes())?);
+            let post: Post = parse_json(&folder.join("post.log"), line.as_bytes())?;
+            states.late.remove(&post.path);
+            states.insert(post);
         }
     }
     Ok(states)

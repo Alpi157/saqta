@@ -6,7 +6,7 @@
 //!
 //! The names are a tree of path components. A rename moves one branch, so it
 //! costs the same for a folder with many names below it as for one with none.
-use crate::journal::{self, Effect};
+use crate::journal::{self, Effect, State};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     ffi::OsString,
@@ -259,6 +259,127 @@ impl Touched {
     }
 }
 
+/// One of the two names of an effect.
+pub type Side = (u64, bool);
+
+/// What a command left at a name, as far as its effects say.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Left<'r> {
+    /// They don't say it: the thing was there and stayed.
+    #[default]
+    Unknown,
+    /// Something that the command made.
+    Made,
+    /// What it moved there, with the state from before.
+    Moved(Option<&'r State>),
+    /// Nothing: it removed or moved away what had this state.
+    Empty(Option<&'r State>),
+}
+
+/// What is known about one name at the end of a command.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct End<'r> {
+    /// The last effect that named this thing, and which of its names it is.
+    pub last: Side,
+    pub left: Left<'r>,
+}
+
+impl Mark for End<'_> {
+    /// What came with a folder is there now. The command had removed what was
+    /// there before: a folder only lands on an empty one.
+    fn land(there: Self, moved: Self) -> Self {
+        Self {
+            last: if moved == Self::default() {
+                there.last
+            } else {
+                moved.last
+            },
+            left: moved.left,
+        }
+    }
+}
+
+/// The names that `effects`, a command's successful ones in order, have when
+/// it is over.
+pub fn ends<'r>(effects: impl IntoIterator<Item = &'r Effect>) -> Vec<(PathBuf, End<'r>)> {
+    let mut tree = Tree::<End<'r>>::default();
+    for e in effects {
+        let (Ok(path), Ok(path2)) = (journal::path(&e.path), journal::path(&e.path2)) else {
+            continue;
+        };
+        let before = e.note.before.as_ref();
+        let (first, second) = ((e.seq, false), (e.seq, true));
+        let mut set = |path: &Path, last: Side, left: Option<Left<'r>>| {
+            let end = tree.at(path);
+            end.last = last;
+            if let Some(left) = left {
+                end.left = left;
+            }
+        };
+        match e.op.as_str() {
+            "create" => set(&path, first, Some(Left::Made)),
+            "delete" | "rmdir" => set(&path, first, Some(Left::Empty(before))),
+            "rename" | "exchange" => {
+                // Something that the command made is still that.
+                let made = |tree: &mut Tree<End<'r>>, path: &Path| tree.at(path).left == Left::Made;
+                let as_moved = |made: bool, before| match made {
+                    true => Left::Made,
+                    false => Left::Moved(before),
+                };
+                let exchange = e.op == "exchange";
+                let (this, other) = (made(&mut tree, &path), made(&mut tree, &path2));
+                tree.moved(&path, &path2, exchange);
+                *tree.at(&path2) = End {
+                    last: second,
+                    left: as_moved(this, before),
+                };
+                *tree.at(&path) = End {
+                    last: first,
+                    left: if exchange {
+                        as_moved(other, e.note.before2.as_ref())
+                    } else {
+                        Left::Empty(before)
+                    },
+                };
+            }
+            // Its content changed, or Saqta could not say what happened.
+            _ => {
+                for (path, last) in [(&path, first), (&path2, second)] {
+                    if !path.as_os_str().is_empty() {
+                        set(path, last, None);
+                    }
+                }
+            }
+        }
+    }
+    tree.into_marks()
+}
+
+/// The names that `effects`, a command's successful ones in order, had before
+/// it ran, also those where nothing was yet: the folder around such a name
+/// changes too. A name below a folder that the command made stays as it is.
+pub fn before<'r>(effects: impl DoubleEndedIterator<Item = &'r Effect>) -> Vec<PathBuf> {
+    let mut tree = Tree::<()>::default();
+    for e in effects.rev() {
+        let names = [&e.path, &e.path2].map(|name| journal::path(name).ok());
+        let [Some(path), Some(path2)] = names else {
+            continue;
+        };
+        if matches!(e.op.as_str(), "rename" | "exchange") {
+            tree.moved(&path2, &path, e.op == "exchange");
+        }
+        for path in [&path, &path2] {
+            if !path.as_os_str().is_empty() {
+                tree.at(path);
+            }
+        }
+    }
+    tree.into_marks()
+        .into_iter()
+        .map(|(name, ())| name)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +450,79 @@ mod tests {
         stay
     }
 
+    fn plain_ends(effects: &[Effect]) -> BTreeMap<PathBuf, End<'_>> {
+        let mut names: BTreeMap<PathBuf, End<'_>> = BTreeMap::new();
+        for e in effects {
+            let path = journal::path(&e.path).unwrap();
+            let before = e.note.before.as_ref();
+            let left = match e.op.as_str() {
+                "create" => Left::Made,
+                "delete" | "rmdir" => Left::Empty(before),
+                "rename" | "exchange" => {
+                    let path2 = journal::path(&e.path2).unwrap();
+                    let exchange = e.op == "exchange";
+                    let a = names.get(&path).map(|end| end.left);
+                    let b = names.get(&path2).map(|end| end.left);
+                    names = plain_moved(names, &path, &path2, exchange, |there, moved| {
+                        match (there, moved) {
+                            (Some(there), None) => End {
+                                last: there.last,
+                                left: Left::Unknown,
+                            },
+                            (_, Some(moved)) => moved,
+                            (None, None) => unreachable!(),
+                        }
+                    });
+                    let came = |left, before| match left {
+                        Some(Left::Made) => Left::Made,
+                        _ => Left::Moved(before),
+                    };
+                    names.insert(
+                        path2,
+                        End {
+                            last: (e.seq, true),
+                            left: came(a, before),
+                        },
+                    );
+                    if exchange {
+                        came(b, e.note.before2.as_ref())
+                    } else {
+                        Left::Empty(before)
+                    }
+                }
+                _ => names.get(&path).map_or(Left::Unknown, |end| end.left),
+            };
+            names.insert(
+                path,
+                End {
+                    last: (e.seq, false),
+                    left,
+                },
+            );
+        }
+        names
+    }
+
+    fn plain_before(effects: &[Effect]) -> HashSet<PathBuf> {
+        let mut names: BTreeMap<PathBuf, ()> = BTreeMap::new();
+        for e in effects.iter().rev() {
+            if matches!(e.op.as_str(), "rename" | "exchange") {
+                let (to, from) = (
+                    journal::path(&e.path).unwrap(),
+                    journal::path(&e.path2).unwrap(),
+                );
+                names = plain_moved(names, &from, &to, e.op == "exchange", |_, _| ());
+            }
+            for name in [&e.path, &e.path2]
+                .into_iter()
+                .filter(|name| !name.is_empty())
+            {
+                names.insert(journal::path(name).unwrap(), ());
+            }
+        }
+        names.into_keys().collect()
+    }
+
     /// One step for each name and rename would be 400 million here.
     #[test]
     fn many_renames_of_many_names() {
@@ -357,6 +551,9 @@ mod tests {
             touched.add(e).unwrap();
         }
         assert!(touched.names().contains(Path::new("/p/v/d0/f0")));
+        let ends: BTreeMap<_, _> = ends(&effects).into_iter().collect();
+        assert_eq!(ends[Path::new("/p/v/d0/f0")].left, Left::Made);
+        assert!(before(effects.iter()).len() > MANY as usize);
         assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     }
 
@@ -369,18 +566,17 @@ mod tests {
             failed in proptest::collection::hash_set(1..15u64, 0..4),
         ) {
             let effects = numbered(effects);
-            let mut now: BTreeMap<PathBuf, ()> = BTreeMap::new();
-            for e in effects.iter().filter(|e| !failed.contains(&e.seq)) {
-                let path = journal::path(&e.path).unwrap();
-                if !e.path2.is_empty() {
-                    let path2 = journal::path(&e.path2).unwrap();
-                    let exchange = e.op == "exchange";
-                    now = plain_moved(now, &path, &path2, exchange, |_, _| ());
-                    now.insert(path2, ());
-                }
-                now.insert(path, ());
-            }
+            let applied: Vec<Effect> = effects
+                .iter()
+                .filter(|e| !failed.contains(&e.seq))
+                .cloned()
+                .collect();
+            let ends: BTreeMap<_, _> = ends(&applied).into_iter().collect();
+            prop_assert_eq!(&ends, &plain_ends(&applied));
+            let found: HashSet<_> = before(applied.iter()).into_iter().collect();
+            prop_assert_eq!(found, plain_before(&applied));
 
+            // The journal follows the names too, before it knows all outcomes.
             // It may know more names, never fewer.
             let mut touched = Touched::default();
             for e in &effects {
@@ -390,7 +586,7 @@ mod tests {
                 }
             }
             let names = touched.names();
-            for name in now.keys() {
+            for name in ends.keys() {
                 prop_assert!(names.contains(name), "{}", name.display());
             }
             for e in &effects {

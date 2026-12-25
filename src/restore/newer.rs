@@ -1,0 +1,360 @@
+//! What is newer than a command (decision 0074): everything that a person,
+//! another program or a later command that is not undone did after it ended.
+//! A plain undo refuses over it before it changes anything.
+//!
+//! Each thing that the command touched is looked at under the name that it
+//! has when the command is over (`finals`). It counts as unchanged when it is
+//! as the command left it, or for a folder, as an undo or a hold left that
+//! same folder since. A folder that the command made may hold nothing else
+//! than what the command put there.
+use super::{stands::Stands, *};
+use crate::finals::{self, Left, Side};
+
+type Posts = BTreeMap<String, Option<State>>;
+
+/// What the record of a command says beyond its effects and states.
+#[derive(Default)]
+pub struct Ended {
+    /// Paths of a command that never ended whose state was only read later:
+    /// someone may have changed them before that.
+    pub late: BTreeSet<String>,
+    /// Other names that are the command's own.
+    pub own: HashSet<PathBuf>,
+}
+
+/// Something that the command touched, or a name that it left empty.
+pub(super) struct Thing {
+    /// Where it was when the command ended, as in the records.
+    pub(super) name: String,
+    path: PathBuf,
+    left: Kind,
+    /// Its state before the command moved or removed it.
+    was: Option<State>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// It was there and stayed.
+    Kept,
+    Made,
+    Moved,
+    /// Nothing is there.
+    Gone,
+}
+
+/// The effects that did something, or may have.
+fn happened(r: &journal::Record) -> impl DoubleEndedIterator<Item = &Effect> {
+    r.effects.iter().filter(|e| {
+        e.op != "blocked" && !e.note.lookup_failed && r.outcomes.get(&e.seq) != Some(&false)
+    })
+}
+
+/// Where the things that the command touched are when it is over.
+pub(super) fn things(r: &journal::Record) -> Vec<Thing> {
+    finals::ends(happened(r))
+        .into_iter()
+        .map(|(path, end)| {
+            let (left, was) = match end.left {
+                Left::Unknown => (Kind::Kept, None),
+                Left::Made => (Kind::Made, None),
+                Left::Moved(was) => (Kind::Moved, was),
+                Left::Empty(was) => (Kind::Gone, was),
+            };
+            Thing {
+                name: journal::display(&path),
+                path,
+                left,
+                was: was.cloned(),
+            }
+        })
+        .collect()
+}
+
+/// The names of these things.
+pub(super) fn own_names(r: &journal::Record) -> HashSet<PathBuf> {
+    things(r).into_iter().map(|thing| thing.path).collect()
+}
+
+/// The last name of each effect's thing.
+pub(super) fn last_names(r: &journal::Record) -> HashMap<Side, String> {
+    finals::ends(happened(r))
+        .into_iter()
+        .map(|(path, end)| (end.last, journal::display(&path)))
+        .collect()
+}
+
+/// `r` is a command without the effects that its hold took back. Those that
+/// are left can have moved things that a taken back rename moved again. The
+/// states were recorded at the names of then (`last`): find each one, unless
+/// the hold recorded the thing itself.
+pub(super) fn after_hold(
+    r: &journal::Record,
+    last: &HashMap<Side, String>,
+    restored: &Posts,
+    posts: &mut Posts,
+) {
+    let mut found = Vec::new();
+    for (path, end) in finals::ends(happened(r)) {
+        let name = journal::display(&path);
+        if let Some(state) = restored.get(&name) {
+            found.push((name, state.clone()));
+        } else if let Some(state) = last
+            .get(&end.last)
+            .filter(|then| **then != name)
+            .and_then(|then| posts.get(then))
+        {
+            found.push((name, state.clone()));
+        }
+    }
+    posts.extend(found);
+}
+
+/// Parents of the names that the command's things had before it ran, which
+/// are the names that they have after its undo.
+pub(super) fn parents_after_undo(r: &journal::Record, parents: &mut HashSet<PathBuf>) {
+    for path in finals::before(applied_effects(r)) {
+        add_folders(path.parent(), parents);
+    }
+}
+
+/// Add `folder` and all above it.
+pub(super) fn add_folders(folder: Option<&Path>, folders: &mut HashSet<PathBuf>) {
+    for folder in folder.into_iter().flat_map(Path::ancestors) {
+        if !folders.insert(folder.to_owned()) {
+            break;
+        }
+    }
+}
+
+/// The same version, whatever file or folder it is.
+fn same_version(a: &State, b: &State) -> bool {
+    (a.mode, a.size, a.mtime, a.mtime_ns) == (b.mode, b.size, b.mtime, b.mtime_ns)
+}
+
+/// A file that git names by its content, and never writes again. It only sets
+/// its time, also through a hard link: a clone shares these files.
+fn is_git_object(path: &Path) -> bool {
+    let hex = |text: &str, lengths: [usize; 2]| {
+        lengths.contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let mut names = path.iter().rev().map(std::ffi::OsStr::to_str);
+    let (Some(Some(name)), Some(Some(folder)), Some(Some("objects"))) =
+        (names.next(), names.next(), names.next())
+    else {
+        return false;
+    };
+    let pack = |name: &str| {
+        let hash = name.strip_prefix("pack-")?.split_once('.')?.0;
+        Some(hex(hash, [40, 64]))
+    };
+    hex(folder, [2, 2]) && hex(name, [38, 62]) || folder == "pack" && pack(name) == Some(true)
+}
+
+/// Whether only the time of a file changed.
+fn same_object(left: Option<&State>, now: Option<&State>) -> bool {
+    left.zip(now).is_some_and(|(left, now)| {
+        left.same_inode(now) && (left.mode, left.size) == (now.mode, now.size)
+    })
+}
+
+/// The last effect of a command: its end, as far as the record of one that
+/// never ended can say.
+pub(super) fn last_ns(r: &journal::Record) -> u64 {
+    let last = r.effects.iter().map(|e| e.time_ns).max();
+    last.unwrap_or(r.meta.start_ns)
+}
+
+/// Whether a time is later than `end_ns`, with the slack of decision 0045:
+/// file times come from a coarse clock.
+fn later(sec: i64, ns: i128, end_ns: u64) -> bool {
+    i128::from(sec) * 1_000_000_000 + ns > i128::from(end_ns) + crate::rotation::BIRTH_SLACK_NS
+}
+
+/// Whether the last change of `state` is later than `end_ns`.
+pub(super) fn changed_after(state: &State, end_ns: u64) -> bool {
+    later(state.mtime, i128::from(state.mtime_ns), end_ns)
+}
+
+/// What a plain undo compares the project with.
+pub(super) struct Check<'a> {
+    root: i32,
+    posts: &'a Posts,
+    late: &'a BTreeSet<String>,
+    /// What earlier undos and holds left at a name.
+    observations: &'a Posts,
+    stands: &'a Stands,
+    /// Changes after this are newer where no state is recorded: the end of
+    /// the command, or its last effect when it never ended.
+    end_ns: u64,
+    /// The names that the command's things have now.
+    own: HashSet<PathBuf>,
+}
+
+impl<'a> Check<'a> {
+    pub(super) fn new(
+        root: i32,
+        r: &journal::Record,
+        posts: &'a Posts,
+        ended: &'a Ended,
+        observations: &'a Posts,
+        stands: &'a Stands,
+    ) -> Self {
+        Self {
+            root,
+            posts,
+            late: &ended.late,
+            observations,
+            stands,
+            end_ns: r.end_ns.unwrap_or_else(|| last_ns(r)),
+            own: ended.own.clone(),
+        }
+    }
+
+    /// Whether what is at `name` now is what the command left there.
+    pub(super) fn unchanged(&self, name: &str, left: Option<&State>, now: Option<&State>) -> bool {
+        match (left, now) {
+            (Some(left), Some(now)) if left.directory() && now.directory() => {
+                // An observation says nothing about a folder from before it,
+                // and nothing at all about another folder at the name.
+                self.stands.leads(now, left)
+                    && (same_version(left, now)
+                        || self.observations.get(name).and_then(Option::as_ref) == Some(now))
+            }
+            _ => same_post(left, now),
+        }
+    }
+
+    /// Whether only the time of a folder changed. What is in it decides: a
+    /// folder that the command made is listed, and any other one takes what
+    /// is in it along.
+    fn same_folder(&self, left: Option<&State>, now: Option<&State>) -> bool {
+        left.zip(now).is_some_and(|(left, now)| {
+            left.directory() && left.mode == now.mode && self.stands.leads(now, left)
+        })
+    }
+
+    /// The names of what is newer than the command, among `things` and in
+    /// the folders that the command made. `compared` says which names the
+    /// caller compares with the recorded state itself.
+    pub(super) fn newer(
+        mut self,
+        things: &[Thing],
+        places: &BTreeMap<String, String>,
+        compared: &dyn Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let now_at = |thing: &Thing| match places.get(&thing.name) {
+            Some(place) => journal::path(place).unwrap_or_else(|_| thing.path.clone()),
+            None => thing.path.clone(),
+        };
+        let paths: Vec<PathBuf> = things.iter().map(now_at).collect();
+        self.own.extend(paths.iter().cloned());
+        let mut newer = Vec::new();
+        for (thing, path) in things.iter().zip(&paths) {
+            let name = journal::display(path);
+            let recorded = self.posts.get(&name);
+            let proven = recorded.is_some() && !self.late.contains(&name);
+            // The caller has compared a file already, and that is all.
+            if proven && thing.left != Kind::Made && compared(&name) {
+                continue;
+            }
+            let Ok(now) = current_unfollowed(self.root, path) else {
+                // The caller says what to do when it can't read its names.
+                if !compared(&name) {
+                    newer.push(name);
+                }
+                continue;
+            };
+            let changed = recorded.is_some_and(|left| {
+                let (left, now) = (left.as_ref(), now.as_ref());
+                !compared(&name)
+                    && !self.unchanged(&name, left, now)
+                    && !self.same_folder(left, now)
+                    && !(is_git_object(path) && same_object(left, now))
+            });
+            if changed || !proven && now.as_ref().is_some_and(|now| self.came_later(thing, now)) {
+                newer.push(name.clone());
+            }
+            let Some(now) = now.filter(State::directory) else {
+                continue;
+            };
+            let exact = proven
+                && recorded.into_iter().flatten().any(|left| {
+                    same_version(left, &now) && stands::Folder::of(left) == stands::Folder::of(&now)
+                });
+            if thing.left == Kind::Made && !exact {
+                self.foreign(path, &mut newer);
+            }
+        }
+        newer
+    }
+
+    /// For a thing whose state at the end of the command nobody recorded:
+    /// whether what is there now is newer.
+    fn came_later(&self, thing: &Thing, now: &State) -> bool {
+        let changed = changed_after(now, self.end_ns);
+        if thing.left == Kind::Gone {
+            // The call may not have happened: then it is still there.
+            let still_there = thing.was.as_ref().is_some_and(|was| {
+                was.directory() == now.directory() && self.stands.leads(now, was)
+            });
+            return !still_there || changed && !now.directory();
+        }
+        if !now.directory() {
+            return changed;
+        }
+        let born = now.incarnation.birth;
+        let born_later = born.is_some_and(|(sec, ns)| later(sec, i128::from(ns), self.end_ns));
+        born_later && !self.stands.has(now)
+            || thing.left == Kind::Moved
+                && thing
+                    .was
+                    .as_ref()
+                    .is_some_and(|was| !self.stands.leads(now, was))
+    }
+
+    /// The names in a folder that the command made and did not put there.
+    fn foreign(&self, folder: &Path, newer: &mut Vec<String>) {
+        let list = || -> io::Result<Vec<PathBuf>> {
+            let open = journal::open_folder(self.root, folder)?;
+            fs::read_dir(format!("/proc/self/fd/{}", open.as_raw_fd()))?
+                .map(|entry| Ok(folder.join(entry?.file_name())))
+                .collect()
+        };
+        let found = list();
+        match found {
+            Ok(found) => newer.extend(
+                found
+                    .iter()
+                    .filter(|path| !self.own.contains(*path))
+                    .map(|path| journal::display(path)),
+            ),
+            // What can't be read may hold anything.
+            Err(_) => newer.push(journal::display(folder)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_objects_are_told_by_their_whole_name() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let object = |folder: &str, name: &str| {
+            is_git_object(Path::new(&format!("/p/.git/{folder}/{name}")))
+        };
+        assert!(object("objects/01", &hash[2..]));
+        assert!(object("objects/pack", &format!("pack-{hash}.idx")));
+        for (folder, name) in [
+            ("objects/01", hash),
+            ("objects/zz", &hash[2..]),
+            ("object/01", &hash[2..]),
+            ("objects/pack", hash),
+            ("objects/pack", "pack-mine.idx"),
+            ("objects/info", "packs"),
+        ] {
+            assert!(!object(folder, name), "{folder}/{name}");
+        }
+    }
+}

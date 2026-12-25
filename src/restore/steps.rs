@@ -234,9 +234,10 @@ impl Undo {
                     if units::kept_copy(&self.home, &from, &to)
                         && matches!(copying(&self.backup_path, &self.recovery)?, Copying::No)
                     {
-                        self.copy_kept(&from, &to)?
+                        self.copy_kept(&from, &to)?;
                     } else {
-                        self.copy_atomic(&from, &to)?
+                        self.copy_atomic(&from, &to)?;
+                        self.copied_folders(&from, &to)?;
                     }
                 }
                 Action::Directory { path, before } => self.execute_directory(path, before)?,
@@ -378,6 +379,7 @@ impl Undo {
                 Ok(()) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                     self.copy_atomic(&from, &to)?;
+                    self.copied_folders(&from, &to)?;
                     sys::unlink_at(a.fd.as_raw_fd(), &a.name, expected.directory())?;
                 }
                 Err(e) => return Err(e),
@@ -425,7 +427,48 @@ impl Undo {
             0,
         )?;
         sys::metadata_fd(fd.as_raw_fd(), before.mode, before.mtime, before.mtime_ns)?;
+        // `make_parents` makes folders that stand for none.
+        if (before.dev, before.ino) != (0, 0)
+            && let Some(new) = journal::state_at(at.fd.as_raw_fd(), &at.name)?
+        {
+            self.stands_for(&new, &before);
+        }
+        Ok(())
+    }
 
+    /// Folder `new` stands for `old` from now on (decision 0074). Without
+    /// this note a later plain undo refuses, and nothing is lost. So a
+    /// failure never stops the undo.
+    fn stands_for(&mut self, new: &State, old: &State) {
+        let added = match &mut self.stands {
+            Some(log) => log.add(new, old),
+            none => stands::Log::open(&self.home).and_then(|log| none.insert(log).add(new, old)),
+        };
+        if let Err(e) = added {
+            let folder = self.home.join("cmd").join(self.id.to_string());
+            journal::warn_at(&folder, &format!("folder record: {e}"));
+        }
+    }
+
+    /// `to` is a copy of `from`. The folders in it stand for the first ones.
+    fn copied_folders(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        if to.starts_with(&self.home) {
+            return Ok(());
+        }
+        let mut open = vec![(from.to_owned(), to.to_owned())];
+        while let Some((from, to)) = open.pop() {
+            let (Some(old), Some(new)) = (self.state(&from)?, self.state(&to)?) else {
+                continue;
+            };
+            if !old.directory() || !new.directory() {
+                continue;
+            }
+            self.stands_for(&new, &old);
+            for entry in fs::read_dir(&to)? {
+                let name = entry?.file_name();
+                open.push((from.join(&name), to.join(&name)));
+            }
+        }
         Ok(())
     }
 

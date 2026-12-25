@@ -28,12 +28,14 @@ struct Moves {
 }
 
 /// For each of `r`'s names that an earlier undo moved, the name it has now.
+/// `things` are the names that the things of `r` had when it ended.
 pub(super) fn places(
     home: &Path,
     root: i32,
     r: &journal::Record,
     posts: &BTreeMap<String, Option<State>>,
     unknown: &BTreeSet<String>,
+    things: &[newer::Thing],
 ) -> BTreeMap<String, String> {
     let Some(end_ns) = r.end_ns else {
         return BTreeMap::new();
@@ -59,6 +61,7 @@ pub(super) fn places(
         .iter()
         .flat_map(|e| [&e.path, &e.path2])
         .filter(|name| !name.is_empty())
+        .chain(things.iter().map(|thing| &thing.name))
     {
         let Ok(p) = journal::path(name) else {
             continue;
@@ -68,7 +71,18 @@ pub(super) fn places(
         if moved == p || places.contains_key(name) || unknown.contains(name) {
             continue;
         }
-        let expected = posts.get(name).cloned().flatten();
+        let there = |p: &Path| current(p).is_some_and(|now| now.is_some());
+        let expected = match posts.get(name) {
+            Some(expected) => expected.clone(),
+            // No state is recorded for it. It went where its folder went.
+            None if there(&moved) => {
+                if !there(&p) {
+                    places.insert(name.clone(), journal::display(&moved));
+                }
+                continue;
+            }
+            None => None,
+        };
         let fits = |q: &Path| {
             current(q).is_some_and(|now| match &expected {
                 // N left a file or folder here: it must be there unchanged.
