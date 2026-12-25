@@ -1324,7 +1324,8 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
         read(&release.join("id"))?
     } else {
         let sealed = restored.clone();
-        let now = |name: &str| restore::current_secure(root.as_raw_fd(), &journal::path(name)?);
+        // Behind a link that stands where a folder was, nothing is at a name.
+        let now = |name: &str| restore::current_unfollowed(root.as_raw_fd(), &journal::path(name)?);
         // Files that a running program changed since the restore, and that
         // are still the files the hold put back (decision 0066).
         let mut moved_on = BTreeMap::new();
@@ -1332,10 +1333,14 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
         let seen = leave::Seen::new(&record.effects);
         for (name, state) in &sealed {
             let current = now(name)?;
-            if current == *state {
+            // Release can't work behind such a link, also where the hold
+            // left nothing.
+            let behind_link = restore::behind_link(root.as_raw_fd(), &journal::path(name)?);
+            if current == *state && !behind_link {
                 continue;
             }
-            if !leave::moved_on(&effects, &seen, &plan.effects, &sealed, name, &now)? {
+            if behind_link || !leave::moved_on(&effects, &seen, &plan.effects, &sealed, name, &now)?
+            {
                 bail!(
                     "changed after automatic restore: {name}. Hold kept. To keep your files as they are and close the hold, run saqta dismiss {id}."
                 );

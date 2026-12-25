@@ -1025,6 +1025,11 @@ pub(crate) fn current_unfollowed(root: i32, p: &Path) -> io::Result<Option<State
     }
 }
 
+/// Whether a symlink stands where a folder above `p` was.
+pub(crate) fn behind_link(root: i32, p: &Path) -> bool {
+    current_secure(root, p).is_err_and(|e| e.raw_os_error() == Some(libc::ELOOP))
+}
+
 pub(crate) fn current_secure(root: i32, p: &Path) -> io::Result<Option<State>> {
     let parent = p
         .parent()

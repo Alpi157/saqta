@@ -128,3 +128,35 @@ fn d1_a_change_to_a_file_that_the_command_wrote_before_it_deleted_it() {
         release_refuses(&t, ".env");
     }
 }
+
+#[test]
+fn e1_a_link_where_the_folder_was() {
+    for work in [
+        "mv data other; ln -s other data",
+        "mv data other; ln -s data data",
+    ] {
+        let t = Project::new("e1");
+        t.seed(&[("data/.env", "KEY=1\n")]);
+        t.held("rm data/.env");
+        t.person(work);
+        release_refuses(&t, "data/.env");
+        assert_eq!(t.read("other/.env"), "KEY=1\n");
+    }
+}
+
+/// The hold took a file away again from a folder that is now behind a link.
+#[test]
+fn e1_a_link_where_only_a_new_file_was() {
+    let t = Project::new("e1-new");
+    t.seed(&[("k/.env", "KEY=1\n"), ("data/x", "x\n")]);
+    t.held("mv k/.env data/y; rm data/y");
+    assert_eq!(t.read("k/.env"), "KEY=1\n");
+    t.person("mv data other; ln -s other data");
+    let before = tree_hash(&t.p);
+    let o = t.saqta(&["release", "1"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    if !o.status.success() {
+        assert!(said.contains("changed after automatic restore"), "{said}");
+        assert_tree(&before, &t.p);
+    }
+}
