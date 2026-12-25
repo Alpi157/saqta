@@ -2543,6 +2543,37 @@ fn hold_restore_failing_partway_over_a_written_then_deleted_file_resumes() {
     );
 }
 
+/// Undo --force of command 1 follows only what the later commands really
+/// did. Command 2's exchange, and what the hold of command 3 took back and
+/// its release did again, must not hide where the first version is.
+#[test]
+fn force_undo_after_a_release_finds_the_first_version() {
+    check_holds(vec![
+        Step::Agent(vec![Op {
+            data: vec![0; 16],
+            ..op(0, 17, 0)
+        }]),
+        Step::Faulty(vec![op(0, 15, 0), op(8, 6, 5)], Fault::UnknownPost(6)),
+        Step::Agent(vec![op(5, 12, 0), op(8, 5, 3), op(9, 7, 0)]),
+        Step::Release(0),
+        Step::UndoForce(154),
+    ]);
+}
+
+/// A later command moves a folder that a hold put a file back into and puts a
+/// link at its name. The release refuses as over any other change.
+#[test]
+fn release_behind_a_link_refuses_as_over_any_change() {
+    check_holds(vec![
+        Step::Faulty(
+            vec![op(9, 16, 0), op(9, 10, 0)],
+            Fault::FailPartway(1, None),
+        ),
+        Step::Agent(vec![op(7, 2, 15), op(13, 2, 0)]),
+        Step::Release(0),
+    ]);
+}
+
 /// A person saves a held path the failed restore hasn't put back yet: the
 /// resume refuses, and `--resume --force` moves the save to holds/1/restore
 /// and finishes (decision 0050).
