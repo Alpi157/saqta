@@ -60,11 +60,18 @@ acts while the command runs: it stops a command that destroys too much.
 ## Undo
 
 `saqta undo ID` plays the command's journal backwards. It plans every step
-first and checks every path against the state the command left. If anything
-changed since, it refuses before touching a file, or, with `--force`, moves
-each newer version aside first. What undo removes or replaces goes to an undo
+first and checks every path against the state the command left, at the name each
+thing had when the command ended. A folder that the command made may hold only
+what the command put there. If anything is newer than the command, undo refuses
+before touching a file and names it. With `--force` it moves each newer version
+aside first. What undo removes or replaces goes to an undo
 folder in the store, never to nowhere. Each step is written to a recovery log
 before it runs, so an interrupted undo can finish later with `--resume`.
+
+Work of yours in a folder that the command only renamed goes back with the
+folder. When Saqta was killed during a command, everything that changed after
+the last thing Saqta recorded counts as newer
+([0074](../decisions/0074-what-counts-as-newer-work.md)).
 
 ## When Saqta can't supervise
 
@@ -101,8 +108,9 @@ the session. And an undo reads the list of files that earlier undos moved aside.
   tests that stop Saqta at chosen points to check it recovers.
 - A model-based harness plays thousands of random sequences of file changes,
   commands, undos, holds and releases, and checks that no version is lost and
-  undo returns exactly the earlier state. A fresh random seed runs every
-  night.
+  undo returns exactly the earlier state. Another random test puts a person's
+  work between the commands and checks that a plain undo never takes it away.
+  A fresh random seed runs every night.
 - Two TLA+ models check how Saqta follows Claude Code's hooks.
 
 See [CONTRIBUTING.md](../../CONTRIBUTING.md) to run them.

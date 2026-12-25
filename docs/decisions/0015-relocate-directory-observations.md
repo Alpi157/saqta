@@ -2,8 +2,7 @@
 
 ## Context
 
-R2's final full-suite run found a saved-seed failure unrelated to timeout
-observations. Undoing nested directory exchanges restored the tree, but the next
+A saved harness seed failed. Undoing nested directory exchanges restored the tree, but the next
 older undo refused a directory whose mtime had changed during that restoration.
 Directory observations were saved under effect paths rather than final names.
 An observation from a previous undo also stayed behind when its ancestor moved.
@@ -13,8 +12,12 @@ An observation from a previous undo also stayed behind when its ancestor moved.
 Apply the same reverse path mapping to directory observations and restored inode
 origins. Successful renames and exchanges relocate their descendants. Reversing a
 creation drops observations for that created subtree. Carry existing observation
-values unchanged, so relocation cannot bless later user edits. Add current
-directory observations at final restored names and their parents.
+values unchanged, so relocation cannot bless later user edits. An observation
+whose name the mapping drops stays when the folder there still equals it. Add
+current directory observations at final restored names and their parents.
+
+An observation counts only for the folder that the command left, or one that
+stands for it (0074).
 
 Before mutations, save the input observation map once in the undo folder as
 `directory-observations.json`. Resume always derives the final map from this
