@@ -30,6 +30,8 @@ jobs:
       # locally, run alone; recent nightlies took 8 to
       # 21 minutes, so 2,000 cases keep the job well under the 90 minutes.
       SAQTA_HARNESS_RULES_CASES: '2000'
+      # tests/newer_sessions.rs (decision 0074): about 0.2 s a case locally.
+      SAQTA_NEWER_CASES: '2000'
       PROPTEST_MAX_SHRINK_ITERS: '20000'
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +69,15 @@ jobs:
         run: |
           set -o pipefail
           { cat target/harness-seed.txt; cargo test --locked --test harness -- --nocapture; } 2>&1 | tee target/harness-nightly.log
+      # Also after a red harness: the two look for different bugs. Without a
+      # seed it replays its own default one.
+      - name: Run the sessions with newer work
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          replay="PROPTEST_RNG_SEED=${PROPTEST_RNG_SEED:-$(sed -n 's/^const DEFAULT_SEED: u64 = \([0-9]*\);$/\1/p' tests/newer_sessions.rs)} SAQTA_NEWER_CASES=$SAQTA_NEWER_CASES PROPTEST_MAX_SHRINK_ITERS=$PROPTEST_MAX_SHRINK_ITERS cargo test --locked --test newer_sessions"
+          printf '### Newer work\n\nReplay: `%s`\n' "$replay" >> "$GITHUB_STEP_SUMMARY"
+          { echo "replay: $replay"; cargo test --locked --test newer_sessions -- --nocapture; } 2>&1 | tee target/newer-nightly.log
       - name: Keep failing seeds, syscall results and fixtures
         if: failure()
         uses: actions/upload-artifact@v4
@@ -78,4 +89,7 @@ jobs:
             target/harness-seed.txt
             tests/harness.proptest-regressions
             target/harness-nightly.log
+            tests/newer_sessions.proptest-regressions
+            target/newer-nightly.log
+            target/saqta-tests/newer-sessions*/
             target/saqta-tests/harness-*/
