@@ -603,17 +603,11 @@ fn temp_rotation_includes_a_dead_command() {
     let t = temp.display();
     assert_success(&script(&s, &p, &format!("echo one > {t}/one; true")));
     let text = format!(
-        "exec >/dev/null 2>&1; rm {t}/one; echo two > {t}/two; sleep 0.05; echo later > {t}/later; echo up > up; i=0; while [ ! -e release ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.02; done"
+        "exec >/dev/null 2>&1; rm {t}/one; echo two > {t}/two; sleep 0.05; echo later > {t}/later; {WAIT}"
     );
     let mut c = s.exec(&["-c", &text]);
     c.current_dir(&p);
-    let running = Running::spawn(c, None);
-    wait_until(Duration::from_secs(5), || {
-        s.run_markers().len() == 1 && fs::metadata(p.join("up")).is_ok_and(|m| m.len() > 0)
-    });
-    signal(s.run_markers()[0], libc::SIGKILL);
-    assert!(!running.output().status.success());
-    fs::write(p.join("release"), b"").unwrap();
+    drop(cut_off(&s, c, &p.join("up")));
     let log = fs::read_to_string(home(&s).join("cmd/2/effects.log")).unwrap();
     wait_until(Duration::from_secs(5), || {
         log.lines().all(|l| {

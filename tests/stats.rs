@@ -567,10 +567,10 @@ fn an_interrupted_release_is_counted_once() {
 fn a_killed_supervisor_counts_its_command_once() {
     let t = Store::new("stats-supervisor-killed");
     // The orphan holds none of the test's pipes, and ends when told to.
-    let text = "exec >/dev/null 2>&1; echo up > up; i=0; while [ ! -e release ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.02; done";
-    let mut c = t.s.exec(&["-c", text]);
+    let mut c = t.s.exec(&["-c", &format!("exec >/dev/null 2>&1; {WAIT}")]);
     c.current_dir(&t.project);
-    let running = Running::spawn(c, None);
+    let mut running = Running::spawn_with_stdin(c);
+    let input = running.child.stdin.take();
     wait_until(Duration::from_secs(10), || {
         t.s.run_markers().len() == 1
             && fs::metadata(t.project.join("up")).is_ok_and(|m| m.len() > 0)
@@ -579,11 +579,13 @@ fn a_killed_supervisor_counts_its_command_once() {
     signal(t.s.run_markers()[0], libc::SIGKILL);
     assert!(!running.output().status.success());
     assert_eq!(t.counts()["commands"]["total"], 1);
-    fs::write(t.project.join("release"), "").unwrap();
-    let log = fs::read_to_string(t.home.join("cmd/1/effects.log")).unwrap();
-    let shell = log.split('\t').nth(2).unwrap().to_owned();
+    drop(input);
+    let waiting = fs::read_to_string(t.project.join("up")).unwrap();
+    let shell = fs::read_to_string(t.home.join("cmd/1/child")).unwrap();
     wait_until(Duration::from_secs(5), || {
-        !Path::new("/proc").join(&shell).exists()
+        [&waiting, &shell]
+            .iter()
+            .all(|pid| !Path::new("/proc").join(pid.trim()).exists())
     });
     assert_eq!(shown(&t.s, 1)["status"], "incomplete");
     assert_eq!(t.counts()["commands"]["total"], 1);

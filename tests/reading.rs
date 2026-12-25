@@ -121,31 +121,15 @@ fn five(s: &Sandbox, p: &Path) {
 /// Command 1 is dead: its supervisor was killed, and nothing of it is left.
 fn dead(s: &Sandbox, p: &Path) {
     fs::write(p.join("old"), "before\n").unwrap();
-    let mut c = s.exec(&[
-        "-c",
-        "exec >/dev/null 2>&1; rm old; echo $$ > up; while [ ! -e release ]; do sleep 0.02; done",
-    ]);
+    let mut c = s.exec(&["-c", &format!("exec >/dev/null 2>&1; rm old; {WAIT}")]);
     c.current_dir(p);
-    let running = Running::spawn(c, None);
-    let log = folder(s, 1).join("effects.log");
+    drop(cut_off(s, c, &p.join("up")));
+    let waiting = fs::read_to_string(p.join("up")).unwrap();
+    let shell = fs::read_to_string(folder(s, 1).join("child")).unwrap();
     wait_until(Duration::from_secs(5), || {
-        s.run_markers().len() == 1
-            && fs::metadata(p.join("up")).is_ok_and(|m| m.len() > 0)
-            && fs::read(&log).is_ok_and(|b| b.ends_with(b"\n"))
-    });
-    let shell: i32 = fs::read_to_string(p.join("up"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let supervisor = s.run_markers()[0];
-    signal(supervisor, libc::SIGKILL);
-    assert!(!running.output().status.success());
-    fs::write(p.join("release"), "").unwrap();
-    wait_until(Duration::from_secs(5), || {
-        [supervisor, shell]
+        [&waiting, &shell]
             .iter()
-            .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            .all(|pid| !Path::new("/proc").join(pid.trim()).exists())
     });
 }
 

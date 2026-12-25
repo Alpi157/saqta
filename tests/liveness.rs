@@ -9,7 +9,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Child, Output, Stdio},
+    process::{Child, ChildStdin, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -46,40 +46,33 @@ fn absent(pid: i32) -> bool {
     !Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Shell code that waits for `release`, a minute at most.
-const WAIT: &str =
-    "i=0; while [ ! -e release ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.02; done";
-
-/// Start a command that deletes `old`, then waits for `release`, and kill its
-/// supervisor. The command is number 1 and its shell goes on.
-fn cut(s: &Sandbox, p: &Path) -> Vec<i32> {
+/// What is left of command 1: its processes, and its input. It goes on until
+/// that closes.
+struct Rest {
+    pids: Vec<i32>,
+    input: ChildStdin,
+}
+/// Start a command that deletes `old` and waits, and kill its supervisor. The
+/// command is number 1 and its shell goes on.
+fn cut(s: &Sandbox, p: &Path) -> Rest {
     fs::write(p.join("old"), b"before").unwrap();
     // Quiet, so nothing holds the test's pipes once the wrapper is gone.
-    let mut c = s.exec(&[
-        "-c",
-        &format!("exec >/dev/null 2>&1; rm old; echo up > up; {WAIT}"),
-    ]);
+    let mut c = s.exec(&["-c", &format!("exec >/dev/null 2>&1; rm old; {WAIT}")]);
     c.current_dir(p);
-    let running = Running::spawn(c, None);
-    let log = folder(s, 1).join("effects.log");
-    wait_until(Duration::from_secs(5), || {
-        s.run_markers().len() == 1
-            && fs::metadata(p.join("up")).is_ok_and(|m| m.len() > 0)
-            && fs::read(&log).is_ok_and(|b| b.ends_with(b"\n"))
-    });
-    signal(s.run_markers()[0], libc::SIGKILL);
-    assert!(!running.output().status.success());
-    recorded_pids(s)
+    let input = cut_off(s, c, &p.join("up"));
+    let pids = recorded_pids(s);
+    Rest { pids, input }
 }
 /// Let the rest of the command end, and wait until none of it is there.
-fn release(p: &Path, pids: &[i32]) {
-    fs::write(p.join("release"), b"").unwrap();
-    wait_until(Duration::from_secs(5), || pids.iter().all(|&p| absent(p)));
+fn release(rest: Rest) {
+    drop(rest.input);
+    wait_until(Duration::from_secs(5), || {
+        rest.pids.iter().all(|&p| absent(p))
+    });
 }
 /// A command cut short, with all of its processes gone.
 fn dead(s: &Sandbox, p: &Path) {
-    let pids = cut(s, p);
-    release(p, &pids);
+    release(cut(s, p));
 }
 /// Every pid command 1 recorded: supervisor, child and effects.
 fn recorded_pids(s: &Sandbox) -> Vec<i32> {
@@ -211,13 +204,17 @@ fn a_command_without_its_supervisor_ends_with_its_last_job() {
     fs::write(p.join("old"), b"before").unwrap();
     let before = tree_hash(&p);
     // The job writes before the supervisor dies, so it is a recorded process.
-    let o = script(
-        &s,
-        &p,
-        "rm old; timeout 60 sh -c 'echo $$ > job; while [ ! -e ../release ]; do sleep 0.02; done' >/dev/null 2>&1 & while [ ! -s job ]; do sleep 0.01; done",
-    );
-    assert_success(&o);
-    let job: i32 = fs::read_to_string(p.join("job"))
+    let mut c = s.exec(&[
+        "-c",
+        &format!(
+            "rm old; exec 3<&0; {WAIT} <&3 >/dev/null 2>&1 & while [ ! -s up ]; do sleep 0.01; done"
+        ),
+    ]);
+    c.current_dir(&p);
+    let mut command = Running::spawn_with_stdin(c);
+    let input = command.child.stdin.take();
+    assert_success(&command.output());
+    let job: i32 = fs::read_to_string(p.join("up"))
         .unwrap()
         .trim()
         .parse()
@@ -233,7 +230,7 @@ fn a_command_without_its_supervisor_ends_with_its_last_job() {
     gc(&s);
     assert!(folder(&s, 1).exists(), "a command that may run is kept");
 
-    fs::write(p.with_file_name("release"), b"").unwrap();
+    drop(input);
     wait_until(Duration::from_secs(5), || absent(job));
     assert_success(&undo(&s, 1));
     assert_tree(&before, &p);
@@ -329,7 +326,7 @@ fn a_finished_command_whose_job_lives_on_is_still_running() {
     let o = script(
         &s,
         &p,
-        &format!("cd ..; ({WAIT}) >/dev/null 2>&1 & rm project/.env"),
+        "cd ..; (i=0; while [ ! -e release ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.02; done) >/dev/null 2>&1 & rm project/.env",
     );
     assert_eq!(o.status.code(), Some(77), "{}", err(&o));
     let supervisor = s.run_markers()[0];
@@ -365,7 +362,7 @@ fn a_reused_pid_does_not_block_a_finished_command() {
 #[test]
 fn a_living_child_keeps_its_command() {
     let (s, p) = capture_fixture("live-child");
-    let pids = cut(&s, &p);
+    let rest = cut(&s, &p);
     pad(&s, &p);
     // Only the child is left to tell: no effect names it.
     let child: i32 =
@@ -375,7 +372,23 @@ fn a_living_child_keeps_its_command() {
     refused_as_running(&undo(&s, 1));
     gc(&s);
     assert!(folder(&s, 1).exists());
-    release(&p, &pids);
+    release(rest);
+}
+
+/// Guard for `WAIT`: the shell really lives on without its supervisor. A loop
+/// of 3,000 times `sleep 0.02` was over after about a second, as no `sleep`
+/// could start.
+#[test]
+fn a_waiting_shell_outlives_its_supervisor() {
+    let (s, p) = capture_fixture("live-waiting");
+    let rest = cut(&s, &p);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!rest.pids.iter().all(|&pid| absent(pid)));
+    let shell: i32 =
+        serde_json::from_slice(&fs::read(folder(&s, 1).join("child")).unwrap()).unwrap();
+    assert!(!absent(shell));
+    assert_eq!(shown(&s, 1)["status"], "incomplete");
+    release(rest);
 }
 
 /// F3: records from before decision 0053 carry no start times, so any
@@ -478,14 +491,14 @@ fn a_collector_in_a_sandbox_keeps_the_hosts_commands() {
     if !namespaces(&s) {
         return;
     }
-    let pids = cut(&s, &p);
+    let rest = cut(&s, &p);
     pad(&s, &p);
     let mut c = s.command("unshare");
     c.args(PID_NAMESPACE)
         .args([BIN, "gc", "--older-than", "0s"]);
     assert_success(&run(c));
     assert!(folder(&s, 1).exists());
-    release(&p, &pids);
+    release(rest);
     assert_eq!(shown(&s, 1)["status"], "incomplete");
 }
 

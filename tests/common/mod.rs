@@ -353,6 +353,24 @@ fn reader(mut stream: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
     });
     rx
 }
+/// The end of a shell command whose supervisor a test kills. It writes `up`,
+/// then it waits for the end of its input, a minute at most. It starts no
+/// program after `up`: without its supervisor the command can't start any, so
+/// a loop around `sleep` would be over in a moment.
+pub const WAIT: &str = "timeout 60 sh -c 'echo $$ > up; read line'";
+
+/// Run `c`, which ends with `WAIT`, and kill its supervisor once `up` is
+/// there. What is left of the command lives until the returned input closes.
+pub fn cut_off(s: &Sandbox, c: Command, up: &Path) -> std::process::ChildStdin {
+    let mut running = Running::spawn_with_stdin(c);
+    let input = running.child.stdin.take().unwrap();
+    running.wait_ready("the command waits", || {
+        s.run_markers().len() == 1 && fs::metadata(up).is_ok_and(|m| m.len() > 0)
+    });
+    signal(s.run_markers()[0], libc::SIGKILL);
+    assert!(!running.output().status.success());
+    input
+}
 // Drain both pipes concurrently, and bound both process wait and pipe EOF waits.
 // On timeout diagnose first, then kill the entire owned tree, including orphans
 // holding a pipe open. Ordinary commands retain the short ten-second deadline.
