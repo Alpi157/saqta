@@ -18,9 +18,10 @@ alpha releases may change behavior between versions.
 - Big commands and big undos are much faster. The time now grows in step with
   the number of files. Before, four times the files could take fifteen times as
   long, so an undo of a few thousand changed files took minutes.
-- A command costs the same in a long session as in a new one.
-- Undoing a small change no longer gets slower, or takes more room in the store,
-  because an earlier undo was big.
+- A command that changes nothing costs the same in a long session as in a new
+  one.
+- Undoing a small change takes no more room in the store because an earlier undo
+  was big, and only a little more time.
 - A file with a name such as `:(x` no longer turns the rules off for the other
   files that the same command changed. Your uncommitted edits come back there
   too.

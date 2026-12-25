@@ -25,7 +25,7 @@ only one.
 cargo test --locked
 ```
 
-The suite runs real supervisors on the real kernel, about 660 tests, and keeps
+The suite runs real supervisors on the real kernel, about 980 tests, and keeps
 its fixtures in `target/saqta-tests/`. Pull requests also run:
 
 - `cargo fmt --all -- --check` and `cargo clippy --all-targets --locked -- -D warnings`,
