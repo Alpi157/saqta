@@ -1329,12 +1329,13 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
         // are still the files the hold put back (decision 0066).
         let mut moved_on = BTreeMap::new();
         let effects = ByName::new(&record.effects);
+        let seen = leave::Seen::new(&record.effects);
         for (name, state) in &sealed {
             let current = now(name)?;
             if current == *state {
                 continue;
             }
-            if !leave::moved_on(&effects, &plan.effects, &sealed, name, &now)? {
+            if !leave::moved_on(&effects, &seen, &plan.effects, &sealed, name, &now)? {
                 bail!(
                     "changed after automatic restore: {name}. Hold kept. To keep your files as they are and close the hold, run saqta dismiss {id}."
                 );

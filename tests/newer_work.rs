@@ -1,0 +1,130 @@
+//! A plain undo never takes away work that is newer than the command
+//! (decision 0074). The names of the first tests are those of the cases that
+//! main lost.
+mod common;
+use common::*;
+use std::{ffi::OsStr, fs, path::PathBuf, process::Output, time::Duration};
+
+/// A project below its own home folder, with a repository of its own: the
+/// rules hold deletions there.
+struct Project {
+    s: Sandbox,
+    p: PathBuf,
+}
+
+/// What one step of a session does.
+fn text(o: &Output) -> String {
+    format!(
+        "status {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let (mut s, p) = capture_fixture(&format!("newer-{name}"));
+        s.env.remove(OsStr::new("SAQTA_RULES"));
+        let config = PathBuf::from(&s.env[OsStr::new("HOME")]).join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "release_without_terminal = true\n",
+        )
+        .unwrap();
+        let project = Self {
+            s,
+            p: fs::canonicalize(p).unwrap(),
+        };
+        project.person("git --no-optional-locks init -q .");
+        project
+    }
+
+    /// Files as they are before the first command.
+    fn seed(&self, files: &[(&str, &str)]) {
+        for (name, content) in files {
+            let path = self.p.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    /// The person works, without Saqta and later than what came before: the
+    /// clock of a file system ticks a few times in 20 ms.
+    fn person(&self, script: &str) {
+        std::thread::sleep(Duration::from_millis(50));
+        let mut c = self.s.command("sh");
+        c.args(["-c", script]).current_dir(&self.p);
+        assert_success(&run(c));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    fn exec(&self, script: &str) -> Output {
+        std::thread::sleep(Duration::from_millis(10));
+        let mut c = self.s.exec(&["--session", "newer", "-c", script]);
+        c.current_dir(&self.p);
+        run(c)
+    }
+
+    /// An agent command that a rule holds.
+    fn held(&self, script: &str) {
+        let o = self.exec(script);
+        assert_eq!(o.status.code(), Some(77), "{script}: {}", text(&o));
+    }
+
+    fn saqta(&self, args: &[&str]) -> Output {
+        let mut c = self.s.saqta(args);
+        c.current_dir(&self.p);
+        run(c)
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.p.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+}
+
+// ------------------------------------------------------- problems D and E
+
+/// `saqta release` refuses, names `path` and changes nothing.
+fn release_refuses(t: &Project, path: &str) {
+    let before = tree_hash(&t.p);
+    let o = t.saqta(&["release", "1"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    let expected = format!(
+        "changed after automatic restore: {}",
+        encoded_path(&t.p.join(path))
+    );
+    assert!(
+        !o.status.success(),
+        "release took newer work away: {}",
+        text(&o)
+    );
+    assert!(said.contains(&expected), "{}", text(&o));
+    assert!(said.contains("Hold kept."), "{}", text(&o));
+    assert_tree(&before, &t.p);
+}
+
+#[test]
+fn d1_a_change_to_a_file_that_the_command_wrote_before_it_deleted_it() {
+    for command in [
+        "rm .env",
+        ": > .env; rm .env",
+        "echo agent > .env; rm .env",
+        "echo agent >> .env; rm .env",
+        "truncate -s 0 .env; rm .env",
+        "truncate -s 100 .env; rm .env",
+        "python3 -c 'open(\".env\",\"r+\").write(\"agent\")'; rm .env",
+        "mv .env x; echo agent >> x; mv x .env; rm .env",
+    ] {
+        let t = Project::new("d1");
+        if command.contains("python3") && !python(&t.s) {
+            continue;
+        }
+        t.seed(&[(".env", "KEY=1\n")]);
+        t.held(command);
+        assert_eq!(t.read(".env"), "KEY=1\n", "{command}");
+        t.person("echo mine >> .env");
+        release_refuses(&t, ".env");
+    }
+}
