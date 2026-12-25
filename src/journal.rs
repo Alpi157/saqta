@@ -1167,6 +1167,22 @@ fn recover_unacknowledged_tail(folder: &Path, meta: &Meta) -> Result<Vec<Effect>
     synced_json_write(&folder.join("tail-recovery.json"), &recovery)?;
     Ok(effects)
 }
+/// Effects whose system call failed. Unknown outcomes count as applied.
+pub fn failed_outcomes(folder: &Path) -> Option<BTreeSet<u64>> {
+    let text = match fs::read_to_string(folder.join("outcomes.log")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    let mut failed = BTreeSet::new();
+    for line in text.lines() {
+        let (seq, applied) = line.split_once('\t')?;
+        if applied == "0" {
+            failed.insert(seq.parse().ok()?);
+        }
+    }
+    Some(failed)
+}
 pub fn load(home: &Path, id: u64) -> Result<Record> {
     load_with(home, id, recover_unacknowledged_tail)
 }

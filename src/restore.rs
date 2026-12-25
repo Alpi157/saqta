@@ -9,6 +9,7 @@ mod names;
 #[cfg(test)]
 pub(crate) use names::tests as random;
 mod origins;
+mod others;
 mod prefixes;
 mod relocate;
 mod removed;
@@ -1514,8 +1515,8 @@ fn restore_effects(
         undo.recovery.completed_through = Some(e.seq);
         // The next plan checkpoints this completion before its first mutation.
         // If killed first, replay recognizes the last action from its identities.
-        // A path left as it is (a changed kept copy, or a rename or exchange
-        // whose input is gone) was not restored.
+        // A path left as it is (a changed kept copy, or a rename or exchange whose input is gone) was
+        // not restored.
         if undo.recovery.changed_preimages.contains(&e.seq) || undo.recovery.noted {
             continue;
         }

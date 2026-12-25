@@ -202,8 +202,8 @@ fn removed_between(home: &Path, ids: std::ops::Range<u64>) -> Removed {
         .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok())
         .filter(|id| ids.contains(id))
     {
-        if let Ok(effects) = journal::read_effects(&home.join("cmd").join(id.to_string())) {
-            removed.add(id, &effects);
+        if let Ok(other) = others::read(home, id) {
+            removed.add(id, &other.applied);
         }
     }
     removed

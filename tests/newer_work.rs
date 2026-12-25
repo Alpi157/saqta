@@ -67,6 +67,11 @@ impl Project {
         run(c)
     }
 
+    fn agent(&self, script: &str) {
+        let o = self.exec(script);
+        assert_eq!(o.status.code(), Some(0), "{script}: {}", text(&o));
+    }
+
     /// An agent command that a rule holds.
     fn held(&self, script: &str) {
         let o = self.exec(script);
@@ -79,8 +84,95 @@ impl Project {
         run(c)
     }
 
+    fn ok(&self, args: &[&str]) -> Output {
+        let o = self.saqta(args);
+        assert!(o.status.success(), "saqta {args:?}: {}", text(&o));
+        o
+    }
+
+    fn undo(&self, ids: impl IntoIterator<Item = u64>) {
+        for id in ids {
+            self.ok(&["undo", &id.to_string()]);
+        }
+    }
+
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.p.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+}
+
+// ------------------------------------------------------------- problem C
+
+const GROW: &str = "python3 -c 'import os; os.truncate(\"d/f\",4096)'";
+const ORIGINAL: &str = "13 bytes long";
+
+/// Command 1 grew `d/f`, and command 2 moved it.
+fn grown_and_moved(name: &str) -> Option<Project> {
+    let t = Project::new(name);
+    if !python(&t.s) {
+        return None;
+    }
+    t.seed(&[("d/f", ORIGINAL), ("d/.env", "KEY=1\n"), ("g/x", "x\n")]);
+    t.agent(GROW);
+    Some(t)
+}
+
+#[test]
+fn c1_a_failed_rename_of_the_folder() {
+    let Some(t) = grown_and_moved("c1") else {
+        return;
+    };
+    t.agent("mv d e; ! mv -T e g 2>/dev/null");
+    t.ok(&["undo", "1", "--force"]);
+    assert_eq!(t.read("d/f"), ORIGINAL);
+}
+
+#[test]
+fn c2_a_rename_that_a_hold_took_back() {
+    let Some(t) = grown_and_moved("c2") else {
+        return;
+    };
+    t.agent("mv d e");
+    t.held("mv e h; rm h/.env");
+    assert_eq!(t.read("e/.env"), "KEY=1\n");
+    t.ok(&["undo", "1", "--force"]);
+    assert_eq!(t.read("d/f"), ORIGINAL);
+}
+
+#[test]
+fn c3_a_failed_rename_of_the_file() {
+    let Some(t) = grown_and_moved("c3") else {
+        return;
+    };
+    t.agent("mv d e");
+    // `mv` would refuse this without asking the kernel.
+    t.agent("! python3 -c 'import os; os.rename(\"e/f\",\"g\")' 2>/dev/null");
+    t.ok(&["undo", "1", "--force"]);
+    assert_eq!(t.read("d/f"), ORIGINAL);
+}
+
+#[test]
+fn c4_a_command_in_between_that_took_nothing_away() {
+    for between in [
+        "! rmdir e 2>/dev/null",
+        "! mv -T e g 2>/dev/null",
+        "mv e h; rm h/.env",
+    ] {
+        let t = Project::new("c4");
+        t.seed(&[("d/f", "f\n"), ("d/.env", "KEY=1\n"), ("g/x", "x\n")]);
+        t.agent("mv d e");
+        let o = t.exec(between);
+        let expected = if between.contains("rm h") { 77 } else { 0 };
+        assert_eq!(o.status.code(), Some(expected), "{between}: {}", text(&o));
+        t.agent("echo more >> e/f");
+        if expected == 77 {
+            // The hold changed the folder's time.
+            t.ok(&["undo", "1", "--force"]);
+        } else {
+            t.undo([1]);
+        }
+        t.undo([3]);
+        assert_eq!(t.read("d/f"), "f\n", "{between}");
     }
 }
 

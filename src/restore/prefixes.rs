@@ -152,8 +152,9 @@ fn rewrites(home: &Path, folder: &Path, id: u64, since: u64) -> bool {
 /// A later command that changed a grown file.
 struct Later {
     id: u64,
-    /// An undone command's changes were reversed: it decides nothing, but a
-    /// kept copy it still has can serve.
+    /// An undone command's changes were reversed, and so were those that a
+    /// hold took back: they decide nothing, but a kept copy that is still
+    /// there can serve.
     undone: bool,
     /// Its effects on the grown files.
     effects: HashMap<Inode, Vec<Effect>>,
@@ -191,13 +192,19 @@ impl LaterCommands {
         for id in ids {
             let folder = home.join("cmd").join(id.to_string());
             let undone = folder.join("undone").exists();
-            if !later.add(id, undone, journal::read_effects(&folder).ok(), grown) {
+            let (applied, taken_back) = match others::read(home, id) {
+                Ok(other) => (Some(other.applied), other.taken_back),
+                Err(_) => (None, Vec::new()),
+            };
+            later.add(id, true, Some(taken_back), grown);
+            if !later.add(id, undone, applied, grown) {
                 break;
             }
         }
         Some(later)
     }
-    /// Add the next command. False when no later one counts any more.
+    /// Add the next command, or the part of it that its hold took back as an
+    /// undone one. False when no later one counts any more.
     fn add(&mut self, id: u64, undone: bool, effects: Option<Vec<Effect>>, grown: &Grown) -> bool {
         let Some(effects) = effects else {
             if !undone {
