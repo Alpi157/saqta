@@ -721,6 +721,7 @@ pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let report = finish(&home, result);
         let _ = crate::sessions::prune(&home);
+        let _ = crate::notices::prune(&home);
         rotate(&home);
         match report {
             Some(report) => report,
@@ -869,6 +870,7 @@ pub fn auto(daily: bool) -> Result<i32> {
         crate::claude::calls::close_gone(&home, None);
         finish(&home, collect(&home, false, 7 * DAY, 5_000_000_000));
         let _ = crate::sessions::prune(&home);
+        let _ = crate::notices::prune(&home);
         rotate(&home);
     }
     // Commands that marked the store while this one waited or swept.

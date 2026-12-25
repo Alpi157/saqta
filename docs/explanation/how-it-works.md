@@ -87,9 +87,17 @@ operations with the release build and kernel 6.6's synchronous wake-up.
 Without that wake-up, on older kernels, paused calls take longer.
 `scripts/overhead.sh` measures it on your machine.
 
+The work for one file doesn't depend on how many other files the command
+changed. So a command or an undo with four times the files takes about four
+times as long. `scripts/size.py` measures that for many kinds of changes.
+
+Two costs still grow, but each is paid once and not for every file. When Saqta
+has to find out whose files a command changed, it reads the earlier commands of
+the session. And an undo reads the list of files that earlier undos moved aside.
+
 ## How it's tested
 
-- About 660 tests run on every pull request, on a real kernel, including
+- About 980 tests run on every pull request, on a real kernel, including
   tests that stop Saqta at chosen points to check it recovers.
 - A model-based harness plays thousands of random sequences of file changes,
   commands, undos, holds and releases, and checks that no version is lost and

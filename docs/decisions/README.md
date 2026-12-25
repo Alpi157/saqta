@@ -47,6 +47,9 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0046](0046-undo-follows-an-earlier-undos-moves.md) Undo follows the moves of an earlier command's undo
 - [0047](0047-force-undo-keeps-changed-kept-copies.md) --force undo keeps a kept copy that changed
 - [0052](0052-a-resume-plans-a-changed-unit-again.md) A resume plans a changed unit again
+- [0070](0070-the-undo-log-holds-changes.md) The undo log holds only what changed
+- [0071](0071-undo-syncs-in-groups.md) An undo syncs in groups
+- [0073](0073-copies-within-the-store-have-no-marker.md) Copies within the store have no marker
 
 ## Rules and holds
 
@@ -69,6 +72,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0067](0067-one-bad-kept-version-costs-one-entry.md) One bad kept version costs one entry
 - [0068](0068-a-path-that-changes-during-a-restore.md) A path that changes during a restore is left out
 - [0069](0069-a-folder-made-again-stays.md) A folder made again stays where it is
+- [0072](0072-notices-have-a-list.md) A list of the notices still to give
 
 ## Claude Code
 

@@ -1478,14 +1478,8 @@ fn map_strings(value: &Value, f: &impl Fn(&str) -> String) -> Value {
 /// from 1 in order, so two plans that differ only in serials compare equal.
 fn planned(s: &Sandbox) -> Value {
     let folder = backup(s, 1);
-    // As a resume reads it: the last complete state.log frame, else
-    // state.json (a run's first checkpoint goes there and empties the log).
-    let log = fs::read(folder.join("state.log")).unwrap_or_default();
-    let complete = &log[..log.iter().rposition(|&b| b == b'\n').unwrap_or(0)];
-    let frame: Value = match complete.split(|&b| b == b'\n').rfind(|l| !l.is_empty()) {
-        Some(last) => serde_json::from_slice(last).unwrap(),
-        None => serde_json::from_slice(&fs::read(folder.join("state.json")).unwrap()).unwrap(),
-    };
+    // As a resume reads it: state.json, then each complete state.log line.
+    let frame = undo_log::undo_state(&folder).unwrap();
     let prefix = format!("{}/", folder.display());
     let mut serials = std::collections::BTreeSet::new();
     each_string(&frame, &mut |text| {

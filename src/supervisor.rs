@@ -1,5 +1,5 @@
 use crate::{
-    capture::Capture,
+    capture::{Capture, When},
     classify,
     exec::{Prepared, fallback},
     filter, hold,
@@ -356,7 +356,7 @@ fn serve(ws: i32, sf: i32, listener: i32, child: i32, log_fd: i32, capture: &mut
         if fds[0].revents == 0 {
             // Flush a potentially decisive Git batch at an idle poll so a
             // sleeping tracee cannot postpone the breaker after its last delete.
-            capture.check_git_deletions(true);
+            capture.check_git_deletions(When::Idle);
         }
         if !hup && !killed && capture.tripped() {
             sys::kill_tree();

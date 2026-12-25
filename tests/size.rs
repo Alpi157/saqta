@@ -1,0 +1,354 @@
+//! The work for one file must not grow with how many files a command changes.
+//! Each test runs one kind of bulk change on n files and on 8n files. Linear
+//! growth is 8 times; a loop over all files for each file is far more.
+mod common;
+use common::*;
+use std::{
+    ffi::OsStr,
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const STEP: usize = 8;
+const MOST: f64 = 16.0;
+const RUNS: usize = 3;
+const LIMIT: Duration = Duration::from_secs(60);
+/// One measurement at a time: two would slow each other down.
+static ALONE: Mutex<()> = Mutex::new(());
+
+struct Project {
+    s: Sandbox,
+    p: PathBuf,
+    n: usize,
+}
+
+impl Project {
+    fn new(name: &str, n: usize) -> Self {
+        let (mut s, p) = capture_fixture(name);
+        s.env.remove(OsStr::new("SAQTA_RULES"));
+        let project = Self { s, p, n };
+        project.git(&["init", "-q"]);
+        project.git(&["config", "user.name", "Saqta"]);
+        project.git(&["config", "user.email", "saqta@example.invalid"]);
+        project.git(&["config", "gc.auto", "0"]);
+        project
+    }
+
+    fn git(&self, args: &[&str]) {
+        let mut c = self.s.command("git");
+        c.current_dir(&self.p).arg("--no-optional-locks").args(args);
+        assert_success(&finish(c));
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", "files"]);
+    }
+
+    /// 100 files in each folder, in the order that the commands use.
+    fn files(&self, root: &str) -> impl Iterator<Item = PathBuf> {
+        let root = self.p.join(root);
+        (0..self.n).map(move |i| root.join(format!("d{}/f{i}", i / 100)))
+    }
+
+    fn write(&self, root: &str, text: &str) {
+        for (i, path) in self.files(root).enumerate() {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("{text} {i}\n")).unwrap();
+        }
+    }
+
+    fn folders(&self, root: &str) {
+        for path in self.files(root).step_by(100) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    fn committed(&self) {
+        self.write("t", "committed");
+        self.commit();
+    }
+
+    fn exec(&self, program: &str, text: &str) -> Duration {
+        let mut c = self
+            .s
+            .exec(&["--session", "size", "--", program, "-c", text]);
+        c.current_dir(&self.p);
+        timed(c)
+    }
+
+    fn undo(&self, args: &[&str]) -> Duration {
+        let mut c = self.s.saqta(&["undo"]);
+        c.args(args).current_dir(&self.p);
+        timed(c)
+    }
+
+    /// `names` holds every file of `files`, without its root.
+    fn python(&self, text: &str) -> Duration {
+        let names = format!(
+            "import os\nnames = [f'd{{i // 100}}/f{{i}}' for i in range({})]\n",
+            self.n
+        );
+        self.exec("python3", &(names + text))
+    }
+}
+
+fn finish(c: Command) -> Output {
+    Running::spawn(c, None).output_with_timeout(LIMIT)
+}
+
+fn timed(c: Command) -> Duration {
+    let started = Instant::now();
+    assert_success(&finish(c));
+    started.elapsed()
+}
+
+/// `measure` prepares a project and returns the time of each part it checks.
+fn grows_in_proportion<const PARTS: usize>(
+    name: &str,
+    n: usize,
+    parts: [&str; PARTS],
+    measure: impl Fn(&Project) -> [Duration; PARTS],
+) {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !python(&Project::new(name, 0).s) {
+        return;
+    }
+    let mut best = [f64::INFINITY; PARTS];
+    for _ in 0..RUNS {
+        let [small, large] = [n, n * STEP].map(|n| measure(&Project::new(name, n)));
+        for (i, part) in parts.iter().enumerate() {
+            let times = large[i].as_secs_f64() / small[i].as_secs_f64();
+            note(format!(
+                "{name}, {part}: {n} files {:.3?}, {} files {:.3?}: {times:.1} times",
+                small[i],
+                n * STEP,
+                large[i]
+            ));
+            best[i] = best[i].min(times);
+        }
+        if best.iter().all(|times| *times <= MOST) {
+            return;
+        }
+    }
+    panic!("{name} {parts:?} took {best:.1?} times as long for {STEP} times the files");
+}
+
+const SED: &str = "find t -type f -print0 | xargs -0 sed -i s/committed/changed/";
+const RENAME: &str = "for p in names:
+    with open('t/' + p + '.tmp', 'w') as f: f.write('new\\n')
+    os.rename('t/' + p + '.tmp', 't/' + p)";
+const REWRITE: &str = "for p in names:
+    with open('t/' + p, 'w') as f: f.write('rewritten\\n')";
+const APPEND: &str = "for p in names:
+    with open('t/' + p, 'a') as f: f.write('more\\n')";
+const MOVE: &str = "for p in names: os.rename('t/' + p, 'other/' + p)";
+
+#[test]
+fn a_new_file_written_as_a_temp_file_and_renamed() {
+    grows_in_proportion("size-rename", 500, ["command", "undo"], |p| {
+        p.folders("t");
+        let command = p.python(RENAME);
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn tracked_files_that_sed_edits() {
+    grows_in_proportion("size-sed", 500, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.exec("sh", SED);
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn files_rewritten_in_place() {
+    grows_in_proportion("size-rewrite", 150, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(REWRITE);
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn files_that_grow() {
+    grows_in_proportion("size-append", 150, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(APPEND);
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn grown_files_that_another_program_replaces() {
+    grows_in_proportion("size-replaced", 150, ["undo"], |p| {
+        p.committed();
+        p.python(APPEND);
+        // As an editor saves: a new file under each name.
+        for path in p.files("t") {
+            let new = path.with_extension("new");
+            fs::write(&new, "by a person\n").unwrap();
+            fs::rename(new, path).unwrap();
+        }
+        [p.undo(&["1", "--force"])]
+    });
+}
+
+#[test]
+fn files_moved_to_another_folder() {
+    grows_in_proportion("size-move", 500, ["command", "undo"], |p| {
+        p.committed();
+        p.folders("other");
+        let command = p.python(MOVE);
+        [command, p.undo(&["1"])]
+    });
+}
+
+/// The second command's undo follows the moves that the first undo made.
+#[test]
+fn a_second_undo_after_the_first_moved_the_files() {
+    grows_in_proportion("size-second", 60, ["undo"], |p| {
+        p.committed();
+        p.folders("other");
+        p.python(MOVE);
+        p.python("for p in names:\n    with open('other/' + p, 'a') as f: f.write('more\\n')");
+        p.undo(&["1", "--force"]);
+        [p.undo(&["2", "--force"])]
+    });
+}
+
+/// The first undo leaves an entry for each file in the store's records.
+#[test]
+fn one_file_after_an_earlier_large_undo() {
+    grows_in_proportion("size-one-after", 500, ["undo"], |p| {
+        p.committed();
+        p.exec("sh", SED);
+        p.undo(&["1"]);
+        p.exec("sh", "echo more >> t/d0/f0");
+        [p.undo(&["2"])]
+    });
+}
+
+#[test]
+fn deleted_files_that_changed_under_another_name() {
+    grows_in_proportion("size-kept-names", 300, ["undo"], |p| {
+        p.committed();
+        let outside = p.p.parent().unwrap().join("outside");
+        for (i, path) in p.files("t").enumerate() {
+            let link = outside.join(format!("d{}/f{i}", i / 100));
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            fs::hard_link(path, link).unwrap();
+        }
+        p.exec("sh", "rm -rf t");
+        for i in 0..p.n {
+            let link = outside.join(format!("d{}/f{i}", i / 100));
+            let mut file = fs::OpenOptions::new().append(true).open(link).unwrap();
+            file.write_all(b"through the other name\n").unwrap();
+        }
+        [p.undo(&["1", "--force"])]
+    });
+}
+
+#[test]
+fn links_that_are_all_renamed() {
+    grows_in_proportion("size-link-rename", 500, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(
+            "os.system('cp -rl t u')\nfor p in names: os.rename('u/' + p, 'u/' + p + '.moved')",
+        );
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn files_that_grow_through_their_links() {
+    grows_in_proportion("size-link-append", 100, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(
+            "os.system('cp -rl t u')\nfor p in names:\n    with open('u/' + p, 'a') as f: f.write('more\\n')",
+        );
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn a_folder_deleted_and_copied_again() {
+    grows_in_proportion("size-recopy", 500, ["command", "undo"], |p| {
+        p.write("copy", "committed");
+        p.committed();
+        let command = p.exec("sh", "rm -rf t && cp -r copy t");
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn new_files() {
+    grows_in_proportion("size-create", 500, ["command", "undo"], |p| {
+        p.folders("t");
+        let command = p.python(REWRITE);
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn half_deleted_and_half_rewritten() {
+    grows_in_proportion("size-mixed", 300, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(
+            "for i, p in enumerate(names):
+    if i % 2: os.unlink('t/' + p)
+    else:
+        with open('t/' + p, 'w') as f: f.write('rewritten\\n')",
+        );
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn edits_that_git_stashes() {
+    grows_in_proportion("size-stash", 200, ["command", "undo"], |p| {
+        p.committed();
+        p.write("t", "edited");
+        let command = p.exec("sh", "git stash -q");
+        [command, p.undo(&["1"])]
+    });
+}
+
+#[test]
+fn a_switch_to_another_branch() {
+    grows_in_proportion("size-switch", 500, ["command", "undo"], |p| {
+        p.committed();
+        p.git(&["checkout", "-q", "-b", "other"]);
+        p.write("t", "other");
+        p.commit();
+        p.git(&["checkout", "-q", "-"]);
+        let command = p.exec("sh", "git switch -q other");
+        [command, p.undo(&["1"])]
+    });
+}
+
+/// A rule holds every database that the command deleted (decision 0065).
+#[test]
+fn databases_that_a_hold_puts_back() {
+    grows_in_proportion("size-hold", 500, ["command"], |p| {
+        for path in p.files("t") {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path.with_extension("db"), "a person's\n").unwrap();
+        }
+        p.commit();
+        let mut c =
+            p.s.exec(&["--session", "size", "--", "sh", "-c", "rm -rf t"]);
+        c.current_dir(&p.p);
+        let started = Instant::now();
+        let o = finish(c);
+        let took = started.elapsed();
+        assert_eq!(o.status.code(), Some(77), "{o:?}");
+        assert!(p.files("t").all(|path| path.with_extension("db").exists()));
+        [took]
+    });
+}

@@ -5,9 +5,10 @@ use super::{Change, Ends};
 use crate::{
     database,
     journal::{self, PostStates, Record},
+    lookup::ByName,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -75,9 +76,10 @@ pub struct Skipped {
     pub tied: bool,
 }
 
-/// A file was at `path` before the command, or one is there now.
-fn file(path: &Path, changes: &[Change<'_>], ends: &Ends<'_>) -> bool {
-    changes.iter().any(|c| c.path == path)
+/// A file was at `path` before the command, as one of the `changed` paths,
+/// or one is there now.
+fn file(path: &Path, changed: &HashSet<&Path>, ends: &Ends<'_>) -> bool {
+    changed.contains(path)
         || ends
             .state(path)
             .is_ok_and(|s| s.is_some_and(|s| s.mode & libc::S_IFMT == libc::S_IFREG))
@@ -86,11 +88,12 @@ fn file(path: &Path, changes: &[Change<'_>], ends: &Ends<'_>) -> bool {
 /// Drop the changes that lose nothing on their own: a database's -shm, and
 /// an empty companion that was deleted. No rule and no notice counts them.
 pub(super) fn drop_no_loss(changes: &mut Vec<Change<'_>>, ends: &Ends<'_>) {
+    let changed: HashSet<&Path> = changes.iter().map(|c| c.path.as_path()).collect();
     let spared: Vec<bool> = changes
         .iter()
         .map(|c| {
             let empty = c.effect.replaced().1.is_some_and(|before| before.size == 0);
-            database::no_loss(&c.path, empty, c.removed, |base| file(base, changes, ends))
+            database::no_loss(&c.path, empty, c.removed, |base| file(base, &changed, ends))
         })
         .collect();
     let mut spared = spared.into_iter();
@@ -104,14 +107,17 @@ pub(super) fn named(
     names: &BTreeSet<PathBuf>,
     changes: &[Change<'_>],
     ends: &Ends<'_>,
-    record: &Record,
+    effects: &ByName<'_>,
 ) -> BTreeSet<PathBuf> {
+    let changed: HashSet<&Path> = changes.iter().map(|c| c.path.as_path()).collect();
+    let mut kept: HashMap<&Path, Vec<&Path>> = HashMap::new();
+    for c in changes.iter().filter(|c| c.kept) {
+        let versions = kept.entry(&c.path).or_default();
+        versions.push(&c.retained);
+    }
     let touched = |path: &Path| {
         let name = journal::display(path);
-        record
-            .effects
-            .iter()
-            .any(|e| e.path == name || e.path2 == name)
+        effects.any_of(&[name]).next().is_some()
     };
     let database = |path: &Path| {
         database::named_like_one(path)
@@ -119,14 +125,14 @@ pub(super) fn named(
                 .iter()
                 .any(|beside| touched(beside) || ends.state(beside).is_ok_and(|s| s.is_some()))
             || database::starts_like_one(path)
-            || changes
-                .iter()
-                .any(|c| c.kept && c.path == path && database::starts_like_one(&c.retained))
+            || kept
+                .get(path)
+                .is_some_and(|versions| versions.iter().any(|kept| database::starts_like_one(kept)))
     };
     names
         .iter()
         .filter_map(|name| match database::base(name) {
-            Some((base, _)) if file(&base, changes, ends) => Some(base),
+            Some((base, _)) if file(&base, &changed, ends) => Some(base),
             _ => database(name).then(|| name.clone()),
         })
         .collect()
@@ -138,6 +144,7 @@ pub(super) fn named(
 pub(super) fn incomplete(
     base: &Path,
     record: &Record,
+    effects: &ByName<'_>,
     posts: &PostStates,
     quarantine: &Path,
     since: u64,
@@ -151,12 +158,9 @@ pub(super) fn incomplete(
             "what the command left at {name} is unknown ({reason})"
         ));
     }
-    for e in record.effects.iter().filter(|e| e.seq > since) {
+    for e in effects.any_of(&names).filter(|e| e.seq > since) {
         let outcome = record.outcomes.get(&e.seq);
-        if !(names.contains(&e.path) || names.contains(&e.path2))
-            || matches!(e.op.as_str(), "blocked" | "expired")
-            || outcome == Some(&false)
-        {
+        if matches!(e.op.as_str(), "blocked" | "expired") || outcome == Some(&false) {
             continue;
         }
         if e.op == "not protected" {

@@ -179,7 +179,7 @@ in scripted sessions of real work and of deliberate accidents. Codex works
 through its project hooks ([guide](docs/guides/use-with-codex.md)). Support for
 more agents, such as Hermes, is planned.
 
-Every pull request runs about 660 tests on a real kernel. Among them is a
+Every pull request runs about 980 tests on a real kernel. Among them is a
 model-based harness that plays random sequences of file changes, commands and
 undos, and checks that no version is ever lost. Each night it plays thousands
 more, from a fresh seed.

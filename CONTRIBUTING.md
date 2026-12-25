@@ -25,7 +25,7 @@ only one.
 cargo test --locked
 ```
 
-The suite runs real supervisors on the real kernel, about 660 tests, and keeps
+The suite runs real supervisors on the real kernel, about 980 tests, and keeps
 its fixtures in `target/saqta-tests/`. Pull requests also run:
 
 - `cargo fmt --all -- --check` and `cargo clippy --all-targets --locked -- -D warnings`,
@@ -79,6 +79,10 @@ Claude Code's hooks. `scripts/check-models.sh` runs them with TLC; it needs Java
 `scripts/overhead.sh` builds a release binary and measures it on fresh,
 disposable fixtures: 20,000 operations, three times. `N` and `REPS` change
 those numbers. CI doesn't run it.
+
+`scripts/size.py target/release/saqta 1000 4000` measures bulk changes and
+their undos at each size you name. Build the release binary first. The tests in
+`tests/size.rs` fail when a command or an undo grows faster than its files.
 
 ## Decision records
 

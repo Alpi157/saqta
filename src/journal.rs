@@ -486,7 +486,7 @@ pub fn json_write(p: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 pub fn synced_json_write(p: &Path, value: &impl Serialize) -> io::Result<()> {
     let (temp, file) = json_temp(p, value)?;
-    file.sync_all()?;
+    sys::sync_file(&file)?;
     fs::rename(temp, p)
 }
 pub struct Journal {

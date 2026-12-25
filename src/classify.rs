@@ -2,16 +2,19 @@
 mod history;
 mod index;
 mod ownership;
+mod renames;
 mod sets;
 use crate::{
     capture::{Moves, Names},
     database,
     journal::{self, AgentChange, Effect, Record},
+    lookup::ByName,
     rules::{Breaker, Policy, Rule},
 };
 use anyhow::{Result, bail};
 use index::Index;
 pub use index::Indexes;
+pub use renames::Renames;
 use serde::{Deserialize, Serialize};
 pub use sets::{Left, Skip, Skipped, Why};
 use std::{
@@ -66,6 +69,7 @@ pub fn tracked_now(path: &Path, folder: &Path) -> Result<bool> {
     Ok(listed.split(|&b| b == 0).any(|n| n == name.as_bytes()))
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Birth {
     dev: u64,
@@ -217,66 +221,6 @@ fn rebuilt(e: &Effect, path: &Path, policy: &Policy) -> bool {
 pub fn applied(record: &Record, e: &Effect) -> bool {
     record.outcomes.get(&e.seq) == Some(&true)
         && !matches!(e.op.as_str(), "blocked" | "not protected" | "expired")
-}
-
-fn map_name(path: &mut PathBuf, from: &Path, to: &Path) -> bool {
-    if let Ok(tail) = path.strip_prefix(from) {
-        *path = if tail.as_os_str().is_empty() {
-            to.to_owned()
-        } else {
-            to.join(tail)
-        };
-        true
-    } else {
-        false
-    }
-}
-
-fn move_name(path: &mut PathBuf, e: &Effect, reverse: bool) -> io::Result<()> {
-    if matches!(e.op.as_str(), "rename" | "exchange") {
-        let first = journal::path(&e.path)?;
-        let second = journal::path(&e.path2)?;
-        let (from, to) = if reverse {
-            (&second, &first)
-        } else {
-            (&first, &second)
-        };
-        if !map_name(path, from, to) && e.op == "exchange" {
-            map_name(path, to, from);
-        }
-    }
-    Ok(())
-}
-
-/// The renames and exchanges of a command, in order.
-pub struct Renames<'a>(Vec<&'a Effect>);
-
-impl<'a> Renames<'a> {
-    pub fn new(effects: impl Iterator<Item = &'a Effect>) -> Self {
-        Self(
-            effects
-                .filter(|e| matches!(e.op.as_str(), "rename" | "exchange"))
-                .collect(),
-        )
-    }
-
-    /// The name that the file which `e` changed is judged by (decision 0064),
-    /// and the name it would have now. `name` is its name at that moment: the
-    /// command keeps judging what it made itself by that one.
-    pub fn trace(&self, e: &Effect, name: &str) -> io::Result<(PathBuf, PathBuf)> {
-        let path = journal::path(name)?;
-        let mut original = path.clone();
-        if !e.note.agent_created {
-            for m in self.0.iter().rev().filter(|m| m.seq < e.seq) {
-                move_name(&mut original, m, true)?;
-            }
-        }
-        let mut current = path;
-        for m in self.0.iter().filter(|m| m.seq > e.seq) {
-            move_name(&mut current, m, false)?;
-        }
-        Ok((original, current))
-    }
 }
 
 /// What is where the command left a file.
@@ -643,12 +587,17 @@ pub fn evaluate(
             decision.valuable += 1;
         }
     }
-    decision.sets = sets::named(&decision.names(), &changes, &ends, record);
+    let names = decision.names();
+    if names.is_empty() {
+        return Ok(decision);
+    }
+    let effects = ByName::new(&record.effects);
+    decision.sets = sets::named(&names, &changes, &ends, &effects);
     // An earlier assessment covered the effects up to `after`, unless R1 puts
     // back everything.
     let since = if breaker.is_some() { 0 } else { after };
     for base in decision.sets.clone() {
-        if let Some(reason) = sets::incomplete(&base, record, &posts, quarantine, since) {
+        if let Some(reason) = sets::incomplete(&base, record, &effects, &posts, quarantine, since) {
             decision.leave(&base, Why::Incomplete(reason));
         }
     }
@@ -900,11 +849,7 @@ fn git_classify(
         .iter()
         .flat_map(|p| p.iter().copied().chain([0]))
         .collect();
-    let (code, ignored) = git(root, folder, &["check-ignore", "-z", "--stdin"], &stdin)?;
-    if code > 1 {
-        bail!("git ignore query failed");
-    }
-    let ignored: HashSet<_> = ignored.split(|&b| b == 0).collect();
+    let ignored = git_ignored(root, folder, &names)?;
     let stash_objects = stash_objects(root, folder)?;
     let stash_blobs: HashSet<_> = stash_objects.split(|&b| b == b'\n').collect();
     let attributes = git_attributes(root, folder, &stdin, names.len())?;
@@ -971,7 +916,7 @@ fn git_classify(
                 head.is_some_and(|v| v.contains(&hash))
                     && indexed.is_some_and(|v| v.len() == 1 && v.contains(&hash))
             });
-        current.ignored = ignored.contains(name);
+        current.ignored = ignored.contains(name) && !in_index(&index, name);
         current.in_stash = old_hashes.clone().any(|hash| stash_blobs.contains(hash));
         let known = previous_clean
             || old_hashes.any(|hash| index_blobs.contains(hash) || head_blobs.contains(hash))
@@ -990,6 +935,37 @@ fn git_classify(
         head: head_tree,
         stash: stash_objects,
     })
+}
+
+/// Which of `names` git's ignore rules match, whatever its index says: git
+/// compares each name with the whole index, and `in_index` looks it up.
+fn git_ignored(root: &Path, folder: &Path, names: &[&[u8]]) -> Result<HashSet<Vec<u8>>> {
+    // A name that starts with a colon would be pathspec magic.
+    const PLAIN: &[u8] = b"./";
+    let input: Vec<u8> = names
+        .iter()
+        .flat_map(|name| [PLAIN, name, b"\0"].concat())
+        .collect();
+    let args = ["check-ignore", "-z", "--no-index", "--stdin"];
+    let (code, ignored) = git(root, folder, &args, &input)?;
+    if code > 1 {
+        bail!("git ignore query failed");
+    }
+    Ok(ignored
+        .split(|&b| b == 0)
+        .filter_map(|name| Some(name.strip_prefix(PLAIN)?.to_vec()))
+        .collect())
+}
+
+/// Git's index has `name`, as a file or as a folder of files.
+fn in_index<T>(index: &BTreeMap<&[u8], T>, name: &[u8]) -> bool {
+    // `a-b` sorts between `a` and `a/x`, so these are two lookups.
+    let below = [name, b"/"].concat();
+    index.contains_key(name)
+        || index
+            .range(below.as_slice()..)
+            .next()
+            .is_some_and(|(next, _)| next.starts_with(&below))
 }
 
 /// A deletion whose index stat could not prove that Git has the retained bytes.
@@ -1338,6 +1314,29 @@ fn hash_path(input: &mut Vec<u8>, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::ffi::OsStr;
+
+    fn indexed() -> impl Strategy<Value = Vec<u8>> {
+        let part = prop::sample::select(vec!["a", "a-b", "a.", "a0", "b"]);
+        proptest::collection::vec(part, 1..4).prop_map(|parts| parts.join("/").into_bytes())
+    }
+
+    proptest! {
+        #[test]
+        fn a_name_is_in_the_index_like_in_a_plain_list(
+            names in proptest::collection::vec(indexed(), 0..12),
+            asked in proptest::collection::vec(indexed(), 1..12),
+        ) {
+            let index: BTreeMap<&[u8], ()> = names.iter().map(|n| (n.as_slice(), ())).collect();
+            for name in &asked {
+                let plain = names.iter().any(|known| {
+                    Path::new(OsStr::from_bytes(known)).starts_with(OsStr::from_bytes(name))
+                });
+                prop_assert_eq!(in_index(&index, name), plain);
+            }
+        }
+    }
 
     fn effect(path: &str, before: Option<journal::State>) -> Effect {
         Effect {

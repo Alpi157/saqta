@@ -22,7 +22,7 @@ pub(super) struct Verdict {
 
 impl Capture {
     fn judge(&mut self, policy: &Policy, path: &Path) -> Verdict {
-        let made = self.created.contains(path.as_os_str());
+        let made = self.created.contains(path);
         let first = (!made).then(|| self.moves.first(path)).flatten();
         let moved = first.is_some();
         let name = first.unwrap_or_else(|| path.to_owned());
@@ -57,8 +57,8 @@ impl Capture {
         let verdict = self.judge(&policy, &path);
         let agent_created = self.policy.is_some()
             && !verdict.rebuilt
-            && self.created.contains(path.as_os_str())
-            && !before.is_some_and(|st| self.original_links.contains_key(&(st.dev, st.ino)));
+            && self.created.contains(&path)
+            && !before.is_some_and(|st| self.original_links.contains(&(st.dev, st.ino)));
         e.note.regenerable = verdict.rebuilt;
         e.note.ordinary = !verdict.rebuilt;
         e.note.agent_created = agent_created;

@@ -6,6 +6,8 @@ use crate::{
     classify::{self, Decision, Skip},
     database,
     journal::{self, Detail, Effect, Journal, Record, State},
+    lookup::{ByName, Files, Moving},
+    notices::{self, Kind},
     paths,
     restore::{self, Apply},
     rules::{Beyond, Rule},
@@ -190,9 +192,12 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
         // A folder that the command made again holds what the hold put into
         // it: nothing takes it away any more (decision 0069).
         let mut left_alone = plan.effects;
+        let creates: BTreeSet<u64> = (record.effects.iter())
+            .filter(|e| e.op == "create")
+            .map(|e| e.seq)
+            .collect();
         for folder in plan.folders.into_values() {
-            let own = |e: &&Effect| folder.effects.contains(&e.seq);
-            if record.effects.iter().filter(own).any(|e| e.op == "create") {
+            if !folder.effects.is_disjoint(&creates) {
                 left_alone.extend(folder.effects);
             }
         }
@@ -202,13 +207,15 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
         // the hold put files back into it (decision 0066): it stands, so
         // nothing is left to undo for it.
         let mut stands = BTreeSet::new();
+        let present: BTreeSet<PathBuf> = (restored.iter())
+            .filter(|(_, state)| state.is_some())
+            .filter_map(|(name, _)| journal::path(name).ok())
+            .collect();
         for e in record.effects.iter().filter(|e| e.op == "rmdir") {
             let folder = journal::path(&e.path)?;
-            let holds_one = restored.iter().any(|(name, state)| {
-                state.is_some()
-                    && journal::path(name).is_ok_and(|p| p != folder && p.starts_with(&folder))
-            });
-            if holds_one && fs::symlink_metadata(&folder).is_ok_and(|now| now.is_dir()) {
+            if folders::holds_one(&folder, &present)
+                && fs::symlink_metadata(&folder).is_ok_and(|now| now.is_dir())
+            {
                 stands.insert(e.seq);
             }
         }
@@ -222,14 +229,6 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
     Ok(())
 }
 
-fn session_commands(home: &Path, session: &str, before: u64) -> Result<Vec<(u64, PathBuf)>> {
-    Ok(crate::sessions::commands(home, session)?
-        .into_iter()
-        .filter(|(id, _, _)| *id < before)
-        .map(|(id, folder, _)| (id, folder))
-        .collect())
-}
-
 /// An automatic restore that could not finish: status lists it while it
 /// needs an exit. A pending one is listed as unfinished, so only a
 /// background phase records that kind. After a background phase the
@@ -237,13 +236,16 @@ fn session_commands(home: &Path, session: &str, before: u64) -> Result<Vec<(u64,
 /// already had the message, so its notice starts out read.
 pub fn failed_notice(home: &Path, id: u64, partway: bool, background: bool) {
     let folder = home.join("cmd").join(id.to_string());
-    if !background {
-        let _ = journal::json_write(&folder.join(NOTICE_READ), &true);
+    let read = !background && journal::json_write(&folder.join(NOTICE_READ), &true).is_ok();
+    if !read {
+        notices::expect(home, id, Kind::Failed);
     }
     let _ = journal::json_write(&folder.join(FAILED), &partway);
 }
 const FAILED: &str = "restore-failed";
 const NOTICE_READ: &str = "restore-failed-read";
+/// In the folder of a hold.
+const HOLD_NOTICE_READ: &str = "notice-read";
 
 /// The exit for an automatic restore that could not finish, while it still
 /// needs one: `saqta undo N --resume` while pending, `saqta undo N` until
@@ -260,35 +262,89 @@ pub fn failed_exit(home: &Path, id: u64) -> Option<String> {
     }
 }
 
+/// The command has a failed restore that no command told the agent about.
+pub fn has_failed_notice(home: &Path, id: u64) -> bool {
+    let folder = home.join("cmd").join(id.to_string());
+    folder.join(FAILED).exists() && !folder.join(NOTICE_READ).exists()
+}
+
+/// The command has a hold that nobody was told about.
+pub fn has_held_notice(home: &Path, id: u64) -> bool {
+    let folder = directory(home, id);
+    folder.join("ready").exists() && !folder.join(HOLD_NOTICE_READ).exists()
+}
+
+/// Before a command of `session` runs: give each notice of the commands
+/// before it, once.
 pub fn notices(home: &Path, session: &str) {
-    if let Ok(commands) = session_commands(home, session, u64::MAX) {
-        for (id, folder) in &commands {
-            if let Some(exit) = failed_exit(home, *id)
-                && OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(folder.join(NOTICE_READ))
-                    .is_ok()
-            {
-                sys::write(2, format!("[saqta {id}] An automatic restore after a background job could not finish. The user can run {exit} in their own terminal (details: saqta show {id})\n").as_bytes());
-            }
+    let Ok(waiting) = notices::waiting(home, session) else {
+        return;
+    };
+    for (kind, id) in waiting {
+        let given = match kind {
+            Kind::Failed => give_failed_notice(home, id),
+            Kind::Held => give_held_notice(home, id),
+            Kind::Running => false,
+        };
+        if given {
+            notices::settle(home, session, kind, id);
         }
-        for (id, _) in commands {
-            let folder = directory(home, id);
-            if folder.join("ready").exists()
-                && !closed_by_undo(home, id)
-                && read::<Hold>(&folder.join("plan")).is_ok_and(|p| p.detached)
-                && OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(folder.join("notice-read"))
-                    .is_ok()
-            {
-                sys::write(2, format!("[saqta {id}] Restored files discarded by a background job (details: saqta show {id})\n").as_bytes());
-            }
+    }
+}
+
+/// True when this notice is given, or can't come any more.
+fn give_failed_notice(home: &Path, id: u64) -> bool {
+    let folder = home.join("cmd").join(id.to_string());
+    if !has_failed_notice(home, id) {
+        return folder.join(NOTICE_READ).exists();
+    }
+    let Some(exit) = failed_exit(home, id) else {
+        // Undone, or the restore was finished.
+        return folder.join("undone").exists() || directory(home, id).join("ready").exists();
+    };
+    give(
+        &folder.join(NOTICE_READ),
+        &format!(
+            "[saqta {id}] An automatic restore after a background job could not finish. The user can run {exit} in their own terminal (details: saqta show {id})\n"
+        ),
+    )
+}
+
+/// True when this notice is given, or can't come any more.
+fn give_held_notice(home: &Path, id: u64) -> bool {
+    let folder = directory(home, id);
+    if !has_held_notice(home, id) {
+        return folder.join(HOLD_NOTICE_READ).exists();
+    }
+    if closed_by_undo(home, id) {
+        return true;
+    }
+    match read::<Hold>(&folder.join("plan")) {
+        Ok(plan) if plan.detached => give(
+            &folder.join(HOLD_NOTICE_READ),
+            &format!(
+                "[saqta {id}] Restored files discarded by a background job (details: saqta show {id})\n"
+            ),
+        ),
+        // Its command said it.
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Of the commands that start now, only the one that makes `read` speaks.
+fn give(read: &Path, text: &str) -> bool {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(read)
+    {
+        Ok(_) => {
+            sys::write(2, text.as_bytes());
+            true
         }
+        Err(e) => e.kind() == io::ErrorKind::AlreadyExists,
     }
 }
 
@@ -477,7 +533,7 @@ fn select(
         [e.note.before.as_ref(), e.note.before2.as_ref()]
             .into_iter()
             .flatten()
-            .any(|state| files.iter().any(|file| file.same_inode(state)))
+            .any(|state| files.find(state).is_some())
     };
     loop {
         let previous = selected.len();
@@ -533,33 +589,25 @@ fn select(
 fn held_files(
     effects: &[(&Effect, PathBuf, Option<PathBuf>)],
     paths: &BTreeSet<PathBuf>,
-) -> Vec<State> {
+) -> Files<()> {
     // Each held name not resolved yet, under its name at this point.
-    let mut open: Vec<PathBuf> = paths.iter().cloned().collect();
-    let mut files = Vec::new();
+    let mut open = Moving::new(paths.iter().cloned());
+    let mut files = Files::default();
     for (e, first, second) in effects {
         for (name, state) in [
             (Some(first), e.note.before.as_ref()),
             (second.as_ref(), e.note.before2.as_ref()),
         ] {
-            let Some(name) = name else { continue };
-            if let Some(at) = open.iter().position(|held| held == name) {
-                open.swap_remove(at);
-                files.extend(state.filter(|s| !s.directory()).cloned());
+            if name.is_some_and(|name| open.take(name))
+                && let Some(state) = state.filter(|s| !s.directory())
+            {
+                files.add(state.clone(), ());
             }
         }
         if let Some(second) = second
             && matches!(e.op.as_str(), "rename" | "exchange")
         {
-            for held in &mut open {
-                if let Ok(tail) = held.strip_prefix(first) {
-                    *held = second.join(tail);
-                } else if e.op == "exchange"
-                    && let Ok(tail) = held.strip_prefix(second)
-                {
-                    *held = first.join(tail);
-                }
-            }
+            open.rename(first, second, e.op == "exchange");
         }
     }
     files
@@ -772,11 +820,10 @@ fn narrow(
     }
     // Release removes what the hold made. A folder among that must not
     // hold a path that stays as it is.
-    let made_by_hold = |name: &Path| {
-        plan.agent.iter().any(|agent| {
-            journal::path(&agent.path).is_ok_and(|made| name != made && name.starts_with(&made))
-        })
-    };
+    let made: BTreeSet<PathBuf> = (plan.agent.iter())
+        .filter_map(|agent| journal::path(&agent.path).ok())
+        .collect();
+    let made_by_hold = |name: &Path| name.ancestors().skip(1).any(|a| made.contains(a));
     if left.names.keys().any(|name| made_by_hold(name)) {
         return Ok(false);
     }
@@ -808,10 +855,14 @@ fn narrow(
 /// program outside the command has open. A file that only gets its name
 /// back doesn't count, and neither does one that the restore doesn't touch.
 fn leave_open(j: &Journal, record: &Record, decision: &mut Decision) -> bool {
+    if decision.sets.is_empty() {
+        return false;
+    }
+    let effects = ByName::new(&record.effects);
     let files: Vec<(PathBuf, BTreeSet<database::File>)> = decision
         .sets
         .iter()
-        .map(|base| (base.clone(), leave::touched(j, record, base)))
+        .map(|base| (base.clone(), leave::touched(j, record, &effects, base)))
         .collect();
     let all = files.iter().flat_map(|(_, files)| files).copied().collect();
     let open = database::open_elsewhere(&all);
@@ -1011,8 +1062,8 @@ fn prepare(
         // effects are no part of the hold (decision 0069).
         standing.extend(folders::standing(root.as_raw_fd(), &removed, &observed)?);
         let mut wanted = all.clone();
-        for folder in standing.values() {
-            wanted.retain(|seq| !folder.effects.contains(seq));
+        for seq in standing.values().flat_map(|folder| &folder.effects) {
+            wanted.remove(seq);
         }
         effects.retain(|seq| wanted.contains(seq));
         let posts = guarded_posts(root.as_raw_fd(), names(record, &effects))?;
@@ -1174,6 +1225,9 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             }
             journal::synced_json_write(&dir.join("plan"), &plan)?;
         }
+        if plan.detached {
+            notices::expect(home, id, Kind::Held);
+        }
         journal::synced_json_write(&dir.join("ready"), &journal::now())?;
         Ok(())
     });
@@ -1219,7 +1273,7 @@ pub fn dismiss(id: u64) -> Result<i32> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(folder.join("notice-read"))
+        .open(folder.join(HOLD_NOTICE_READ))
     {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1274,12 +1328,13 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
         // Files that a running program changed since the restore, and that
         // are still the files the hold put back (decision 0066).
         let mut moved_on = BTreeMap::new();
+        let effects = ByName::new(&record.effects);
         for (name, state) in &sealed {
             let current = now(name)?;
             if current == *state {
                 continue;
             }
-            if !leave::moved_on(&record, &plan.effects, &sealed, name, &now)? {
+            if !leave::moved_on(&effects, &plan.effects, &sealed, name, &now)? {
                 bail!(
                     "changed after automatic restore: {name}. Hold kept. To keep your files as they are and close the hold, run saqta dismiss {id}."
                 );

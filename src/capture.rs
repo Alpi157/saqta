@@ -1,9 +1,11 @@
 //! Decode a stopped syscall, pin its parent directories, and journal its pre-images.
 mod context;
 mod judge;
+mod known;
 mod moves;
 mod procfs;
 mod shared;
+mod waiting;
 use crate::{
     classify::{self, GitDeletion, Indexes},
     git,
@@ -15,6 +17,7 @@ use crate::{
 use context::{
     MissingParent, NotificationResolver, ResolutionRoot, TaskCache, requested_path, resolve,
 };
+use known::{Linked, Made, Originals};
 pub(crate) use moves::{Moves, Names};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,6 +32,8 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
+use waiting::Waiting;
+pub use waiting::When;
 
 const DEFAULT_MAX_COPY: u64 = 256 * 1024 * 1024;
 const MAX_SYMLINKS: usize = 40;
@@ -393,8 +398,7 @@ pub struct Capture {
     pub retention: Option<Rc<Policy>>,
     pub(crate) breaker: Breaker,
     pub indexes: Indexes,
-    pending_git_deletions: Vec<GitDeletion>,
-    checked_git_batch: bool,
+    waiting: Waiting,
     git_locks: BTreeMap<PathBuf, (u64, State)>,
     /// Shared settings files that the trusted git made in this command.
     git_settings: BTreeMap<PathBuf, State>,
@@ -410,13 +414,13 @@ pub struct Capture {
     caller: Option<(u32, u64)>,
     page: usize,
     copied: HashMap<(u64, u64), (String, State)>,
-    original_links: HashMap<(u64, u64), PathBuf>,
-    created: BTreeSet<OsString>,
+    original_links: Originals,
+    created: Made,
     moves: Moves,
     filesystems: HashMap<u64, (i64, OwnedFd)>,
     pending: HashMap<u32, Pending>,
     unresolved: HashMap<u32, (Attempt, MissingParent)>,
-    linked: BTreeMap<String, State>,
+    linked: Linked,
     temp_root: PathBuf,
     /// This command created or kept something under the temp root.
     temp_marked: bool,
@@ -443,8 +447,7 @@ impl Capture {
             retention: None,
             breaker: Breaker::default(),
             indexes: Indexes::default(),
-            pending_git_deletions: Vec::new(),
-            checked_git_batch: false,
+            waiting: Waiting::default(),
             git_locks: BTreeMap::new(),
             git_settings: BTreeMap::new(),
             last_rule_candidate: 0,
@@ -459,13 +462,13 @@ impl Capture {
             },
             caller: None,
             copied: HashMap::new(),
-            original_links: HashMap::new(),
-            created: BTreeSet::new(),
+            original_links: Originals::default(),
+            created: Made::default(),
             moves: Moves::default(),
             filesystems: HashMap::new(),
             pending: HashMap::new(),
             unresolved: HashMap::new(),
-            linked: BTreeMap::new(),
+            linked: Linked::default(),
             temp_root: crate::paths::temp_root(),
             temp_marked: false,
         })
@@ -1026,7 +1029,7 @@ impl Capture {
             return Ok(());
         }
         if c.kind == Kind::Link
-            && !self.created.contains(p.path.as_os_str())
+            && !self.created.contains(&p.path)
             && let Some(st) = p.state()
         {
             self.original_links.insert((st.dev, st.ino), p.path.clone());
@@ -1065,7 +1068,7 @@ impl Capture {
                     .filter(|s| s.st_mode & libc::S_IFMT == libc::S_IFREG)
                 {
                     let key = (st.st_dev, st.st_ino);
-                    let created = self.created.contains(p.path.as_os_str());
+                    let created = self.created.contains(&p.path);
                     let original = self.original_links.get(&key);
                     let new_name_without_origin = created && original.is_none();
                     // Keep a pre-image through the new name if its recorded origin
@@ -1347,9 +1350,7 @@ impl Capture {
     /// store, which is also the one that the call is about to remove
     /// (decision 0067).
     fn keep_link(&mut self, p: &Resolved, e: &mut Effect) -> io::Result<Option<Resolved>> {
-        if self.created.contains(p.path.as_os_str())
-            && p.stat.as_ref().is_none_or(|st| st.st_nlink <= 1)
-        {
+        if self.created.contains(&p.path) && p.stat.as_ref().is_none_or(|st| st.st_nlink <= 1) {
             e.note.kept = "created earlier".into();
             e.note.before = p.state();
             return Ok(None);
@@ -1488,27 +1489,20 @@ impl Capture {
             .state()
             .ok_or_else(|| io::Error::other("missing freeze source"))?;
         // A delete's hard link still shares the live inode. Freeze those links before a write.
-        let links: Vec<_> = self
-            .linked
-            .iter()
-            // These quarantine hard links still pin the inode, so its number
-            // cannot have been reused. No birth-time-only discovery occurs here.
-            .filter(|(_, s)| s.dev == st.dev && s.ino == st.ino)
-            .map(|(q, _)| q.clone())
-            .collect();
-        for q in links {
+        // These quarantine hard links still pin the inode, so its number cannot
+        // have been reused. No birth-time-only discovery occurs here.
+        let file = (st.dev, st.ino);
+        for (q, mut original) in self.linked.of(&file) {
             let temp = format!("freeze-{}-{}", q, journal::now());
             self.copy_to(p, &temp)?;
-            if let Some(mut original) = self.linked.get(&q).cloned() {
-                if let Some(state) = p.state() {
-                    original.incarnation.generation = state.incarnation.generation;
-                    original.incarnation.unverified = state.incarnation.unverified;
-                    if original.incarnation.birth.is_none() {
-                        original.incarnation.birth = state.incarnation.birth;
-                    }
+            if let Some(state) = p.state() {
+                original.incarnation.generation = state.incarnation.generation;
+                original.incarnation.unverified = state.incarnation.unverified;
+                if original.incarnation.birth.is_none() {
+                    original.incarnation.birth = state.incarnation.birth;
                 }
-                self.journal.record_pin(&q, original)?;
             }
+            self.journal.record_pin(&q, original)?;
             sys::rename_at(
                 self.qfd.as_raw_fd(),
                 &CString::new(temp).map_err(io::Error::other)?,
@@ -1516,7 +1510,7 @@ impl Capture {
                 &CString::new(q.as_bytes()).map_err(io::Error::other)?,
                 0,
             )?;
-            self.linked.remove(&q);
+            self.linked.remove(&file, &q);
         }
         Ok(())
     }
@@ -1526,7 +1520,7 @@ impl Capture {
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
         self.freeze_links(p)?;
         let key = (st.dev, st.ino);
-        if self.created.contains(p.path.as_os_str()) {
+        if self.created.contains(&p.path) {
             let original = self.original_links.get(&key).filter(|path| {
                 journal::capture_state(path)
                     .ok()
@@ -1660,16 +1654,16 @@ impl Capture {
                             self.breaker.observe(policy, &path, &before, false);
                         }
                         Destruction::CheckGit(candidate) => {
-                            self.pending_git_deletions.push(candidate);
+                            self.waiting.push(candidate, policy);
                         }
                     }
                 }
-                self.check_git_deletions(false);
+                self.check_git_deletions(When::Deleted);
             }
         }
         if applied {
             if p.kind == Kind::Create {
-                self.created.insert(p.path.clone().into_os_string());
+                self.created.insert(p.path.clone());
                 if let Some(seq) = p.git_lock
                     && let Some(state) =
                         p.at.state(&p.path)
@@ -1688,60 +1682,22 @@ impl Capture {
             }
             if matches!(p.kind, Kind::Delete | Kind::Rmdir) {
                 self.moves.remove(&p.path);
-                self.created.remove(p.path.as_os_str());
-                let mut prefix = p.path.clone().into_os_string();
-                prefix.push("/");
-                let removed: Vec<_> = self
-                    .created
-                    .range(prefix.clone()..)
-                    .take_while(|old| old.as_bytes().starts_with(prefix.as_bytes()))
-                    .cloned()
-                    .collect();
-                for path in removed {
-                    self.created.remove(&path);
-                }
-                self.original_links
-                    .retain(|_, old| !old.starts_with(&p.path));
+                self.created.remove(&p.path);
+                self.original_links.remove(&p.path);
             }
             if matches!(p.kind, Kind::Rename | Kind::Exchange)
                 && let Some(dest) = &p.path2
             {
-                let made = |p: &Path| self.created.contains(p.as_os_str());
-                if p.kind == Kind::Exchange {
+                let made = |p: &Path| self.created.contains(p);
+                let exchange = p.kind == Kind::Exchange;
+                if exchange {
                     let made = [made(&p.path), made(dest)];
                     self.moves.exchange(&p.path, dest, made);
                 } else {
                     self.moves.rename(&p.path, dest, made(&p.path));
                 }
-                self.original_links.retain(|_, old| {
-                    if let Ok(tail) = old.strip_prefix(&p.path) {
-                        *old = relocated(dest, tail);
-                        true
-                    } else if let Ok(tail) = old.strip_prefix(dest) {
-                        if p.kind == Kind::Exchange {
-                            *old = relocated(&p.path, tail);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        true
-                    }
-                });
-                let previous = std::mem::take(&mut self.created);
-                for old in previous {
-                    let old = PathBuf::from(old);
-                    if let Ok(tail) = old.strip_prefix(&p.path) {
-                        self.created.insert(relocated(dest, tail).into_os_string());
-                    } else if let Ok(tail) = old.strip_prefix(dest) {
-                        if p.kind == Kind::Exchange {
-                            self.created
-                                .insert(relocated(&p.path, tail).into_os_string());
-                        }
-                    } else {
-                        self.created.insert(old.into_os_string());
-                    }
-                }
+                self.original_links.relocate(&p.path, dest, exchange);
+                self.created.relocate(&p.path, dest, exchange);
             }
         }
         for seq in p.seqs {
@@ -1770,33 +1726,24 @@ impl Capture {
             .collect())
     }
 
-    pub fn check_git_deletions(&mut self, flush: bool) {
+    /// Ask git about the deletions that wait, once they could decide R1.
+    pub fn check_git_deletions(&mut self, when: When) {
         let Some(policy) = &self.policy else { return };
-        let pending = &self.pending_git_deletions;
-        if pending.is_empty() {
-            return;
-        }
-        // The first potentially decisive batch runs immediately. If its
-        // stat misses included clean files, collect another bounded batch
-        // before retrying so a near-threshold command cannot spawn Git per file.
-        if !flush && self.checked_git_batch && pending.len() < 32 {
-            return;
-        }
-        let mut bytes = 0u64;
-        let mut irreplaceable = 0;
-        for c in pending {
-            bytes = bytes.saturating_add(c.before.size.max(0) as u64);
-            irreplaceable += usize::from(policy.irreplaceable(&c.path));
-        }
-        if self
-            .breaker
-            .over(policy, pending.len(), bytes, irreplaceable)
-            .is_none()
+        let waiting = &mut self.waiting;
+        if !waiting.due(when)
+            || self
+                .breaker
+                .over(
+                    policy,
+                    waiting.files.len(),
+                    waiting.bytes,
+                    waiting.irreplaceable,
+                )
+                .is_none()
         {
             return;
         }
-        self.checked_git_batch = true;
-        let candidates = std::mem::take(&mut self.pending_git_deletions);
+        let candidates = waiting.take(when);
         let folder = &self.journal.folder;
         for c in classify::confirm_deletions(candidates, &self.indexes, &self.moves, folder) {
             self.breaker.observe(policy, &c.path, &c.before, c.tracked);
@@ -1852,7 +1799,7 @@ impl Capture {
     }
 
     pub fn created_paths(&self) -> impl Iterator<Item = &Path> {
-        self.created.iter().map(Path::new)
+        self.created.paths()
     }
     pub fn settle(&mut self) {
         self.tasks.task = None;
@@ -1871,7 +1818,7 @@ impl Capture {
         for pid in pids {
             self.complete(pid);
         }
-        self.check_git_deletions(true);
+        self.check_git_deletions(When::End);
     }
     pub fn snapshot(&mut self) {
         if self.policy.is_some() {

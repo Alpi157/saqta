@@ -186,6 +186,11 @@ finished steps. If a file changed in the meantime, it refuses the same way, and
 `saqta undo ID --resume --force` finishes anyway, keeping every displaced
 version.
 
+After a power cut, a file that the undo had written in place may have lost its
+new bytes. The resume checks those files and writes them again where needed:
+`PATH: written again: its bytes had not reached the disk`. It keeps the damaged
+copy in the undo folder.
+
 Undo also refuses while the command is still running, for example a server it
 started in the background: `saqta: command 12's tree is still running`. Stop
 it first.

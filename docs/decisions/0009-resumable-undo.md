@@ -11,10 +11,10 @@ hard-link names also complicate reversal.
 Persist each effect's action plan before changing names. Atomic checkpoints hold
 the effect, action cursor, inode identities and completed reverse prefix. Resume
 checks whether a move or exchange already happened before repeating it. Copies
-publish from staging entries with a separate publication record. Partial copies
+publish from staging entries with a separate publication record, except within the store (0073). Partial copies
 are retained before retrying.
 
-Keep the synced recovery map before displacing current entries. Checkpoints use
+Keep the synced recovery map (0071) before displacing current entries. Checkpoints use
 atomic replacement without a sync per action. This extends the existing process
 crash guarantee; power loss still requires manual review. A completed undo marker
 can finish its remaining cleanup on resume. Older partial undos without an M4

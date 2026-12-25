@@ -152,7 +152,10 @@ fn named_commands(home: &Path, backup: &Path) -> io::Result<BTreeSet<u64>> {
             // An incomplete final frame never authorized a mutation.
             if let Some(end) = bytes.iter().rposition(|&b| b == b'\n') {
                 for line in bytes[..end].split(|&b| b == b'\n') {
-                    documents.push(journal::parse_json(&backup.join("state.log"), line)?);
+                    documents.push(journal::parse_json(
+                        &backup.join("state.log"),
+                        checkpoints::json(line),
+                    )?);
                 }
             }
         }
@@ -261,6 +264,32 @@ fn later_and_recovery_owners(home: &Path, id: u64) -> BTreeSet<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_forms_of_a_log_line_name_their_commands() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/saqta-tests")
+            .join(format!("dependencies-{}-{}", sys::pid(), journal::now()));
+        let (home, backup) = (dir.join("home"), dir.join("home/q/main/undo-2-1"));
+        fs::create_dir_all(&backup).unwrap();
+        let handle = |id: u64| journal::display(&home.join(format!("q/main/undo-{id}-1/inode-3")));
+        fs::write(
+            backup.join("state.log"),
+            format!(
+                "+{{\"origins\":{{\"put\":{{\"{}\":[]}}}}}}\n{{\"data_handles\":{{\"{}\":0}}}}\n+{{\"cut",
+                handle(7),
+                handle(8)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            named_commands(&home, &backup).unwrap(),
+            BTreeSet::from([7, 8])
+        );
+        fs::write(backup.join("state.log"), "-{}\n").unwrap();
+        assert!(named_commands(&home, &backup).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn store_paths_name_their_commands() {

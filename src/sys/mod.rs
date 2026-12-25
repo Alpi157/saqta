@@ -1,6 +1,7 @@
 //! All unsafe operations live here. Forked paths use only stack storage and syscalls.
 mod files;
 mod memory;
+mod sync;
 pub use files::*;
 use libc::{c_int, pid_t};
 pub use memory::*;
@@ -8,6 +9,7 @@ use std::{
     ffi::{CStr, CString},
     io, ptr,
 };
+pub use sync::*;
 
 #[repr(C)]
 #[derive(Default)]

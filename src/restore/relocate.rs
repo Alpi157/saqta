@@ -9,6 +9,7 @@
 use super::*;
 
 /// One move an undo made: the object `object` went from `from` back to `to`.
+#[derive(Clone)]
 struct Relocation {
     from: PathBuf,
     to: PathBuf,
@@ -18,6 +19,13 @@ struct Relocation {
 
 /// The moves of one undo action, made at once (both halves of an exchange).
 type Step = Vec<Relocation>;
+
+/// The moves of earlier undos, in the order they were made.
+struct Moves {
+    steps: Vec<Step>,
+    /// The steps with a valid move from this name.
+    from: HashMap<PathBuf, BTreeSet<usize>>,
+}
 
 /// For each of `r`'s names that an earlier undo moved, the name it has now.
 pub(super) fn places(
@@ -30,12 +38,21 @@ pub(super) fn places(
     let Some(end_ns) = r.end_ns else {
         return BTreeMap::new();
     };
-    let mut steps = earlier_undo_steps(home, &r.meta, end_ns);
-    if steps.is_empty() {
+    let mut moves = Moves::new(earlier_undo_steps(home, &r.meta, end_ns));
+    if moves.steps.is_empty() {
         return BTreeMap::new();
     }
-    keep_checked(&mut steps, root, posts);
     let current = |p: &Path| current_secure(root, p).ok();
+    // A move counts when its object is where the later moves put it now: the
+    // object the earlier command recorded, or the one this command left at
+    // the move's source (--force moves whatever is there).
+    moves.keep_checked(&|relocation, now| {
+        let left = posts.get(&journal::display(&relocation.from));
+        current(now).flatten().is_some_and(|s| {
+            s.same_inode(&relocation.object)
+                || matches!(left, Some(Some(left)) if left.same_inode(&s))
+        })
+    });
     let mut places = BTreeMap::new();
     for name in r
         .effects
@@ -46,7 +63,7 @@ pub(super) fn places(
         let Ok(p) = journal::path(name) else {
             continue;
         };
-        let moved = follow(&steps, 0, &p);
+        let (moved, _) = moves.follow(0, &p);
         // What the command left at an unknown name can't be checked there.
         if moved == p || places.contains_key(name) || unknown.contains(name) {
             continue;
@@ -124,6 +141,8 @@ fn earlier_undo_steps(home: &Path, meta: &journal::Meta, end_ns: u64) -> Vec<Ste
         })
         .collect();
     undone.sort_unstable();
+    let mut removed = None;
+    let first = undone.iter().map(|(_, id)| id + 1).min().unwrap_or(meta.id);
     let mut steps = Vec::new();
     for (_, id) in undone {
         let Ok(earlier) = journal::load(home, id) else {
@@ -148,7 +167,9 @@ fn earlier_undo_steps(home: &Path, meta: &journal::Meta, end_ns: u64) -> Vec<Ste
             let mut step = Vec::new();
             let mut back = |from: &PathBuf, to: &PathBuf, object: &Option<State>| {
                 if let Some(object) = object
-                    && !moved_between(home, from, id, meta.id)
+                    && !removed
+                        .get_or_insert_with(|| removed_between(home, first..meta.id))
+                        .any(from, id + 1..meta.id)
                 {
                     step.push(Relocation {
                         from: from.clone(),
@@ -168,67 +189,192 @@ fn earlier_undo_steps(home: &Path, meta: &journal::Meta, end_ns: u64) -> Vec<Ste
     steps
 }
 
-/// Whether a command between `after` and `before` renamed, exchanged or
-/// removed `p` or a folder above it: then the name may not mean the object
-/// the earlier undo moved.
-fn moved_between(home: &Path, p: &Path, after: u64, before: u64) -> bool {
-    (after + 1..before).any(|id| {
-        journal::read_effects(&home.join("cmd").join(id.to_string())).is_ok_and(|effects| {
-            effects.iter().any(|e| {
-                matches!(e.op.as_str(), "rename" | "exchange" | "delete" | "rmdir")
-                    && [&e.path, &e.path2].into_iter().any(|name| {
-                        !name.is_empty()
-                            && journal::path(name).is_ok_and(|named| p.starts_with(named))
-                    })
-            })
-        })
-    })
+/// What the commands with these numbers took away. When one of them took the
+/// name of a move, or a folder above it, the name may not mean the object
+/// that the earlier undo moved.
+fn removed_between(home: &Path, ids: std::ops::Range<u64>) -> Removed {
+    let mut removed = Removed::default();
+    let Ok(entries) = fs::read_dir(home.join("cmd")) else {
+        return removed;
+    };
+    for id in entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok())
+        .filter(|id| ids.contains(id))
+    {
+        if let Ok(effects) = journal::read_effects(&home.join("cmd").join(id.to_string())) {
+            removed.add(id, &effects);
+        }
+    }
+    removed
 }
 
-/// Keep only the moves whose object is where the later moves put it now:
-/// the object the earlier command recorded, or the one this command left at
-/// the move's source (--force moves whatever is there). Dropping one move
-/// changes where earlier ones end, so repeat until stable.
-fn keep_checked(steps: &mut [Step], root: i32, posts: &BTreeMap<String, Option<State>>) {
-    loop {
-        let mut dropped = false;
-        for k in 0..steps.len() {
-            for i in 0..steps[k].len() {
-                if !steps[k][i].valid {
-                    continue;
-                }
-                let now = follow(steps, k + 1, &steps[k][i].to);
-                let left = posts
-                    .get(&journal::display(&steps[k][i].from))
-                    .cloned()
-                    .flatten();
-                let there = current_secure(root, &now).ok().flatten().is_some_and(|s| {
-                    s.same_inode(&steps[k][i].object)
-                        || left.is_some_and(|left| left.same_inode(&s))
-                });
-                if !there {
-                    steps[k][i].valid = false;
-                    dropped = true;
-                }
+impl Moves {
+    fn new(steps: Vec<Step>) -> Self {
+        let mut from: HashMap<PathBuf, BTreeSet<usize>> = HashMap::new();
+        for (k, step) in steps.iter().enumerate() {
+            for relocation in step.iter().filter(|relocation| relocation.valid) {
+                from.entry(relocation.from.clone()).or_default().insert(k);
             }
         }
-        if !dropped {
-            return;
+        Self { steps, from }
+    }
+
+    /// `p`'s name after the valid moves from step `start` on, and the steps
+    /// that moved it.
+    fn follow(&self, mut start: usize, p: &Path) -> (PathBuf, Vec<usize>) {
+        let mut p = p.to_path_buf();
+        let mut through = Vec::new();
+        // Only a move of the name itself or of a folder above it counts.
+        while let Some(k) = p
+            .ancestors()
+            .filter_map(|name| self.from.get(name)?.range(start..).next().copied())
+            .min()
+        {
+            if let Some((relocation, tail)) = self.steps[k]
+                .iter()
+                .filter(|relocation| relocation.valid)
+                .find_map(|relocation| Some((relocation, p.strip_prefix(&relocation.from).ok()?)))
+            {
+                p = under(&relocation.to, tail);
+            }
+            through.push(k);
+            start = k + 1;
+        }
+        (p, through)
+    }
+
+    /// Keep only the moves whose object is `there`, at the name that the
+    /// later moves give it. Dropping one move changes where earlier ones
+    /// end, so check those again until no more are dropped.
+    fn keep_checked(&mut self, there: &dyn Fn(&Relocation, &Path) -> bool) {
+        // The moves whose object goes on through a step.
+        let mut through: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        let mut round: BTreeSet<(usize, usize)> = self
+            .steps
+            .iter()
+            .enumerate()
+            .flat_map(|(k, step)| (0..step.len()).map(move |i| (k, i)))
+            .collect();
+        while !round.is_empty() {
+            let mut next = BTreeSet::new();
+            for (k, i) in round {
+                if !self.steps[k][i].valid {
+                    continue;
+                }
+                let (now, steps) = self.follow(k + 1, &self.steps[k][i].to);
+                for step in steps {
+                    through.entry(step).or_default().push((k, i));
+                }
+                if !there(&self.steps[k][i], &now) {
+                    self.drop_move(k, i);
+                    next.extend(through.remove(&k).unwrap_or_default());
+                }
+            }
+            round = next;
+        }
+    }
+
+    fn drop_move(&mut self, k: usize, i: usize) {
+        self.steps[k][i].valid = false;
+        if let Some(steps) = self.from.get_mut(&self.steps[k][i].from) {
+            steps.remove(&k);
         }
     }
 }
 
-/// `p`'s name after the checked moves of `steps[from..]`.
-fn follow(steps: &[Step], from: usize, p: &Path) -> PathBuf {
-    let mut p = p.to_path_buf();
-    for step in &steps[from..] {
-        if let Some((relocation, tail)) = step
-            .iter()
-            .filter(|relocation| relocation.valid)
-            .find_map(|relocation| Some((relocation, p.strip_prefix(&relocation.from).ok()?)))
-        {
-            p = under(&relocation.to, tail);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The plain definition: go through every step.
+    fn plain_follow(steps: &[Step], from: usize, p: &Path) -> PathBuf {
+        let mut p = p.to_path_buf();
+        for step in &steps[from..] {
+            if let Some((relocation, tail)) = step
+                .iter()
+                .filter(|relocation| relocation.valid)
+                .find_map(|relocation| Some((relocation, p.strip_prefix(&relocation.from).ok()?)))
+            {
+                p = under(&relocation.to, tail);
+            }
+        }
+        p
+    }
+
+    /// The plain definition: check every move again after each round that
+    /// dropped one.
+    fn plain_keep(steps: &mut [Step], there: &dyn Fn(&Relocation, &Path) -> bool) {
+        loop {
+            let mut dropped = false;
+            for k in 0..steps.len() {
+                for i in 0..steps[k].len() {
+                    if !steps[k][i].valid {
+                        continue;
+                    }
+                    let now = plain_follow(steps, k + 1, &steps[k][i].to);
+                    if !there(&steps[k][i], &now) {
+                        steps[k][i].valid = false;
+                        dropped = true;
+                    }
+                }
+            }
+            if !dropped {
+                return;
+            }
         }
     }
-    p
+
+    fn valid(steps: &[Step]) -> Vec<Vec<bool>> {
+        let of_step = |step: &Step| step.iter().map(|relocation| relocation.valid).collect();
+        steps.iter().map(of_step).collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn a_name_is_followed_like_through_every_move(
+            moves in proptest::collection::vec(
+                (names::tests::name(), names::tests::name(), any::<bool>(), 0..4u64),
+                0..16,
+            ),
+            objects in proptest::collection::hash_map(names::tests::name(), 0..4u64, 0..12),
+            path in names::tests::name(),
+        ) {
+            let steps: Vec<Step> = moves
+                .iter()
+                .filter(|(a, b, ..)| a != b)
+                .map(|(a, b, exchange, object)| {
+                    let (a, b) = (journal::path(a).unwrap(), journal::path(b).unwrap());
+                    let relocation = |from: &PathBuf, to: &PathBuf| Relocation {
+                        from: from.clone(),
+                        to: to.clone(),
+                        object: names::tests::state(*object),
+                        valid: true,
+                    };
+                    let mut step = vec![relocation(&b, &a)];
+                    if *exchange {
+                        step.push(relocation(&a, &b));
+                    }
+                    step
+                })
+                .collect();
+            // Most names have the object, so that some moves stay.
+            let there = |relocation: &Relocation, now: &Path| {
+                let object = objects.get(&journal::display(now));
+                object.is_none_or(|object| *object == relocation.object.ino)
+            };
+            let mut plain = steps.clone();
+            plain_keep(&mut plain, &there);
+            let mut moves = Moves::new(steps);
+            moves.keep_checked(&there);
+            prop_assert_eq!(valid(&moves.steps), valid(&plain));
+            let path = journal::path(&path).unwrap();
+            for from in 0..=plain.len() {
+                prop_assert_eq!(moves.follow(from, &path).0, plain_follow(&plain, from, &path));
+            }
+        }
+    }
 }

@@ -12,7 +12,7 @@ Changed `.git/index` and `.git/worktrees/*/index` never block undo. Restore the 
 
 Other conflicts refuse before restoration, listing ten paths and the remainder. Offer --force, retaining newer entries before replacement. Dry-run explains conflicts and retention. Name exclusive undo folders from command id/start time. Force cannot bypass safety checks. M2 journals stay compatible.
 
-Reverse effects newest first. Rename pre-images back; copy when reused or across filesystems. Sync the recovery map before displacing entries. Refuse nonempty directory and special-file copies across filesystems. Retain conflicting move inputs before making working copies. Record reverse moves. Keep an in-progress marker until completion; partial failure requires manual review.
+Reverse effects newest first. Rename pre-images back; copy when reused or across filesystems. Sync the recovery map (0071) before displacing entries. Refuse nonempty directory and special-file copies across filesystems. Retain conflicting move inputs before making working copies. Record reverse moves. Keep an in-progress marker until completion; partial failure requires manual review.
 
 Undo ignores SIGPIPE. Output errors disable further printing without stopping restoration. Future file-changing commands, including release and gc, follow this rule. Read-only commands use default SIGPIPE. Default summaries show category counts, elapsed time, ten example paths at most, every unprotected item and recovery locations. --verbose lists effects. Dry-run uses the same format.
 
