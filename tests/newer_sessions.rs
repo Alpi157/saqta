@@ -587,3 +587,46 @@ proptest! {
         }
     }
 }
+
+// ----------------------------------------- sessions that seeds found
+
+fn agent(ops: &[(u8, u8, u8, u8)]) -> Step {
+    let op = |&(kind, a, b, n)| Op { kind, a, b, n };
+    Step::Agent(ops.iter().map(op).collect())
+}
+
+fn newest(force: bool) -> Undo {
+    Undo {
+        pick: None,
+        force,
+        kill: None,
+    }
+}
+
+/// Seed 20261225162502: the last undo emptied a file that an earlier one had
+/// brought back, and did not name it.
+#[test]
+fn another_name_of_a_file_holds_an_older_version() {
+    let person = Op {
+        kind: 5,
+        a: 24,
+        b: 0,
+        n: 0,
+    };
+    let steps = [
+        Step::Person(person),
+        agent(&[(8, 135, 3, 0), (13, 71, 0, 0)]),
+        agent(&[(13, 55, 0, 0)]),
+        agent(&[(6, 94, 0, 32)]),
+        agent(&[(0, 0, 0, 0)]),
+    ];
+    let second = Undo {
+        pick: Some(2),
+        ..newest(true)
+    };
+    check(
+        &steps,
+        &[newest(false), second, newest(true), newest(false)],
+        false,
+    );
+}

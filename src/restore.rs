@@ -18,6 +18,7 @@ pub(crate) mod stands;
 mod steps;
 mod units;
 mod unreached;
+mod versions;
 use crate::{
     journal::{self, Effect, State},
     output::Progress,
@@ -47,6 +48,7 @@ use std::{
     rc::Rc,
     time::Instant,
 };
+pub use versions::Versions;
 
 fn cstr(p: &OsStr) -> io::Result<CString> {
     CString::new(p.as_bytes()).map_err(io::Error::other)
@@ -175,6 +177,8 @@ struct Undo {
     backup_path: PathBuf,
     qpath: PathBuf,
     aliases: Aliases,
+    /// The versions that the command had in each file.
+    had: Versions,
     /// Where the files are that these names and the origins hold. Built when
     /// a modify or size effect first asks.
     known: Option<Known>,
@@ -477,8 +481,12 @@ impl Undo {
             .collect();
         found.into_iter().map(|(_, name)| name).collect()
     }
+    /// `p` and the other names of its file, which had the state `before`. A
+    /// name with a version that the command never had stays as it is, unless
+    /// it is one file with what is at `p`: then it changes with it.
     fn alias_paths(&mut self, p: &Path, before: &State) -> io::Result<BTreeSet<PathBuf>> {
         let mut aliases = BTreeSet::from([p.to_owned()]);
+        let here = self.regular_file(p);
         for name in self.candidates(names::inode(before)) {
             let candidate = journal::path(&name)?;
             if let Ok(Some(current)) = self.state(&candidate) {
@@ -514,7 +522,9 @@ impl Undo {
                         "paths changed: cannot verify alias {name}; kept both versions"
                     )));
                 }
-                if current.same_inode(before) || restored {
+                if (current.same_inode(before) || restored)
+                    && self.may_repair(here, before, &current)
+                {
                     aliases.insert(candidate);
                 }
             }
@@ -522,14 +532,17 @@ impl Undo {
         for (path, retained) in self.recovery.data_handles.of(names::inode(before)) {
             if retained.same_inode(before)
                 && data_handle_path(&self.home, path)
-                && self
-                    .state(path)?
-                    .is_some_and(|current| current.same_inode(retained))
+                && self.state(path)?.is_some_and(|current| {
+                    current.same_inode(retained) && self.may_repair(here, before, &current)
+                })
             {
                 aliases.insert(path.clone());
             }
         }
         Ok(aliases)
+    }
+    fn may_repair(&self, here: Option<Inode>, before: &State, current: &State) -> bool {
+        here == Some(names::inode(current)) || self.had.has(before, current)
     }
     fn remember_origins(&mut self, e: &Effect) -> io::Result<()> {
         if matches!(e.op.as_str(), "create" | "rename" | "exchange") {
@@ -1755,10 +1768,18 @@ fn undo(
         unknown,
         late,
     } = journal::post_states(&folder)?;
+    let mut had = Versions::new(&r.effects);
+    let last = newer::last_ns(&r);
+    // What was only read after a kill can be a person's version.
+    had.add(posts.iter().filter_map(|(name, state)| {
+        let state = state.as_ref()?;
+        (!late.contains(name) || !newer::changed_after(state, last)).then_some(state)
+    }));
     let ended = {
         let is_held = crate::hold::directory(&home, id).join("ready").exists();
         let last = is_held.then(|| newer::last_names(&r));
         let restored = crate::hold::exclude_restored(&home, &mut r, &mut posts)?;
+        had.add(restored.values().flatten());
         if let Some(last) = last {
             newer::after_hold(&r, &last, &restored, &mut posts);
         }
@@ -1803,6 +1824,7 @@ fn undo(
             seal: None,
             folders,
             ended,
+            had,
         },
     );
     *refusable &= !began;
@@ -1829,6 +1851,9 @@ pub struct Apply<'a> {
     pub folders: Folders,
     /// What a plain undo has to know about the end of the command.
     pub ended: newer::Ended,
+    /// The versions that the command had in each file, whatever part of it
+    /// is undone here.
+    pub had: Versions,
 }
 
 pub fn apply(r: journal::Record, options: Apply<'_>) -> Result<i32> {
@@ -1873,6 +1898,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         seal,
         folders,
         ended,
+        had,
     } = options;
     let id = r.meta.id;
     let started = Instant::now();
@@ -2366,6 +2392,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         qpath,
         alias_keys,
         aliases: Aliases::new(&r.effects),
+        had,
         known: None,
         folders,
         checked: None,

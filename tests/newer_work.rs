@@ -1190,6 +1190,32 @@ fn p13_a_final_name_whose_state_is_unknown() {
     }
 }
 
+// --------------------------------------- found by the random sessions
+
+/// An older version stands at another name of the file: undo 1 brought it
+/// back there, and command 2 never had it.
+#[test]
+fn n1_another_name_of_a_file_holds_an_older_version() {
+    for undo in [&["undo", "2"][..], &["undo", "2", "--force"]] {
+        let t = Project::new("n1");
+        t.seed(&[
+            ("a/f", "in a/f\n"),
+            ("a/.env", "A\n"),
+            ("b/f", "in b/f\n"),
+            ("b/s/f", "in b/s/f\n"),
+        ]);
+        let empty = "python3 -I -S -c 'import os; os.truncate(\"b/s/u/f\", 0)'";
+        t.agent(&format!("mv -T a b/s/u; {empty}"));
+        t.agent(empty);
+        t.held("rm -rf b/s; mkdir b/s; echo t2 > b/s/f");
+        t.ok(&["undo", "1", "--force"]);
+        assert_eq!(t.read("a/f"), "in a/f\n");
+        t.ok(&["undo", "3", "--force"]);
+        let o = t.ok(undo);
+        assert_eq!(t.read("a/f"), "in a/f\n", "{}", text(&o));
+    }
+}
+
 // ------------------------------------------------ the record of folders
 
 const FOLDERS: &str = "undo-folders.log";

@@ -1195,10 +1195,12 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
     let dir = directory(home, id);
     // While all effects are there.
     let again = folders::made_again(&record);
+    let mut had = restore::Versions::new(&record.effects);
     let mut plan: Hold = match read(&dir.join("plan")) {
         Ok(plan) => plan,
         Err(e) => return (Err(e), false),
     };
+    had.add(plan.posts.values().flatten());
     record.effects.retain(|e| plan.effects.contains(&e.seq));
     let folders = plan.permissions();
     let (result, began) = restore::apply_tracked(
@@ -1218,6 +1220,7 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             seal: Some(&dir.join("restored-posts")),
             folders: folders.clone(),
             ended: restore::newer::Ended::default(),
+            had,
         },
     );
     let result = result.and_then(|_| {
@@ -1401,6 +1404,9 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
         j.meta.id
     };
     let j = Journal::reopen(home.to_owned(), release_id)?;
+    let mut had = restore::Versions::new(&record.effects);
+    had.add(restore::Versions::states(&plan.agent));
+    had.add(plan.posts.values().chain(restored.values()).flatten());
     record.effects = plan.agent;
     record.outcomes.clear();
     restore::apply(
@@ -1420,6 +1426,7 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
             seal: Some(&release.join("released-posts")),
             folders,
             ended: restore::newer::Ended::default(),
+            had,
         },
     )?;
     let posts: Posts = read(&release.join("released-posts"))?;
