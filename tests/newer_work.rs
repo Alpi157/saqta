@@ -1216,6 +1216,134 @@ fn n1_another_name_of_a_file_holds_an_older_version() {
     }
 }
 
+const COPIED_AND_REMOVED: &str = "cp -rT a u; mv -T a u/u; rm -rf u";
+
+/// A project where the hold of a command took back its new folder `u`.
+fn taken_away(name: &str, rest: &str) -> (Project, BTreeMap<Vec<u8>, u64>) {
+    let t = Project::new(name);
+    t.seed(&[("a/f", "in a/f\n"), ("a/.env", "A\n")]);
+    let before = tree_hash(&t.p);
+    t.held(&format!("{COPIED_AND_REMOVED}{rest}"));
+    assert_tree(&before, &t.p);
+    (t, before)
+}
+
+#[test]
+fn n2a_files_made_in_a_folder_that_a_hold_took_away() {
+    let (t, before) = taken_away("n2a", "");
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+#[test]
+fn n2b_a_file_in_a_folder_that_the_command_made_again() {
+    let (t, before) = taken_away("n2b", "; mkdir u; echo t1 > u/f");
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+/// Commands that a hold took a folder `u` away from, and that moved something
+/// out of it or into it, or changed a file through a name in it.
+const ACROSS: [&str; 9] = [
+    "cp -rT a u; mv -T a u/u; mv u/f z; rm -rf u",
+    "cp -rT a u; mv -T a u/u; rm -rf u; mkdir u; echo t1 > u/f; mv u/f z",
+    "cp -rT a u; mv -T a u/u; rm -rf u; mkdir u; cp free u/n; mv u/n free",
+    "cp -rT a u; mv -T a u/u; mkdir u/k; echo 1 > u/k/n; mv u/k k; echo 2 > k/m; rm -rf u",
+    "cp -rT a u; mv -T a u/u; mv d u/d; mv u/d d2; rm -rf u",
+    "mkdir u; mv g u/g; mv a u/a; rm -rf u",
+    "mkdir u; mv d u/d; mv a u/a; rm -rf u",
+    "mkdir -p u/v; ln g u/v/g; echo more >> u/v/g; mv a u/a; rm -rf u",
+    "rm -rf a; mkdir a; echo 1 > a/n; mv a/n z; rm -rf a",
+];
+
+fn moved_across(name: &str, script: &str) -> (Project, BTreeMap<Vec<u8>, u64>) {
+    let t = Project::new(name);
+    t.seed(&[
+        ("a/f", "in a/f\n"),
+        ("a/.env", "A\n"),
+        ("d/one", "d1\n"),
+        ("g", "g\n"),
+        ("free", "free\n"),
+    ]);
+    // In a commit: the hold doesn't put them back.
+    t.person(
+        "git add d g && git -c user.name=n -c user.email=n@example.org \
+         -c commit.gpgsign=false commit -qm one",
+    );
+    let before = tree_hash(&t.p);
+    t.held(script);
+    (t, before)
+}
+
+#[test]
+fn n2_things_that_moved_across_the_border_of_the_folder() {
+    for script in ACROSS {
+        let (t, before) = moved_across("n2-across", script);
+        t.undo([1]);
+        assert_tree(&before, &t.p);
+    }
+}
+
+/// Point 12: also when the undo is killed at any step.
+#[test]
+fn n2_a_killed_undo_across_the_border_of_the_folder() {
+    for script in [ACROSS[0], ACROSS[1], ACROSS[5]] {
+        for steps in 1.. {
+            let (t, before) = moved_across("n2-killed", script);
+            let steps = steps.to_string();
+            let killed = t.killed(1, ("SAQTA_TEST_ABORT_AFTER", &steps));
+            if killed {
+                t.ok(&["undo", "1", "--resume"]);
+            }
+            assert_tree(&before, &t.p);
+            if !killed {
+                break;
+            }
+        }
+    }
+}
+
+/// The hold was released: undo of the release and of the command, in both
+/// orders.
+#[test]
+fn n2_a_release_in_between() {
+    for script in [ACROSS[0], ACROSS[1], ACROSS[2], ACROSS[5]] {
+        for order in [[2, 1], [1, 2]] {
+            let (t, before) = moved_across("n2-release", script);
+            t.ok(&["release", "1"]);
+            t.undo(order);
+            assert_tree(&before, &t.p);
+        }
+    }
+}
+
+/// A file from before the command that went away with the folder is no work
+/// of the command: a plain undo says that it is missing.
+#[test]
+fn n2_a_file_from_before_that_went_with_the_folder() {
+    let (t, _) = moved_across(
+        "n2-before",
+        "cp -rT a u; mv -T a u/u; rm -rf u; mkdir u; mv g u/g",
+    );
+    t.refuses(1, &["u/g"]);
+}
+
+/// A person's new file at the name of one that went with the folder.
+#[test]
+fn n2_a_persons_file_where_a_hold_took_a_folder_away() {
+    for rest in ["", "; mkdir u; echo t1 > u/f"] {
+        for name in ["u/f", "u/.env", "u/mine"] {
+            for undo in [&["undo", "1"][..], &["undo", "1", "--force"]] {
+                let (t, _) = taken_away("n2-person", rest);
+                t.person(&format!("mkdir u; echo mine > {name}"));
+                let mine = tree_hash(&t.p);
+                let o = t.saqta(undo);
+                assert_eq!(mine, tree_hash(&t.p), "{rest} {undo:?}: {}", text(&o));
+            }
+        }
+    }
+}
+
 // ------------------------------------------------ the record of folders
 
 const FOLDERS: &str = "undo-folders.log";

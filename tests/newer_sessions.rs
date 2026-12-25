@@ -630,3 +630,15 @@ fn another_name_of_a_file_holds_an_older_version() {
         false,
     );
 }
+
+/// Seed 301: a hold took a folder away with what the command had made in it.
+#[test]
+fn a_hold_takes_a_new_folder_away() {
+    for last in [(5, 72, 0, 0), (6, 72, 0, 0)] {
+        let steps = [
+            agent(&[(5, 136, 0, 0)]),
+            agent(&[(10, 0, 56, 0), (8, 6, 65, 0), last]),
+        ];
+        check(&steps, &[newest(false)], true);
+    }
+}

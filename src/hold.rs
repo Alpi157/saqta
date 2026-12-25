@@ -1,6 +1,7 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
 mod folders;
 mod leave;
+mod taken;
 mod undid;
 use crate::{
     classify::{self, Decision, Skip},
@@ -32,6 +33,7 @@ use std::{
 
 use folders::Folder;
 pub use folders::{closed_folders, permissions_not_put_back};
+pub use taken::Started;
 pub use undid::undid;
 
 type Posts = BTreeMap<String, Option<State>>;
@@ -185,12 +187,33 @@ pub fn restored(home: &Path, id: u64) -> Result<Option<(BTreeSet<u64>, Posts)>> 
     Ok(Some((plan.effects, posts)))
 }
 
+/// Whether the hold's files are where the command had them: it was released,
+/// and nobody has undone that.
+fn stays_released(home: &Path, id: u64) -> Result<bool> {
+    let release: Option<u64> = journal::read_json_optional(&directory(home, id).join("released"))?;
+    Ok(release.is_some_and(|id| {
+        let release = home.join("cmd").join(id.to_string());
+        !release.join("undone").exists()
+    }))
+}
+
 /// Leave out what the command's hold took back. Returns what the hold left at
-/// its names.
-pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> Result<Posts> {
+/// its names. `started` tells about an undo under way.
+pub fn exclude_restored(
+    home: &Path,
+    record: &mut Record,
+    posts: &mut Posts,
+    started: impl FnOnce() -> Result<Started>,
+) -> Result<Posts> {
     let folder = directory(home, record.meta.id);
     if folder.join("ready").exists() {
         let plan: Hold = read(&folder.join("plan"))?;
+        let restored: Posts = read(&folder.join("restored-posts"))?;
+        let released = stays_released(home, record.meta.id)?;
+        let mut changes = taken::find(record, &plan.effects, &plan.posts, &restored, released)?;
+        if changes.any() && started()?.by_older(record, &changes) {
+            changes = taken::Changes::default();
+        }
         // A folder that the command made again holds what the hold put into
         // it: nothing takes it away any more (decision 0069).
         let mut left_alone = plan.effects;
@@ -203,8 +226,13 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
                 left_alone.extend(folder.effects);
             }
         }
+        left_alone.retain(|seq| !changes.again.contains(seq));
+        left_alone.extend(changes.gone);
         record.effects.retain(|e| !left_alone.contains(&e.seq));
-        let restored: Posts = read(&folder.join("restored-posts"))?;
+        record.effects.extend(changes.removed);
+        for name in changes.emptied {
+            posts.insert(name, None);
+        }
         // A folder that the command removed and that was there again when
         // the hold put files back into it (decision 0066): it stands, so
         // nothing is left to undo for it.

@@ -1778,7 +1778,17 @@ fn undo(
     let ended = {
         let is_held = crate::hold::directory(&home, id).join("ready").exists();
         let last = is_held.then(|| newer::last_names(&r));
-        let restored = crate::hold::exclude_restored(&home, &mut r, &mut posts)?;
+        let started = || -> Result<crate::hold::Started> {
+            if !backup_path.join("state.json").exists() {
+                return Ok(crate::hold::Started::default());
+            }
+            let recovery = checkpoints::load(&backup_path)?;
+            Ok(crate::hold::Started {
+                conflicts: recovery.conflicts.iter().cloned().collect(),
+                orphans: recovery.orphans,
+            })
+        };
+        let restored = crate::hold::exclude_restored(&home, &mut r, &mut posts, started)?;
         had.add(restored.values().flatten());
         if let Some(last) = last {
             newer::after_hold(&r, &last, &restored, &mut posts);
