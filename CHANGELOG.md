@@ -22,6 +22,14 @@ alpha releases may change behavior between versions.
 - After you upgrade, a plain undo can refuse where an older version had put a
   folder back: nothing says that it is the same folder. Look at the paths it
   names, then use `--force`.
+- `saqta undo` no longer changes a file that it doesn't name. After an earlier
+  undo had put an old version back at another name of a file, a later undo
+  could write its own version there too, and say nothing. The replaced version
+  was in undo's recovery folder.
+- When an automatic restore took a new folder of the command away, plain
+  `saqta undo` refused over the files that the command had made in it. Now it
+  works, also for restores from earlier versions. A file of yours at such a
+  name stays where it is.
 - `saqta undo --force` no longer loses track of a file's first version because
   another command tried a rename that failed, or did one that a hold took back.
 - `saqta release` asks again when you changed a file that the command had written
