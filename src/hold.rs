@@ -1,6 +1,7 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
 mod folders;
 mod leave;
+mod taken;
 mod undid;
 use crate::{
     classify::{self, Decision, Skip},
@@ -32,6 +33,7 @@ use std::{
 
 use folders::Folder;
 pub use folders::{closed_folders, permissions_not_put_back};
+pub use taken::Started;
 pub use undid::undid;
 
 type Posts = BTreeMap<String, Option<State>>;
@@ -185,10 +187,33 @@ pub fn restored(home: &Path, id: u64) -> Result<Option<(BTreeSet<u64>, Posts)>> 
     Ok(Some((plan.effects, posts)))
 }
 
-pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> Result<()> {
+/// Whether the hold's files are where the command had them: it was released,
+/// and nobody has undone that.
+fn stays_released(home: &Path, id: u64) -> Result<bool> {
+    let release: Option<u64> = journal::read_json_optional(&directory(home, id).join("released"))?;
+    Ok(release.is_some_and(|id| {
+        let release = home.join("cmd").join(id.to_string());
+        !release.join("undone").exists()
+    }))
+}
+
+/// Leave out what the command's hold took back. Returns what the hold left at
+/// its names. `started` tells about an undo under way.
+pub fn exclude_restored(
+    home: &Path,
+    record: &mut Record,
+    posts: &mut Posts,
+    started: impl FnOnce() -> Result<Started>,
+) -> Result<Posts> {
     let folder = directory(home, record.meta.id);
     if folder.join("ready").exists() {
         let plan: Hold = read(&folder.join("plan"))?;
+        let restored: Posts = read(&folder.join("restored-posts"))?;
+        let released = stays_released(home, record.meta.id)?;
+        let mut changes = taken::find(record, &plan.effects, &plan.posts, &restored, released)?;
+        if changes.any() && started()?.by_older(record, &changes) {
+            changes = taken::Changes::default();
+        }
         // A folder that the command made again holds what the hold put into
         // it: nothing takes it away any more (decision 0069).
         let mut left_alone = plan.effects;
@@ -201,8 +226,13 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
                 left_alone.extend(folder.effects);
             }
         }
+        left_alone.retain(|seq| !changes.again.contains(seq));
+        left_alone.extend(changes.gone);
         record.effects.retain(|e| !left_alone.contains(&e.seq));
-        let restored: Posts = read(&folder.join("restored-posts"))?;
+        record.effects.extend(changes.removed);
+        for name in changes.emptied {
+            posts.insert(name, None);
+        }
         // A folder that the command removed and that was there again when
         // the hold put files back into it (decision 0066): it stands, so
         // nothing is left to undo for it.
@@ -225,8 +255,9 @@ pub fn exclude_restored(home: &Path, record: &mut Record, posts: &mut Posts) -> 
                 posts.insert(recorded.clone(), state.clone());
             }
         }
+        return Ok(restored);
     }
-    Ok(())
+    Ok(Posts::new())
 }
 
 /// An automatic restore that could not finish: status lists it while it
@@ -1190,10 +1221,14 @@ pub fn resume(home: &Path, record: Record, force: bool) -> Result<()> {
 fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, bool) {
     let id = record.meta.id;
     let dir = directory(home, id);
+    // While all effects are there.
+    let again = folders::made_again(&record);
+    let mut had = restore::Versions::new(&record.effects);
     let mut plan: Hold = match read(&dir.join("plan")) {
         Ok(plan) => plan,
         Err(e) => return (Err(e), false),
     };
+    had.add(plan.posts.values().flatten());
     record.effects.retain(|e| plan.effects.contains(&e.seq));
     let folders = plan.permissions();
     let (result, began) = restore::apply_tracked(
@@ -1212,6 +1247,8 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             automatic: true,
             seal: Some(&dir.join("restored-posts")),
             folders: folders.clone(),
+            ended: restore::newer::Ended::default(),
+            had,
         },
     );
     let result = result.and_then(|_| {
@@ -1225,6 +1262,7 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             }
             journal::synced_json_write(&dir.join("plan"), &plan)?;
         }
+        plan.note_standing(home, id, &again);
         if plan.detached {
             notices::expect(home, id, Kind::Held);
         }
@@ -1324,17 +1362,23 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
         read(&release.join("id"))?
     } else {
         let sealed = restored.clone();
-        let now = |name: &str| restore::current_secure(root.as_raw_fd(), &journal::path(name)?);
+        // Behind a link that stands where a folder was, nothing is at a name.
+        let now = |name: &str| restore::current_unfollowed(root.as_raw_fd(), &journal::path(name)?);
         // Files that a running program changed since the restore, and that
         // are still the files the hold put back (decision 0066).
         let mut moved_on = BTreeMap::new();
         let effects = ByName::new(&record.effects);
+        let seen = leave::Seen::new(&record.effects);
         for (name, state) in &sealed {
             let current = now(name)?;
-            if current == *state {
+            // Release can't work behind such a link, also where the hold
+            // left nothing.
+            let behind_link = restore::behind_link(root.as_raw_fd(), &journal::path(name)?);
+            if current == *state && !behind_link {
                 continue;
             }
-            if !leave::moved_on(&effects, &plan.effects, &sealed, name, &now)? {
+            if behind_link || !leave::moved_on(&effects, &seen, &plan.effects, &sealed, name, &now)?
+            {
                 bail!(
                     "changed after automatic restore: {name}. Hold kept. To keep your files as they are and close the hold, run saqta dismiss {id}."
                 );
@@ -1388,6 +1432,9 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
         j.meta.id
     };
     let j = Journal::reopen(home.to_owned(), release_id)?;
+    let mut had = restore::Versions::new(&record.effects);
+    had.add(restore::Versions::states(&plan.agent));
+    had.add(plan.posts.values().chain(restored.values()).flatten());
     record.effects = plan.agent;
     record.outcomes.clear();
     restore::apply(
@@ -1406,6 +1453,8 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
             automatic: true,
             seal: Some(&release.join("released-posts")),
             folders,
+            ended: restore::newer::Ended::default(),
+            had,
         },
     )?;
     let posts: Posts = read(&release.join("released-posts"))?;

@@ -1,6 +1,7 @@
 //! S writes plain files. Only the CLI opens SQLite, which is a rebuildable index.
 mod reader;
 use crate::{
+    finals::Touched,
     liveness::{self, Life, Place},
     paths, sys,
 };
@@ -8,12 +9,12 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd},
         unix::{
             ffi::{OsStrExt, OsStringExt},
             fs::{DirBuilderExt, OpenOptionsExt},
@@ -207,6 +208,32 @@ pub fn capture_state(path: &Path) -> io::Result<Option<State>> {
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     capture_state_at(libc::AT_FDCWD, &name)
 }
+/// Open a folder without following a link. `root` is the root folder. A
+/// rename can make a path longer than the kernel takes at once, so a long one
+/// is opened in several steps.
+pub fn open_folder(root: i32, folder: &Path) -> io::Result<OwnedFd> {
+    const MOST: usize = libc::PATH_MAX as usize - 1;
+    let open = |from: i32, part: &Path| {
+        let part = std::ffi::CString::new(part.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        sys::open_restore_parent(from, &part)
+    };
+    let mut rest = folder.strip_prefix("/").map_err(io::Error::other)?;
+    if rest.as_os_str().is_empty() {
+        return open(root, Path::new("."));
+    }
+    let mut at: Option<OwnedFd> = None;
+    while !rest.as_os_str().is_empty() {
+        let part = rest
+            .ancestors()
+            .find(|part| part.as_os_str().len() <= MOST)
+            .filter(|part| !part.as_os_str().is_empty())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENAMETOOLONG))?;
+        let next = open(at.as_ref().map_or(root, AsRawFd::as_raw_fd), part)?;
+        rest = rest.strip_prefix(part).map_err(io::Error::other)?;
+        at = Some(next);
+    }
+    at.ok_or_else(|| io::Error::other("no folder to open"))
+}
 fn snapshot_state(root: i32, p: &Path) -> io::Result<Option<State>> {
     // Fault injection: a post-state Saqta can't read, as when the command
     // took away the permission to search a folder above the path.
@@ -219,16 +246,8 @@ fn snapshot_state(root: i32, p: &Path) -> io::Result<Option<State>> {
     }
     let parent = p
         .parent()
-        .ok_or_else(|| io::Error::other("missing snapshot parent"))?
-        .strip_prefix("/")
-        .map_err(io::Error::other)?;
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let parent = std::ffi::CString::new(parent.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let fd = match sys::open_restore_parent(root, &parent) {
+        .ok_or_else(|| io::Error::other("missing snapshot parent"))?;
+    let fd = match open_folder(root, parent) {
         Ok(fd) => fd,
         Err(e)
             if matches!(
@@ -449,6 +468,9 @@ impl Post {
 pub struct PostStates {
     pub known: BTreeMap<String, Option<State>>,
     pub unknown: BTreeMap<String, String>,
+    /// Paths whose state was only read when Saqta first looked at a command
+    /// that never ended. Someone else may have changed them before that.
+    pub late: BTreeSet<String>,
 }
 impl PostStates {
     fn insert(&mut self, post: Post) {
@@ -498,7 +520,8 @@ pub struct Journal {
     outcomes: File,
     positive_outcomes: Vec<u64>,
     effect_batch: String,
-    pub touched: HashSet<PathBuf>,
+    /// The names in the effects, and where these things are in the end.
+    touched: Touched,
     seq: u64,
     debug_fd: i32,
     notifications: Option<File>,
@@ -624,7 +647,7 @@ impl Journal {
             outcomes,
             positive_outcomes: Vec::new(),
             effect_batch: String::with_capacity(1024),
-            touched: HashSet::new(),
+            touched: Touched::default(),
             seq: 0,
             debug_fd,
         })
@@ -633,13 +656,12 @@ impl Journal {
         let folder = home.join("cmd").join(id.to_string());
         let meta = read_json(&folder.join("meta"))?;
         let effects = read_effects(&folder).map_err(io::Error::other)?;
-        let mut touched = HashSet::new();
+        let mut touched = Touched::default();
         for e in &effects {
-            for p in [&e.path, &e.path2] {
-                if !p.is_empty() {
-                    touched.insert(path(p)?);
-                }
-            }
+            touched.add(e)?;
+        }
+        for seq in failed_outcomes(&folder).unwrap_or_default() {
+            touched.failed(seq);
         }
         Ok(Self {
             pin_markers: read_json_optional(&folder.join("inode-pins.json"))?.unwrap_or_default(),
@@ -695,15 +717,7 @@ impl Journal {
     fn prepare_effect(&mut self, e: &mut Effect) -> io::Result<()> {
         self.seq += 1;
         e.seq = self.seq;
-        if e.note.lookup_failed {
-            return Ok(());
-        }
-        for p in [&e.path, &e.path2] {
-            if !p.is_empty() {
-                self.touched.insert(path(p)?);
-            }
-        }
-        Ok(())
+        self.touched.add(e)
     }
     pub fn append(&mut self, mut e: Effect) -> io::Result<u64> {
         self.prepare_effect(&mut e)?;
@@ -744,6 +758,7 @@ impl Journal {
             self.positive_outcomes.push(seq);
             return Ok(());
         }
+        self.touched.failed(seq);
         write_once(
             &self.outcomes,
             format!("{seq}\t{}\n", u8::from(applied)).as_bytes(),
@@ -768,9 +783,9 @@ impl Journal {
             .open(self.folder.join("post.log"))?;
         let mut file = BufWriter::with_capacity(256 * 1024, file);
         let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
-        for p in &self.touched {
+        for p in self.touched.names() {
             // One path Saqta can't read never costs the others.
-            serde_json::to_writer(&mut file, &Post::read(root.as_raw_fd(), p))
+            serde_json::to_writer(&mut file, &Post::read(root.as_raw_fd(), &p))
                 .map_err(io::Error::other)?;
             file.write_all(b"\n")?;
         }
@@ -1167,6 +1182,22 @@ fn recover_unacknowledged_tail(folder: &Path, meta: &Meta) -> Result<Vec<Effect>
     synced_json_write(&folder.join("tail-recovery.json"), &recovery)?;
     Ok(effects)
 }
+/// Effects whose system call failed. Unknown outcomes count as applied.
+pub fn failed_outcomes(folder: &Path) -> Option<BTreeSet<u64>> {
+    let text = match fs::read_to_string(folder.join("outcomes.log")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    let mut failed = BTreeSet::new();
+    for line in text.lines() {
+        let (seq, applied) = line.split_once('\t')?;
+        if applied == "0" {
+            failed.insert(seq.parse().ok()?);
+        }
+    }
+    Some(failed)
+}
 pub fn load(home: &Path, id: u64) -> Result<Record> {
     load_with(home, id, recover_unacknowledged_tail)
 }
@@ -1294,12 +1325,15 @@ pub fn post_states(folder: &Path) -> Result<PostStates> {
     let mut states = PostStates::default();
     if let Some(posts) = read_json_optional::<Vec<Post>>(&folder.join("recovered-post.json"))? {
         for p in posts {
+            states.late.insert(p.path.clone());
             states.insert(p);
         }
     }
     if let Ok(text) = fs::read_to_string(folder.join("post.log")) {
         for line in text.lines() {
-            states.insert(parse_json(&folder.join("post.log"), line.as_bytes())?);
+            let post: Post = parse_json(&folder.join("post.log"), line.as_bytes())?;
+            states.late.remove(&post.path);
+            states.insert(post);
         }
     }
     Ok(states)
@@ -1326,25 +1360,23 @@ fn recover_posts(folder: &Path, r: &Record) -> Result<()> {
     }
     let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
     let recorded = post_states(folder)?;
-    let mut missing = BTreeSet::new();
-    for e in &r.effects {
-        if e.op != "blocked" && !e.note.lookup_failed {
-            for p in [&e.path, &e.path2] {
-                if !p.is_empty()
-                    && !recorded.known.contains_key(p)
-                    && !recorded.unknown.contains_key(p)
-                {
-                    missing.insert(p.clone());
-                }
-            }
+    let mut touched = Touched::default();
+    for e in r.effects.iter().filter(|e| e.op != "blocked") {
+        touched.add(e)?;
+        if r.outcomes.get(&e.seq) == Some(&false) {
+            touched.failed(e.seq);
         }
     }
-    let mut posts = Vec::new();
-    for name in missing {
-        let mut post = Post::read(root.as_raw_fd(), &path(&name)?);
-        post.path = name;
-        posts.push(post);
-    }
+    let mut posts: Vec<Post> = touched
+        .names()
+        .iter()
+        .filter(|p| {
+            let name = display(p);
+            !recorded.known.contains_key(&name) && !recorded.unknown.contains_key(&name)
+        })
+        .map(|p| Post::read(root.as_raw_fd(), p))
+        .collect();
+    posts.sort_by(|a, b| a.path.cmp(&b.path));
     synced_json_write(&folder.join("recovered-post.json"), &posts)?;
     Ok(())
 }

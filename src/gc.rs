@@ -722,6 +722,7 @@ pub fn run(dry: bool, age: &str, max: &str, json: bool) -> Result<i32> {
         let report = finish(&home, result);
         let _ = crate::sessions::prune(&home);
         let _ = crate::notices::prune(&home);
+        let _ = crate::restore::stands::prune(&home);
         rotate(&home);
         match report {
             Some(report) => report,
@@ -871,6 +872,7 @@ pub fn auto(daily: bool) -> Result<i32> {
         finish(&home, collect(&home, false, 7 * DAY, 5_000_000_000));
         let _ = crate::sessions::prune(&home);
         let _ = crate::notices::prune(&home);
+        let _ = crate::restore::stands::prune(&home);
         rotate(&home);
     }
     // Commands that marked the store while this one waited or swept.

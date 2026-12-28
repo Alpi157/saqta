@@ -21,19 +21,22 @@ When planning repair of a discovered alias outside the private undo folder,
 record the alias lineage and the parent's identity in the recovery frame.
 Carry those names
 through subsequent reverse renames and exchanges. Drop them when undo removes
-their created subtree. After all actions complete, publish the final directory
+their created subtree. At the end, publish the final directory
 state and alias lineage only if their recorded identities still match.
-The existing conflict and lineage checks still require current state to
-match the observation.
+Conflict and lineage checks still compare the current state with the
+observation.
+
+Repair another name only while it holds a version (mode, size and time) that
+the command or its hold recorded for the file. Anything else stays, even with
+`--force`.
 
 ## Alternatives considered
 
-Scanning the tree for every alias costs time and misses links outside that
-tree. Ignoring directory timestamp differences could accept newer user work.
+Scanning the tree is slow and misses links outside it. Ignoring directory
+timestamps could accept newer user work.
 
 ## Consequences
 
-Deleting a newly created shared link can now retain its inode in quarantine.
-Ordinary unshared creates still record metadata only. The additional recovery
-fields default to empty in existing checkpoints. Resume reuses the saved
-identities and keeps the original recovery and conflict rules.
+Deleting a newly created shared link can retain its inode in quarantine.
+Unshared creates still record metadata only. Recovery fields default to empty
+in old checkpoints. Resume reuses the saved identities.

@@ -12,7 +12,6 @@ use crate::{
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -185,7 +184,14 @@ fn read_command(
 ) -> Option<Command> {
     let effects = journal::read_effects(folder).ok()?;
     let mut posts = journal::post_states(folder).ok()?.known;
-    let failed = failed_outcomes(folder)?;
+    // The states at the names from the end of the command are for undo
+    // (decision 0074). Whose a file is depends on the names in the effects.
+    let named: HashSet<&str> = effects
+        .iter()
+        .flat_map(|e| [e.path.as_str(), e.path2.as_str()])
+        .collect();
+    posts.retain(|name, _| named.contains(name.as_str()));
+    let failed = journal::failed_outcomes(folder)?;
     // A held command's restored paths are back to their earlier versions.
     let restored = hold::restored(home, id).ok()?;
     if let Some((_, restored_posts)) = &restored {
@@ -241,21 +247,4 @@ fn read_command(
         }
     }
     Some(command)
-}
-
-/// Effects whose system call failed. Unknown outcomes count as applied.
-fn failed_outcomes(folder: &Path) -> Option<BTreeSet<u64>> {
-    let text = match fs::read_to_string(folder.join("outcomes.log")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return None,
-    };
-    let mut failed = BTreeSet::new();
-    for line in text.lines() {
-        let (seq, applied) = line.split_once('\t')?;
-        if applied == "0" {
-            failed.insert(seq.parse().ok()?);
-        }
-    }
-    Some(failed)
 }

@@ -3,6 +3,7 @@
 //! a restore would have to change (decision 0065).
 use super::*;
 use crate::{journal::PostStates, restore::kept};
+use std::collections::HashMap;
 
 /// Compare what the selected `effects` need with the disk: the state the
 /// command left at each name, and each kept version. Returns the paths that
@@ -260,10 +261,13 @@ pub(super) fn touched(
 /// A file counts when the hold put it back by its own hard link, it is
 /// still that file, and it is a database or was already changing when it
 /// went back. Only identity can say so: its size and time move all the
-/// time. A database's -wal, -shm and -journal count with their database:
+/// time. A file that went back in a state that the command recorded for it
+/// was not changing: the command may have written into it before it deleted
+/// it. A database's -wal, -shm and -journal count with their database:
 /// SQLite makes and removes them as it likes.
 pub(super) fn moved_on(
     record: &ByName<'_>,
+    seen: &Seen<'_>,
     effects: &BTreeSet<u64>,
     sealed: &Posts,
     name: &str,
@@ -273,14 +277,39 @@ pub(super) fn moved_on(
     if let Some((base, _)) = database::base(&path) {
         let base = journal::display(&base);
         if let Some(state) = sealed.get(&base) {
-            return Ok(now(&base)? == *state || same_file(record, effects, sealed, &base, now)?);
+            return Ok(
+                now(&base)? == *state || same_file(record, seen, effects, sealed, &base, now)?
+            );
         }
     }
-    same_file(record, effects, sealed, name, now)
+    same_file(record, seen, effects, sealed, name, now)
+}
+
+/// The states that a command recorded, by file.
+pub(super) struct Seen<'r>(HashMap<(u64, u64), Vec<&'r State>>);
+
+impl<'r> Seen<'r> {
+    pub(super) fn new(effects: &'r [Effect]) -> Self {
+        let mut files: HashMap<_, Vec<_>> = HashMap::new();
+        for state in effects
+            .iter()
+            .flat_map(|e| [&e.note.before, &e.note.before2])
+            .flatten()
+        {
+            files.entry((state.dev, state.ino)).or_default().push(state);
+        }
+        Self(files)
+    }
+    fn holds(&self, state: &State) -> bool {
+        self.0
+            .get(&(state.dev, state.ino))
+            .is_some_and(|states| states.contains(&state))
+    }
 }
 
 fn same_file(
     record: &ByName<'_>,
+    seen: &Seen<'_>,
     effects: &BTreeSet<u64>,
     sealed: &Posts,
     name: &str,
@@ -293,22 +322,21 @@ fn same_file(
     if !regular(left) || current.mode != left.mode || !current.same_inode(left) {
         return Ok(false);
     }
-    // The state that the command recorded when it deleted the file, when
-    // the hold put that very file back.
-    let before = record
+    // The hold put back the very file that the command deleted.
+    let by_link = record
         .any_of(&[name.to_owned()])
         .filter(|e| effects.contains(&e.seq) && e.path == name)
         .filter(|e| e.op == "delete" && e.note.kept == "hard link")
         .filter_map(|e| e.note.before.as_ref())
-        .find(|before| before.same_inode(left));
-    let Some(before) = before else {
+        .any(|before| before.same_inode(left));
+    if !by_link {
         return Ok(false);
-    };
+    }
     let path = journal::path(name)?;
     let database = database::named_like_one(&path)
         || database::starts_like_one(&path)
         || database::members(&path)[1..]
             .iter()
             .any(|member| sealed.contains_key(&journal::display(member)));
-    Ok(database || before != left)
+    Ok(database || !seen.holds(left))
 }

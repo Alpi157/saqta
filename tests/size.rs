@@ -209,6 +209,30 @@ fn files_moved_to_another_folder() {
     });
 }
 
+/// The state of each file is at its name after the rename.
+#[test]
+fn files_in_a_folder_that_is_then_renamed() {
+    grows_in_proportion("size-renamed-folder", 300, ["command", "undo"], |p| {
+        p.committed();
+        let command = p.python(&format!("{RENAME}\nos.rename('t', 'u')"));
+        [command, p.undo(&["1"])]
+    });
+}
+
+/// Following the files must not cost one step for each file and rename. The
+/// command itself still does while it runs, so only its undo is measured; for
+/// the end of the command see `many_renames_of_many_names` in src/finals.rs.
+#[test]
+fn files_in_a_folder_that_is_renamed_many_times() {
+    grows_in_proportion("size-many-renames", 300, ["undo"], |p| {
+        p.committed();
+        p.python(&format!(
+            "{RENAME}\nfor i in range(len(names) // 6): os.rename('t', 'u'); os.rename('u', 't')\nos.rename('t', 'u')"
+        ));
+        [p.undo(&["1"])]
+    });
+}
+
 /// The second command's undo follows the moves that the first undo made.
 #[test]
 fn a_second_undo_after_the_first_moved_the_files() {

@@ -5,6 +5,38 @@ alpha releases may change behavior between versions.
 
 ## Unreleased
 
+- **Plain `saqta undo` could take away work that was newer than the command.**
+  It exited with 0 and said nothing. The work was still in undo's recovery
+  folder (`q/main/undo-...` in Saqta's store), but gone from the project. It
+  happened in three cases:
+  - An earlier undo or an automatic restore had touched a folder that the
+    command had made or renamed. Undo then trusted everything in that folder.
+  - The command had renamed a folder after it changed something in it. Undo
+    never looked at what was in the renamed folder.
+  - Saqta had been killed during the command. Undo took everything that
+    happened before Saqta's next look for the command's work.
+
+  Now undo refuses in all of them, changes nothing and names the newer paths.
+  `--force` still moves them aside and says where. If you ran plain undos with
+  an earlier version, look in those recovery folders for anything you miss.
+- After you upgrade, a plain undo can refuse where an older version had put a
+  folder back: nothing says that it is the same folder. Look at the paths it
+  names, then use `--force`.
+- `saqta undo` no longer changes a file that it doesn't name. After an earlier
+  undo had put an old version back at another name of a file, a later undo
+  could write its own version there too, and say nothing. The replaced version
+  was in undo's recovery folder.
+- When an automatic restore took a new folder of the command away, plain
+  `saqta undo` refused over the files that the command had made in it. Now it
+  works, also for restores from earlier versions. A file of yours at such a
+  name stays where it is.
+- `saqta undo --force` no longer loses track of a file's first version because
+  another command tried a rename that failed, or did one that a hold took back.
+- `saqta release` asks again when you changed a file that the command had written
+  into before deleting it. Before, it deleted your change.
+- `saqta release` says which path changed when a link now stands in the way,
+  instead of "Too many levels of symbolic links".
+- The summary of an undo no longer counts files that it left as they are.
 - When a command deletes a folder and makes it again, as
   `rm -rf data && mkdir data` does, Saqta puts your files into the new folder.
   What the command or another program wrote there stays. Before, Saqta put the

@@ -152,8 +152,9 @@ fn rewrites(home: &Path, folder: &Path, id: u64, since: u64) -> bool {
 /// A later command that changed a grown file.
 struct Later {
     id: u64,
-    /// An undone command's changes were reversed: it decides nothing, but a
-    /// kept copy it still has can serve.
+    /// An undone command's changes were reversed, and so were those that a
+    /// hold took back: they decide nothing, but a kept copy that is still
+    /// there can serve.
     undone: bool,
     /// Its effects on the grown files.
     effects: HashMap<Inode, Vec<Effect>>,
@@ -191,13 +192,19 @@ impl LaterCommands {
         for id in ids {
             let folder = home.join("cmd").join(id.to_string());
             let undone = folder.join("undone").exists();
-            if !later.add(id, undone, journal::read_effects(&folder).ok(), grown) {
+            let (applied, taken_back) = match others::read(home, id) {
+                Ok(other) => (Some(other.applied), other.taken_back),
+                Err(_) => (None, Vec::new()),
+            };
+            later.add(id, true, Some(taken_back), grown);
+            if !later.add(id, undone, applied, grown) {
                 break;
             }
         }
         Some(later)
     }
-    /// Add the next command. False when no later one counts any more.
+    /// Add the next command, or the part of it that its hold took back as an
+    /// undone one. False when no later one counts any more.
     fn add(&mut self, id: u64, undone: bool, effects: Option<Vec<Effect>>, grown: &Grown) -> bool {
         let Some(effects) = effects else {
             if !undone {
@@ -327,6 +334,8 @@ struct Sources<'a> {
     renames: Renames,
     /// What the command left: names and states, by file.
     posts: OnceCell<HashMap<Inode, Vec<(String, State)>>>,
+    /// The time of its last effect.
+    last_ns: u64,
     end_ns: OnceCell<Option<u64>>,
     later: OnceCell<Option<LaterCommands>>,
     logged: OnceCell<LoggedVersions>,
@@ -351,6 +360,7 @@ impl<'a> Sources<'a> {
             versions: OwnVersions::new(&record.effects),
             renames: Renames::new(record.effects.iter().filter(applied)),
             posts: OnceCell::new(),
+            last_ns: newer::last_ns(record),
             end_ns: OnceCell::new(),
             later: OnceCell::new(),
             logged: OnceCell::new(),
@@ -360,13 +370,21 @@ impl<'a> Sources<'a> {
     fn command(&self) -> PathBuf {
         self.home.join("cmd").join(self.id.to_string())
     }
-    /// The first name at which the command left the file `before`.
+    /// The first name at which the command left the file `before`. A state
+    /// that was read late and shows a later change is not the command's
+    /// (decision 0074).
     fn left(&self, before: &State) -> Option<&(String, State)> {
         let posts = self.posts.get_or_init(|| {
             let mut files: HashMap<Inode, Vec<(String, State)>> = HashMap::new();
-            let known = journal::post_states(&self.command()).map(|posts| posts.known);
-            for (name, state) in known.unwrap_or_default() {
-                if let Some(state) = state {
+            let states = journal::post_states(&self.command()).unwrap_or_default();
+            let ended = self.end_ns().is_some();
+            for (name, state) in states.known {
+                let theirs = |state: &State| {
+                    ended
+                        || !states.late.contains(&name)
+                        || !newer::changed_after(state, self.last_ns)
+                };
+                if let Some(state) = state.filter(theirs) {
                     let of_file = files.entry(names::inode(&state)).or_default();
                     of_file.push((name, state));
                 }

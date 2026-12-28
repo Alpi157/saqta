@@ -1,0 +1,1491 @@
+//! A plain undo never takes away work that is newer than the command
+//! (decision 0074). The names of the first tests are those of the cases that
+//! main lost.
+mod common;
+use common::*;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process::Output,
+    time::Duration,
+};
+
+const REFUSAL: &str = "refusing to overwrite newer work:";
+
+/// A project below its own home folder, with a repository of its own: the
+/// rules hold deletions there.
+struct Project {
+    s: Sandbox,
+    p: PathBuf,
+}
+
+/// What one step of a session does.
+fn text(o: &Output) -> String {
+    format!(
+        "status {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let (mut s, p) = capture_fixture(&format!("newer-{name}"));
+        s.env.remove(OsStr::new("SAQTA_RULES"));
+        let config = PathBuf::from(&s.env[OsStr::new("HOME")]).join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "release_without_terminal = true\n",
+        )
+        .unwrap();
+        let project = Self {
+            s,
+            p: fs::canonicalize(p).unwrap(),
+        };
+        project.person("git --no-optional-locks init -q .");
+        project
+    }
+
+    fn home(&self) -> PathBuf {
+        PathBuf::from(&self.s.env[OsStr::new("SAQTA_HOME")])
+    }
+
+    /// Files as they are before the first command.
+    fn seed(&self, files: &[(&str, &str)]) {
+        for (name, content) in files {
+            let path = self.p.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    /// The person works, without Saqta and later than what came before: the
+    /// clock of a file system ticks a few times in 20 ms.
+    fn person(&self, script: &str) {
+        std::thread::sleep(Duration::from_millis(50));
+        let mut c = self.s.command("sh");
+        c.args(["-c", script]).current_dir(&self.p);
+        assert_success(&run(c));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    fn exec(&self, script: &str) -> Output {
+        std::thread::sleep(Duration::from_millis(10));
+        let mut c = self.s.exec(&["--session", "newer", "-c", script]);
+        c.current_dir(&self.p);
+        run(c)
+    }
+
+    fn agent(&self, script: &str) {
+        let o = self.exec(script);
+        assert_eq!(o.status.code(), Some(0), "{script}: {}", text(&o));
+    }
+
+    /// An agent command that a rule holds.
+    fn held(&self, script: &str) {
+        let o = self.exec(script);
+        assert_eq!(o.status.code(), Some(77), "{script}: {}", text(&o));
+    }
+
+    /// Undo `id` and kill the undo at `point`. False when it got to its end.
+    fn killed(&self, id: u64, point: (&str, &str)) -> bool {
+        let mut c = self.s.saqta(&["undo", &id.to_string()]);
+        c.current_dir(&self.p).env(point.0, point.1);
+        let o = run(c);
+        let killed = o.status.code() == Some(86);
+        assert!(killed || o.status.success(), "{}", text(&o));
+        killed
+    }
+
+    /// Take the states at final names out of a record, as main wrote it.
+    fn as_before_0074(&self, id: u64) {
+        let folder = self.home().join(format!("cmd/{id}"));
+        let effects = fs::read_to_string(folder.join("effects.log")).unwrap();
+        let names: BTreeSet<&str> = effects
+            .lines()
+            .flat_map(|l| l.split('\t').skip(4).take(2))
+            .collect();
+        let posts = fs::read_to_string(folder.join("post.log")).unwrap();
+        let named = |line: &&str| {
+            let post: Value = serde_json::from_str(line).unwrap();
+            names.contains(post["path"].as_str().unwrap())
+        };
+        let kept: Vec<&str> = posts.lines().filter(named).collect();
+        assert!(kept.len() < posts.lines().count(), "nothing was added");
+        fs::write(folder.join("post.log"), kept.join("\n") + "\n").unwrap();
+    }
+
+    fn saqta(&self, args: &[&str]) -> Output {
+        let mut c = self.s.saqta(args);
+        c.current_dir(&self.p);
+        run(c)
+    }
+
+    fn ok(&self, args: &[&str]) -> Output {
+        let o = self.saqta(args);
+        assert!(o.status.success(), "saqta {args:?}: {}", text(&o));
+        o
+    }
+
+    fn undo(&self, ids: impl IntoIterator<Item = u64>) {
+        for id in ids {
+            self.ok(&["undo", &id.to_string()]);
+        }
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.p.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    /// Plain undo of `id` and its dry run refuse, name `newer` and change
+    /// nothing.
+    fn refuses(&self, id: u64, newer: &[&str]) {
+        let before = tree_hash(&self.p);
+        let id = id.to_string();
+        let named = |o: &Output, said: &[u8]| {
+            let said = String::from_utf8_lossy(said);
+            let list = said
+                .split_once(REFUSAL)
+                .unwrap_or_else(|| panic!("no refusal: {}", text(o)))
+                .1;
+            for name in newer {
+                let path = encoded_path(&self.p.join(name));
+                assert!(list.lines().any(|l| l == path), "{name}: {}", text(o));
+            }
+        };
+        let o = self.saqta(&["undo", &id]);
+        assert!(
+            !o.status.success(),
+            "undo {id} took newer work away, {newer:?}: {}",
+            text(&o)
+        );
+        named(&o, &o.stderr);
+        assert_tree(&before, &self.p);
+        let dry = self.ok(&["undo", &id, "--dry-run"]);
+        named(&dry, &dry.stdout);
+        assert_tree(&before, &self.p);
+    }
+
+    /// `undo --force` of `id` keeps `content` in its recovery folder, and
+    /// says where that is.
+    fn forced(&self, id: u64, content: &str) -> PathBuf {
+        let o = self.ok(&["undo", &id.to_string(), "--force"]);
+        let said = String::from_utf8_lossy(&o.stdout);
+        let folder = said
+            .lines()
+            .find_map(|l| l.strip_prefix("displaced versions kept in "))
+            .and_then(|l| l.strip_suffix(" (see recovery.log)"))
+            .unwrap_or_else(|| panic!("{}", text(&o)));
+        assert!(
+            contents(Path::new(folder)).iter().any(|c| c == content),
+            "{content:?} is not in {folder}"
+        );
+        folder.into()
+    }
+
+    /// Run `script`, kill its supervisor when the script is done, and wait
+    /// until nothing of the command is there.
+    fn cut(&self, script: &str) {
+        self.cut_before(script, "true");
+    }
+
+    /// The same, and what is left of the shell then does `rest`.
+    fn cut_before(&self, script: &str, rest: &str) {
+        let line = format!("exec >/dev/null 2>&1\n{script}\n(cd .. && {WAIT})\n{rest}");
+        let mut c = self.s.exec(&["--session", "newer", "-c", &line]);
+        c.current_dir(&self.p);
+        let up = self.p.with_file_name("up");
+        let input = cut_off(&self.s, c, &up);
+        // What the shell does now is clearly later than its last effect.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(input);
+        let folder = self
+            .home()
+            .join(format!("cmd/{}", last_folder(&self.home())));
+        let waiting = fs::read_to_string(&up).unwrap();
+        let shell = fs::read_to_string(folder.join("child")).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            [&waiting, &shell]
+                .iter()
+                .all(|pid| !Path::new("/proc").join(pid.trim()).exists())
+        });
+        fs::remove_file(up).unwrap();
+    }
+}
+
+fn last_folder(home: &Path) -> u64 {
+    fs::read_dir(home.join("cmd"))
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
+        .max()
+        .unwrap()
+}
+
+/// What every file below `folder` holds.
+fn contents(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = fs::symlink_metadata(&path).unwrap();
+        if kind.is_dir() {
+            found.extend(contents(&path));
+        } else if kind.is_file() {
+            found.push(String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned());
+        }
+    }
+    found
+}
+
+// ------------------------------------------------------------- problem A
+
+#[test]
+fn a1_a_file_beside_one_that_a_later_command_changed() {
+    let t = Project::new("a1");
+    t.agent("mkdir a; echo gen > a/g");
+    t.person("echo mine > a/m");
+    t.agent("echo x >> a/g");
+    t.undo([2]);
+    t.refuses(1, &["a/m"]);
+    t.forced(1, "mine\n");
+}
+
+#[test]
+fn a2_a_file_that_a_hold_put_back() {
+    let t = Project::new("a2");
+    t.agent("mkdir a; echo gen > a/g");
+    t.person("echo SECRET=1 > a/.env");
+    t.held("rm a/.env");
+    assert_eq!(t.read("a/.env"), "SECRET=1\n");
+    t.refuses(1, &["a/.env"]);
+    t.forced(1, "SECRET=1\n");
+}
+
+#[test]
+fn a3_a_folder_that_a_later_command_wrote_into() {
+    let t = Project::new("a3");
+    t.agent("mkdir a; echo gen > a/g");
+    t.person("mkdir a/sub; echo mine > a/sub/m");
+    t.agent("echo x > a/sub/x");
+    t.undo([2]);
+    t.refuses(1, &["a/sub"]);
+    t.forced(1, "mine\n");
+}
+
+#[test]
+fn a4_a_file_in_a_folder_that_a_later_command_moved() {
+    let t = Project::new("a4");
+    t.agent("mkdir a; echo gen > a/g");
+    t.person("echo mine > a/m");
+    t.agent("mkdir z; mv a z/a");
+    t.undo([2]);
+    t.refuses(1, &["a/m"]);
+    t.forced(1, "mine\n");
+}
+
+#[test]
+fn a5_another_folder_at_the_name() {
+    let t = Project::new("a5");
+    t.seed(&[("b/f", "f\n")]);
+    t.agent("mv b a");
+    t.person("mv a z; mkdir a; echo mine > a/m");
+    t.agent("echo x > a/x");
+    t.undo([2]);
+    t.refuses(1, &["a"]);
+}
+
+#[test]
+fn a6_a_folder_that_a_forced_undo_brought_back() {
+    let t = Project::new("a6");
+    t.seed(&[("a/f", "in a\n")]);
+    t.person("mkdir b; echo in b > b/f");
+    t.agent("mv a z");
+    t.agent("mv b a");
+    t.ok(&["undo", "1", "--force"]);
+    assert_eq!(t.read("a/f"), "in a\n");
+    t.refuses(2, &["a"]);
+    assert_eq!(t.read("a/f"), "in a\n");
+}
+
+#[test]
+fn a7_a_file_in_a_folder_that_a_hold_left_standing() {
+    let t = Project::new("a7");
+    t.agent("mkdir u; echo g > u/g");
+    t.person("echo A > u/.env");
+    t.held("rm -rf u; mkdir u; echo q > u/z");
+    assert_eq!(t.read("u/.env"), "A\n");
+    t.undo([2]);
+    t.refuses(1, &["u/.env"]);
+    t.forced(1, "A\n");
+}
+
+// ------------------------------------------------------------- problem B
+
+#[test]
+fn b1_work_in_a_folder_below_one_that_the_command_renamed() {
+    for (work, newer) in [
+        ("echo mine > r/t/m", "r/t/m"),
+        ("echo mine >> r/t/g", "r/t/g"),
+    ] {
+        let t = Project::new("b1");
+        t.agent("mkdir -p s/t; echo gen > s/t/g; mv s r");
+        t.person(work);
+        t.refuses(1, &[newer]);
+        let content = t.read(newer);
+        t.forced(1, &content);
+    }
+}
+
+#[test]
+fn b2_a_file_that_the_command_wrote_before_it_renamed_the_folder() {
+    for (command, newer) in [
+        ("echo x >> b/f; mv b a", "a/f"),
+        ("echo x > b/n; mv b a", "a/n"),
+        ("echo x >> l; mv b a", "a/f"),
+    ] {
+        let t = Project::new("b2");
+        t.seed(&[("b/f", "f\n")]);
+        std::os::unix::fs::symlink("b/f", t.p.join("l")).unwrap();
+        t.agent(command);
+        t.person(&format!("echo mine >> {newer}"));
+        t.refuses(1, &[newer]);
+        let content = t.read(newer);
+        t.forced(1, &content);
+    }
+}
+
+#[test]
+fn b3_a_file_that_the_command_grew_before_it_renamed_the_folder() {
+    let t = Project::new("b3");
+    if !python(&t.s) {
+        return;
+    }
+    t.seed(&[("b/f", "8 bytes\n")]);
+    t.agent("python3 -c 'import os; os.truncate(\"b/f\",64); os.rename(\"b\",\"a\")'");
+    t.person("python3 -c 'open(\"a/f\",\"r+\").write(\"p\"*7001)'");
+    t.refuses(1, &["a/f"]);
+    // No kept copy has the first bytes: --force leaves the file as it is.
+    t.ok(&["undo", "1", "--force"]);
+    assert_eq!(t.read("b/f"), "p".repeat(7001));
+}
+
+#[test]
+fn b4_a_name_that_the_command_left_empty_moved_with_its_folder() {
+    let t = Project::new("b4");
+    t.seed(&[("b/s/f", "f\n")]);
+    t.agent("mv b/s/f b/s/g; mv b a");
+    t.person("echo mine > a/s/f");
+    t.refuses(1, &["a/s/f"]);
+    t.forced(1, "mine\n");
+    assert_eq!(t.read("b/s/f"), "f\n");
+}
+
+#[test]
+fn b5_a_folder_moved_out_of_one_that_the_command_removed() {
+    let t = Project::new("b5");
+    t.agent("mkdir -p w/x/y; mv w/x z; rmdir w");
+    t.person("echo mine > z/y/m");
+    t.refuses(1, &["z/y/m"]);
+    t.forced(1, "mine\n");
+}
+
+#[test]
+fn b6_a_renamed_clone() {
+    for (work, newer) in [
+        ("echo mine > c2/b/m", "c2/b/m"),
+        ("echo mine >> c2/b/f", "c2/b/f"),
+    ] {
+        let t = Project::new("b6");
+        t.seed(&[("b/f", "f\n")]);
+        t.person(
+            "git add b && git -c user.name=S -c user.email=s@example.invalid commit -qm files",
+        );
+        t.agent("git clone -q . c1; mv c1 c2");
+        t.person(work);
+        t.refuses(1, &[newer]);
+        let content = t.read(newer);
+        t.forced(1, &content);
+    }
+}
+
+// ------------------------------------------------------------- problem G
+
+/// Name, files before, command, what the person does, the newer path.
+type Cut = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+    &'static str,
+    &'static str,
+);
+/// The six cases: files from before, the command, the person's work, and
+/// where that is.
+const CUT: [Cut; 6] = [
+    ("g1", &[("f", "f\n")], "echo x >> f", "echo mine >> f", "f"),
+    ("g2", &[], "echo x > n", "echo mine >> n", "n"),
+    ("g3", &[], "mkdir a; echo x > a/g", "echo mine > a/m", "a/m"),
+    ("g4", &[("f", "f\n")], "rm f", "echo mine > f", "f"),
+    (
+        "g5",
+        &[("b/f", "f\n")],
+        "echo x >> b/f; mv b a",
+        "echo mine >> a/f",
+        "a/f",
+    ),
+    (
+        "g6",
+        &[],
+        "mkdir -p s/t; echo x > s/t/g; mv s r",
+        "echo mine > r/t/m",
+        "r/t/m",
+    ),
+];
+
+/// A command whose supervisor was killed, and the work after it. With `seen`,
+/// Saqta looked at the command before that work.
+fn after_a_kill(case: usize, seen: bool) {
+    let (name, files, command, work, newer) = CUT[case];
+    let t = Project::new(name);
+    t.seed(files);
+    t.cut(command);
+    if seen {
+        t.ok(&["show", "1"]);
+    }
+    t.person(work);
+    t.refuses(1, &[newer]);
+    let content = t.read(newer);
+    t.forced(1, &content);
+}
+
+#[test]
+fn g1_an_append_after_a_killed_append() {
+    after_a_kill(0, false);
+    after_a_kill(0, true);
+}
+#[test]
+fn g2_an_append_to_a_new_file_after_a_kill() {
+    after_a_kill(1, false);
+}
+#[test]
+fn g3_a_new_file_in_a_new_folder_after_a_kill() {
+    after_a_kill(2, false);
+}
+#[test]
+fn g4_a_new_file_at_a_deleted_name_after_a_kill() {
+    after_a_kill(3, false);
+}
+#[test]
+fn g5_an_append_in_a_renamed_folder_after_a_kill() {
+    after_a_kill(4, false);
+    after_a_kill(4, true);
+}
+#[test]
+fn g6_a_new_file_below_a_renamed_folder_after_a_kill() {
+    after_a_kill(5, false);
+}
+
+// ------------------------------------------------------------- problem C
+
+const GROW: &str = "python3 -c 'import os; os.truncate(\"d/f\",4096)'";
+const ORIGINAL: &str = "13 bytes long";
+
+/// Command 1 grew `d/f`, and command 2 moved it.
+fn grown_and_moved(name: &str) -> Option<Project> {
+    let t = Project::new(name);
+    if !python(&t.s) {
+        return None;
+    }
+    t.seed(&[("d/f", ORIGINAL), ("d/.env", "KEY=1\n"), ("g/x", "x\n")]);
+    t.agent(GROW);
+    Some(t)
+}
+
+#[test]
+fn c1_a_failed_rename_of_the_folder() {
+    let Some(t) = grown_and_moved("c1") else {
+        return;
+    };
+    t.agent("mv d e; ! mv -T e g 2>/dev/null");
+    t.ok(&["undo", "1", "--force"]);
+    assert_eq!(t.read("d/f"), ORIGINAL);
+}
+
+#[test]
+fn c2_a_rename_that_a_hold_took_back() {
+    let Some(t) = grown_and_moved("c2") else {
+        return;
+    };
+    t.agent("mv d e");
+    t.held("mv e h; rm h/.env");
+    assert_eq!(t.read("e/.env"), "KEY=1\n");
+    t.ok(&["undo", "1", "--force"]);
+    assert_eq!(t.read("d/f"), ORIGINAL);
+}
+
+#[test]
+fn c3_a_failed_rename_of_the_file() {
+    let Some(t) = grown_and_moved("c3") else {
+        return;
+    };
+    t.agent("mv d e");
+    // `mv` would refuse this without asking the kernel.
+    t.agent("! python3 -c 'import os; os.rename(\"e/f\",\"g\")' 2>/dev/null");
+    t.ok(&["undo", "1", "--force"]);
+    assert_eq!(t.read("d/f"), ORIGINAL);
+}
+
+#[test]
+fn c4_a_command_in_between_that_took_nothing_away() {
+    for between in [
+        "! rmdir e 2>/dev/null",
+        "! mv -T e g 2>/dev/null",
+        "mv e h; rm h/.env",
+    ] {
+        let t = Project::new("c4");
+        t.seed(&[("d/f", "f\n"), ("d/.env", "KEY=1\n"), ("g/x", "x\n")]);
+        t.agent("mv d e");
+        let o = t.exec(between);
+        let expected = if between.contains("rm h") { 77 } else { 0 };
+        assert_eq!(o.status.code(), Some(expected), "{between}: {}", text(&o));
+        t.agent("echo more >> e/f");
+        if expected == 77 {
+            // The hold changed the folder's time.
+            t.ok(&["undo", "1", "--force"]);
+        } else {
+            t.undo([1]);
+        }
+        t.undo([3]);
+        assert_eq!(t.read("d/f"), "f\n", "{between}");
+    }
+}
+
+#[test]
+fn c5_a_file_left_as_it_is_does_not_count_as_restored() {
+    let t = Project::new("c5");
+    if !python(&t.s) {
+        return;
+    }
+    t.seed(&[("d/f", ORIGINAL), ("d/h", "h\n")]);
+    t.agent(&format!("{GROW}; rm d/h"));
+    t.person("echo mine > new; mv new d/f");
+    let o = t.ok(&["undo", "1", "--force", "--verbose"]);
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(said.contains("left as it is"), "{said}");
+    assert!(said.contains("restored deleted files: 1"), "{said}");
+    assert!(!said.contains("restored modified files"), "{said}");
+    assert!(!said.contains("restored size"), "{said}");
+}
+
+// ------------------------------------------------------- problems D and E
+
+/// `saqta release` refuses, names `path` and changes nothing.
+fn release_refuses(t: &Project, path: &str) {
+    let before = tree_hash(&t.p);
+    let o = t.saqta(&["release", "1"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    let expected = format!(
+        "changed after automatic restore: {}",
+        encoded_path(&t.p.join(path))
+    );
+    assert!(
+        !o.status.success(),
+        "release took newer work away: {}",
+        text(&o)
+    );
+    assert!(said.contains(&expected), "{}", text(&o));
+    assert!(said.contains("Hold kept."), "{}", text(&o));
+    assert_tree(&before, &t.p);
+}
+
+#[test]
+fn d1_a_change_to_a_file_that_the_command_wrote_before_it_deleted_it() {
+    for command in [
+        "rm .env",
+        ": > .env; rm .env",
+        "echo agent > .env; rm .env",
+        "echo agent >> .env; rm .env",
+        "truncate -s 0 .env; rm .env",
+        "truncate -s 100 .env; rm .env",
+        "python3 -c 'open(\".env\",\"r+\").write(\"agent\")'; rm .env",
+        "mv .env x; echo agent >> x; mv x .env; rm .env",
+    ] {
+        let t = Project::new("d1");
+        if command.contains("python3") && !python(&t.s) {
+            continue;
+        }
+        t.seed(&[(".env", "KEY=1\n")]);
+        t.held(command);
+        assert_eq!(t.read(".env"), "KEY=1\n", "{command}");
+        t.person("echo mine >> .env");
+        release_refuses(&t, ".env");
+    }
+}
+
+#[test]
+fn e1_a_link_where_the_folder_was() {
+    for work in [
+        "mv data other; ln -s other data",
+        "mv data other; ln -s data data",
+    ] {
+        let t = Project::new("e1");
+        t.seed(&[("data/.env", "KEY=1\n")]);
+        t.held("rm data/.env");
+        t.person(work);
+        release_refuses(&t, "data/.env");
+        assert_eq!(t.read("other/.env"), "KEY=1\n");
+    }
+}
+
+/// The hold took a file away again from a folder that is now behind a link.
+#[test]
+fn e1_a_link_where_only_a_new_file_was() {
+    let t = Project::new("e1-new");
+    t.seed(&[("k/.env", "KEY=1\n"), ("data/x", "x\n")]);
+    t.held("mv k/.env data/y; rm data/y");
+    assert_eq!(t.read("k/.env"), "KEY=1\n");
+    t.person("mv data other; ln -s other data");
+    let before = tree_hash(&t.p);
+    let o = t.saqta(&["release", "1"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    if !o.status.success() {
+        assert!(said.contains("changed after automatic restore"), "{said}");
+        assert_tree(&before, &t.p);
+    }
+}
+
+// ------------------------------------------------- the required behavior
+
+/// Point 1: with several newer paths, all are named, and nothing changes.
+#[test]
+fn p01_a_refusal_names_every_newer_path() {
+    let t = Project::new("p01");
+    t.agent("mkdir -p s/t; echo gen > s/t/g; echo two > s/two; mv s r");
+    t.person("echo mine > r/t/m; echo mine >> r/two; mkdir r/mine");
+    t.refuses(1, &["r/t/m", "r/two", "r/mine"]);
+}
+
+/// Point 2: the record says how each thing was at its last name.
+#[test]
+fn p02_the_record_has_the_last_names() {
+    let t = Project::new("p02-record");
+    t.seed(&[("b/f", "f\n")]);
+    t.agent("mkdir -p s/t; echo g > s/t/g; echo x > s/t/gone; rm s/t/gone; mv s r; echo x >> b/f; mv b a; mv a c");
+    let posts = fs::read_to_string(t.home().join("cmd/1/post.log")).unwrap();
+    let posts: BTreeMap<String, Value> = posts
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|post| (post["path"].as_str().unwrap().into(), post["state"].clone()))
+        .collect();
+    let at = |name: &str| posts.get(t.p.join(name).to_str().unwrap());
+    for name in ["r", "r/t", "r/t/g", "c", "c/f"] {
+        assert!(
+            at(name).is_some_and(|state| state["size"].is_u64()),
+            "{name}: {posts:?}"
+        );
+    }
+    for name in ["r/t/gone", "s", "s/t/g", "b", "b/f", "a"] {
+        assert_eq!(at(name), Some(&Value::Null), "{name}");
+    }
+}
+
+/// Point 2: several renames and exchanges of the folders above a name.
+#[test]
+fn p02_names_are_followed_through_several_moves() {
+    for work in [
+        "echo mine > w/q/t/m",
+        "echo mine >> w/q/t/g",
+        "echo mine > w/q/t/gone",
+    ] {
+        let t = Project::new("p02");
+        t.agent("mkdir -p s/t w; echo gen > s/t/g; echo x > s/t/gone; rm s/t/gone; mv s r; mv r w/q; mv w w2; mv w2 w");
+        t.person(work);
+        t.refuses(1, &[work.rsplit(' ').next().unwrap()]);
+    }
+    let t = Project::new("p02-exchange");
+    if !python(&t.s) {
+        return;
+    }
+    t.seed(&[("b/f", "f\n"), ("c/h", "h\n")]);
+    let exchange = "python3 -c 'import ctypes; c=ctypes.CDLL(None); \
+        assert c.renameat2(-100,b\"b\",-100,b\"c\",2)==0'";
+    t.agent(&format!("echo x >> b/f; echo y >> c/h; {exchange}; mv c d"));
+    t.person("echo mine >> d/f");
+    t.refuses(1, &["d/f"]);
+    let t = Project::new("p02-exchange-other");
+    t.seed(&[("b/f", "f\n"), ("c/h", "h\n")]);
+    t.agent(&format!("echo x >> b/f; echo y >> c/h; {exchange}; mv c d"));
+    t.person("echo mine >> b/h");
+    t.refuses(1, &["b/h"]);
+    let t = Project::new("p02-exchange-alone");
+    t.seed(&[("b/f", "f\n"), ("c/h", "h\n")]);
+    let before = tree_hash(&t.p);
+    t.agent(&format!("echo x >> b/f; echo y >> c/h; {exchange}; mv c d"));
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+/// Point 3: an undo made the folder again, and another undo did again.
+#[test]
+fn p03_a_folder_that_undos_made_again_several_times() {
+    for person in [false, true] {
+        let t = Project::new("p03");
+        let before = tree_hash(&t.p);
+        t.agent("mkdir -p a/b; echo g > a/b/g");
+        if person {
+            t.person("echo mine > a/b/m");
+        }
+        for id in [2, 3, 4] {
+            t.agent("rm -r a");
+            t.undo([id]);
+        }
+        t.agent("mv a z");
+        t.undo([5]);
+        if person {
+            t.refuses(1, &["a/b/m"]);
+        } else {
+            t.undo([1]);
+            assert_tree(&before, &t.p);
+        }
+    }
+}
+
+/// Point 3: a folder that the person made stands for none, also when an undo
+/// looked at it, and also when a hold put a file into it.
+#[test]
+fn p03_a_folder_that_the_person_made_again() {
+    let t = Project::new("p03-person");
+    t.seed(&[("b/f", "f\n")]);
+    t.agent("mkdir a; echo g > a/g");
+    t.person("rm -r a; mkdir a; echo mine > a/g");
+    t.agent("echo x > a/x");
+    t.undo([2]);
+    t.refuses(1, &["a", "a/g"]);
+}
+
+/// Point 4: newer work at any depth, and none in a folder that only changed.
+#[test]
+fn p04_a_folder_that_the_command_made_holds_only_its_own_names() {
+    let t = Project::new("p04");
+    let before = tree_hash(&t.p);
+    t.agent("mkdir -p a/b/c; echo g > a/b/c/g; mkdir a/d; mv a/b/c a/d/c");
+    t.agent("echo x > a/d/c/x; echo x > a/b/x");
+    t.undo([2]);
+    t.person("mkdir -p a/d/c/mine/deep; echo mine > a/d/c/mine/deep/m");
+    t.refuses(1, &["a/d/c/mine"]);
+    t.person("rm -r a/d/c/mine");
+    t.agent("echo x > a/d/c/x");
+    t.undo([3]);
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+/// Point 4: names are bytes. A name that the records write in another way is
+/// still the command's own.
+#[test]
+fn p04_names_that_are_not_plain_text() {
+    let t = Project::new("p04-bytes");
+    let before = tree_hash(&t.p);
+    let odd = r"n=$(printf 'o\tdd \n%%41\377x')";
+    t.agent(&format!(
+        "{odd}; mkdir -p \"s/$n\"; echo g > \"s/$n/$n\"; mv s r"
+    ));
+    t.person("echo x > r/x; rm r/x");
+    t.agent(&format!("{odd}; echo x > \"r/$n/x\""));
+    t.undo([2]);
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+    t.agent(&format!("{odd}; mkdir -p \"s/$n\"; mv s r"));
+    t.person(&format!("{odd}; echo mine > \"r/$n/$n\""));
+    let after = tree_hash(&t.p);
+    let o = t.saqta(&["undo", "3"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains(REFUSAL),
+        "{}",
+        text(&o)
+    );
+    assert_tree(&after, &t.p);
+}
+
+/// Point 5: the example. The person's file goes along with the folder.
+#[test]
+fn p05_a_file_in_a_folder_that_the_command_only_renamed() {
+    let t = Project::new("p05");
+    t.seed(&[("b/f", "f\n")]);
+    t.agent("mv b u");
+    t.person("echo A > u/.env");
+    t.held("rm -rf u; mkdir u; echo q > u/z");
+    t.undo([2, 1]);
+    assert_eq!(t.read("b/.env"), "A\n");
+    assert_eq!(t.read("b/f"), "f\n");
+}
+
+/// Sessions with nobody else at work. `held` ones end with a deletion that a
+/// rule holds.
+const ALONE: &[&[&str]] = &[
+    &[
+        "mkdir -p s/t; echo gen > s/t/g; mv s r",
+        "echo x > r/t/x; rm r/t/g",
+        "mv r w",
+    ],
+    &["mkdir -p r/t; echo gen > r/t/g", "mv r w; echo x > w/t/x"],
+    &[
+        "echo x >> b/f; mv b a",
+        "echo y >> a/f; mv a c",
+        "rm -rf c",
+        "mkdir c; echo z > c/f",
+    ],
+    &[
+        "cp -r b k; mv k m",
+        "rm -rf m; mkdir m; echo q > m/q",
+        "echo z >> m/q; mv m b/m",
+    ],
+    &[
+        "rm -rf b; mkdir b; echo q > b/z",
+        "echo w > b/f; ln -s f b/l",
+        "mv b/l b/k; mv b y",
+    ],
+    &[
+        "mv b/s/f b/s/g; mv b a",
+        "mv a/s/g a/s/f; rm a/f",
+        "rmdir b 2>/dev/null; mv a/s s; rmdir a",
+    ],
+    &[
+        "python3 -c 'import os; os.truncate(\"b/f\",64); os.rename(\"b\",\"a\")'",
+        "python3 -c 'import os; os.truncate(\"a/f\",3); os.rename(\"a\",\"c\")'",
+        "rm c/f",
+    ],
+    &[
+        "mkdir u; echo g > u/g; echo K=1 > u/h",
+        "mv u v; echo A >> v/h",
+        "rm -rf v",
+        "mkdir v",
+    ],
+    // The second one changes k/s under a name that it only has in between.
+    &["cp -r b k; rm -rf k/s; mkdir k/s", "mv k b/u; mv g b/u/s/g"],
+    // Held.
+    &[
+        "mkdir u; echo g > u/g; mv b u/b",
+        "rm -rf u; mkdir u; echo q > u/z",
+    ],
+    &["echo x >> b/f; mv b e; rm e/.env"],
+    &[
+        "echo x >> b/f; mv b e; rm e/.env; mv e h",
+        "echo y >> h/f || echo y >> b/f",
+    ],
+    &[
+        "mv b u",
+        "rm -rf u; mkdir u; echo q > u/z",
+        "mv u w; echo n > w/n",
+    ],
+];
+
+fn alone(name: &str) -> Project {
+    let t = Project::new(name);
+    t.seed(&[
+        ("b/f", "8 bytes\n"),
+        ("b/s/f", "f\n"),
+        ("b/.env", "KEY=1\n"),
+        ("g", "g\n"),
+    ]);
+    t
+}
+
+/// Point 6: newest first, plain undos never refuse and give the exact tree.
+#[test]
+fn p06_undo_newest_first_gives_the_exact_tree() {
+    let mut holds = 0;
+    for commands in ALONE {
+        let t = alone("p06");
+        if !python(&t.s) {
+            return;
+        }
+        let mut before = Vec::new();
+        for command in *commands {
+            before.push(tree_hash(&t.p));
+            holds += usize::from(t.exec(command).status.code() == Some(77));
+        }
+        for (at, before) in before.iter().enumerate().rev() {
+            t.undo([at as u64 + 1]);
+            assert_tree(before, &t.p);
+        }
+    }
+    assert!(holds >= 4, "{holds} holds");
+}
+
+/// Point 7 is part of every case above (`forced`). Here: several at once.
+#[test]
+fn p07_force_keeps_every_newer_version() {
+    let t = Project::new("p07");
+    t.agent("mkdir -p s/t; echo gen > s/t/g; echo two > s/two; mv s r");
+    t.person("echo mine > r/t/m; echo changed >> r/two");
+    let folder = t.forced(1, "mine\n");
+    assert!(contents(&folder).contains(&"two\nchanged\n".to_owned()));
+    assert!(!t.p.join("r").exists() && !t.p.join("s").exists());
+}
+
+/// Point 8: what a hold puts back in a folder that the command renamed.
+#[test]
+fn p08_a_hold_after_a_renamed_folder_works_as_before() {
+    let t = alone("p08");
+    let before = tree_hash(&t.p);
+    t.held("echo x >> b/f; mv b e; rm e/.env");
+    let env: Vec<_> = ["b/.env", "e/.env"]
+        .iter()
+        .filter(|n| t.p.join(n).exists())
+        .collect();
+    assert_eq!(env.len(), 1);
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+/// Point 9: records without the states at final names, as main made them.
+#[test]
+fn p09_a_record_without_the_states_at_final_names() {
+    for (command, work, newer) in [
+        (
+            "mkdir -p s/t; echo gen > s/t/g; mv s r",
+            "echo mine > r/t/m",
+            "r/t/m",
+        ),
+        (
+            "mkdir -p s/t; echo gen > s/t/g; mv s r",
+            "echo mine >> r/t/g",
+            "r/t/g",
+        ),
+        ("echo x >> b/f; mv b a", "echo mine >> a/f", "a/f"),
+        ("echo x > b/n; mv b a", "echo mine >> a/n", "a/n"),
+        ("mv b/s/f b/s/g; mv b a", "echo mine > a/s/f", "a/s/f"),
+        (
+            "mkdir -p w/x/y; mv w/x z; rmdir w",
+            "echo mine > z/y/m",
+            "z/y/m",
+        ),
+    ] {
+        let t = alone("p09");
+        t.agent(command);
+        t.as_before_0074(1);
+        t.person(work);
+        t.refuses(1, &[newer]);
+        // Without that work, undo gives the exact tree.
+        let t = alone("p09-alone");
+        let before = tree_hash(&t.p);
+        t.agent(command);
+        t.as_before_0074(1);
+        t.undo([1]);
+        assert_tree(&before, &t.p);
+    }
+}
+
+/// Point 9: the undo of an earlier command moved the folder since.
+#[test]
+fn p09_a_record_without_states_after_an_earlier_undo() {
+    for old in [false, true] {
+        let t = Project::new("p09-moved");
+        t.seed(&[("d/q/f", "f\n")]);
+        t.agent("mv d e");
+        t.agent("mkdir -p e/q/s/t; echo g > e/q/s/t/g; mv e/q/s e/q/r");
+        if old {
+            t.as_before_0074(2);
+        }
+        t.person("echo mine > e/q/r/t/m");
+        t.undo([1]);
+        assert_eq!(t.read("d/q/r/t/m"), "mine\n");
+        t.refuses(2, &["d/q/r/t/m"]);
+    }
+}
+
+/// Only the time of a folder changed: that is no work of anyone.
+#[test]
+fn p06_a_folder_whose_time_changed_does_not_stop_undo() {
+    let t = alone("p06-time");
+    let before = tree_hash(&t.p);
+    t.agent("mkdir -p s/t; echo gen > s/t/g; mv s r; mv b/s b/t; mv b c");
+    t.person("echo x > r/t/x; rm r/t/x; echo x > c/t/x; rm c/t/x");
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+
+    let t = Project::new("p06-clone-index");
+    t.seed(&[("b/f", "f\n")]);
+    t.person("git add -A; git -c user.name=a -c user.email=a@example.invalid commit -qm a");
+    t.agent("git clone -q . c1; mv c1 c2");
+    // A clone shares its object files, and git sets their time again.
+    t.person("for o in .git/objects/??/*; do touch -c $o; done");
+    t.person("cp c2/.git/index i; mv i c2/.git/index");
+    t.undo([1]);
+    assert!(!t.p.join("c2").exists());
+}
+
+/// Point 10: with nobody else at work, undo of a killed command works.
+#[test]
+fn p10_undo_of_a_killed_command() {
+    for (name, files, command, ..) in CUT {
+        let t = Project::new(&format!("p10-{name}"));
+        t.seed(files);
+        let before = tree_hash(&t.p);
+        t.cut(command);
+        t.undo([1]);
+        assert_tree(&before, &t.p);
+    }
+}
+
+/// Point 10: a program that went on writing to an open file looks like a
+/// person who did.
+#[test]
+fn p10_a_killed_command_that_went_on_writing() {
+    let t = Project::new("p10-writes");
+    t.seed(&[("f", "f\n")]);
+    std::thread::sleep(Duration::from_millis(50));
+    t.cut_before("exec 3>>f; echo one >&3; sleep 0.1", "echo two >&3");
+    assert_eq!(t.read("f"), "f\none\ntwo\n");
+    t.refuses(1, &["f"]);
+    t.forced(1, "f\none\ntwo\n");
+    assert_eq!(t.read("f"), "f\n");
+}
+
+/// Point 10 with a file that grew without a kept copy: its first bytes come
+/// from the grown file, but never from what a person wrote over it.
+#[test]
+fn p10_a_file_that_grew_before_the_kill() {
+    for (command, name) in [
+        ("python3 -c 'import os; os.truncate(\"b/f\",64)'", "b/f"),
+        (
+            "python3 -c 'import os; os.truncate(\"b/f\",64); os.rename(\"b\",\"a\")'",
+            "a/f",
+        ),
+    ] {
+        for work in ["", "over", "append"] {
+            let t = alone("p10-grew");
+            if !python(&t.s) {
+                return;
+            }
+            let before = tree_hash(&t.p);
+            t.cut(command);
+            if work.is_empty() {
+                t.undo([1]);
+                assert_tree(&before, &t.p);
+                continue;
+            }
+            let to = if work == "over" { "1<>" } else { ">>" };
+            t.person(&format!("printf %07001d 7 {to} {name}"));
+            t.refuses(1, &[name]);
+            let mine = t.read(name);
+            let o = t.saqta(&["undo", "1", "--force"]);
+            let kept = contents(&t.home().join("q/main")).contains(&mine);
+            let there = contents(&t.p).contains(&mine);
+            assert!(kept || there, "{}", text(&o));
+            let now = fs::read(t.p.join("b/f")).unwrap_or_default();
+            assert!(
+                !now.starts_with(b"0000") || now.len() > 7000,
+                "{now:?}: {}",
+                text(&o)
+            );
+        }
+    }
+}
+
+/// Point 12: a killed and resumed undo leaves the same as one without a kill,
+/// also for the undo after it.
+#[test]
+fn p12_a_killed_undo_leaves_the_same_record() {
+    for person in [false, true] {
+        let ends = [
+            ("SAQTA_TEST_ABORT_UNDO_FINALIZE", 1),
+            ("SAQTA_TEST_ABORT_UNDO_MARKED", 1),
+        ];
+        let steps = (1..100).map(|step| ("SAQTA_TEST_ABORT_AFTER", step));
+        let mut kills = 0;
+        for (point, value) in ends.into_iter().chain(steps) {
+            let t = Project::new("p12");
+            let before = tree_hash(&t.p);
+            t.agent("mkdir -p a/b; echo g > a/b/g; mv a c");
+            if person {
+                t.person("echo mine > c/b/m");
+            }
+            let after = tree_hash(&t.p);
+            t.agent("rm -r c/b/g; mv c d; rm -r d; mkdir d; echo x > d/x");
+            let killed = t.killed(2, (point, &value.to_string()));
+            if killed {
+                t.ok(&["undo", "2", "--resume"]);
+            }
+            assert_tree(&after, &t.p);
+            if person {
+                t.refuses(1, &["c/b/m"]);
+            } else {
+                t.undo([1]);
+                assert_tree(&before, &t.p);
+            }
+            if !killed {
+                break;
+            }
+            kills += 1;
+        }
+        assert!((6..99).contains(&kills), "{kills} kills");
+    }
+}
+
+/// Point 13: a rename makes a path longer than the kernel takes at once.
+#[test]
+fn p13_a_path_that_became_too_long() {
+    let deep = vec!["d".repeat(190); 19].join("/");
+    let long = "l".repeat(240);
+    let command =
+        format!("mkdir -p s/{deep} && echo g > s/{deep}/g && echo two > s/two && mv s {long}");
+    let look = |t: &Project, script: &str| {
+        let into = vec![format!("cd {}", "d".repeat(190)); 19].join(" && ");
+        t.person(&format!("cd {long} && {into} && {script}"));
+    };
+    let t = Project::new("p13");
+    assert!(
+        t.p.as_os_str().len() + deep.len() < 4000,
+        "the project's path is too long for this test"
+    );
+    t.agent(&command);
+    look(&t, "test -f g");
+    // Every other path has its state, and the command has its end.
+    let shown = shown(&t.s, 1);
+    assert_eq!(shown["status"], "finished");
+    t.undo([1]);
+    assert!(!t.p.join("s").exists() && !t.p.join(&long).exists());
+
+    let t = Project::new("p13-newer");
+    t.agent(&command);
+    look(&t, "echo mine > m");
+    let o = t.saqta(&["undo", "1"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && said.contains(REFUSAL),
+        "{}",
+        text(&o)
+    );
+    assert!(said.lines().any(|l| l.ends_with("/m")), "{}", text(&o));
+    look(&t, "test -f m");
+}
+
+/// Point 13: Saqta could not read the state at one final name.
+#[test]
+fn p13_a_final_name_whose_state_is_unknown() {
+    for (work, newer) in [
+        ("true", None),
+        ("echo mine >> r/t/g", Some("r/t/g")),
+        ("echo mine >> r/two", Some("r/two")),
+    ] {
+        let mut t = Project::new("p13-unknown");
+        let before = tree_hash(&t.p);
+        t.s.env
+            .insert("SAQTA_TEST_SNAPSHOT_FAIL".into(), "r/t/g".into());
+        t.agent("mkdir -p s/t; echo gen > s/t/g; echo two > s/two; mv s r");
+        t.s.env.remove(OsStr::new("SAQTA_TEST_SNAPSHOT_FAIL"));
+        t.person(work);
+        match newer {
+            Some(newer) => t.refuses(1, &[newer]),
+            None => {
+                t.undo([1]);
+                assert_tree(&before, &t.p);
+            }
+        }
+    }
+}
+
+// --------------------------------------- found by the random sessions
+
+/// An older version stands at another name of the file: undo 1 brought it
+/// back there, and command 2 never had it.
+#[test]
+fn n1_another_name_of_a_file_holds_an_older_version() {
+    for undo in [&["undo", "2"][..], &["undo", "2", "--force"]] {
+        let t = Project::new("n1");
+        t.seed(&[
+            ("a/f", "in a/f\n"),
+            ("a/.env", "A\n"),
+            ("b/f", "in b/f\n"),
+            ("b/s/f", "in b/s/f\n"),
+        ]);
+        let empty = "python3 -I -S -c 'import os; os.truncate(\"b/s/u/f\", 0)'";
+        t.agent(&format!("mv -T a b/s/u; {empty}"));
+        t.agent(empty);
+        t.held("rm -rf b/s; mkdir b/s; echo t2 > b/s/f");
+        t.ok(&["undo", "1", "--force"]);
+        assert_eq!(t.read("a/f"), "in a/f\n");
+        t.ok(&["undo", "3", "--force"]);
+        let o = t.ok(undo);
+        assert_eq!(t.read("a/f"), "in a/f\n", "{}", text(&o));
+    }
+}
+
+const COPIED_AND_REMOVED: &str = "cp -rT a u; mv -T a u/u; rm -rf u";
+
+/// A project where the hold of a command took back its new folder `u`.
+fn taken_away(name: &str, rest: &str) -> (Project, BTreeMap<Vec<u8>, u64>) {
+    let t = Project::new(name);
+    t.seed(&[("a/f", "in a/f\n"), ("a/.env", "A\n")]);
+    let before = tree_hash(&t.p);
+    t.held(&format!("{COPIED_AND_REMOVED}{rest}"));
+    assert_tree(&before, &t.p);
+    (t, before)
+}
+
+#[test]
+fn n2a_files_made_in_a_folder_that_a_hold_took_away() {
+    let (t, before) = taken_away("n2a", "");
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+#[test]
+fn n2b_a_file_in_a_folder_that_the_command_made_again() {
+    let (t, before) = taken_away("n2b", "; mkdir u; echo t1 > u/f");
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+/// Commands that a hold took a folder `u` away from, and that moved something
+/// out of it or into it, or changed a file through a name in it.
+const ACROSS: [&str; 9] = [
+    "cp -rT a u; mv -T a u/u; mv u/f z; rm -rf u",
+    "cp -rT a u; mv -T a u/u; rm -rf u; mkdir u; echo t1 > u/f; mv u/f z",
+    "cp -rT a u; mv -T a u/u; rm -rf u; mkdir u; cp free u/n; mv u/n free",
+    "cp -rT a u; mv -T a u/u; mkdir u/k; echo 1 > u/k/n; mv u/k k; echo 2 > k/m; rm -rf u",
+    "cp -rT a u; mv -T a u/u; mv d u/d; mv u/d d2; rm -rf u",
+    "mkdir u; mv g u/g; mv a u/a; rm -rf u",
+    "mkdir u; mv d u/d; mv a u/a; rm -rf u",
+    "mkdir -p u/v; ln g u/v/g; echo more >> u/v/g; mv a u/a; rm -rf u",
+    "rm -rf a; mkdir a; echo 1 > a/n; mv a/n z; rm -rf a",
+];
+
+fn moved_across(name: &str, script: &str) -> (Project, BTreeMap<Vec<u8>, u64>) {
+    let t = Project::new(name);
+    t.seed(&[
+        ("a/f", "in a/f\n"),
+        ("a/.env", "A\n"),
+        ("d/one", "d1\n"),
+        ("g", "g\n"),
+        ("free", "free\n"),
+    ]);
+    // In a commit: the hold doesn't put them back.
+    t.person(
+        "git add d g && git -c user.name=n -c user.email=n@example.org \
+         -c commit.gpgsign=false commit -qm one",
+    );
+    let before = tree_hash(&t.p);
+    t.held(script);
+    (t, before)
+}
+
+#[test]
+fn n2_things_that_moved_across_the_border_of_the_folder() {
+    for script in ACROSS {
+        let (t, before) = moved_across("n2-across", script);
+        t.undo([1]);
+        assert_tree(&before, &t.p);
+    }
+}
+
+/// Point 12: also when the undo is killed at any step.
+#[test]
+fn n2_a_killed_undo_across_the_border_of_the_folder() {
+    for script in [ACROSS[0], ACROSS[1], ACROSS[5]] {
+        for steps in 1.. {
+            let (t, before) = moved_across("n2-killed", script);
+            let steps = steps.to_string();
+            let killed = t.killed(1, ("SAQTA_TEST_ABORT_AFTER", &steps));
+            if killed {
+                t.ok(&["undo", "1", "--resume"]);
+            }
+            assert_tree(&before, &t.p);
+            if !killed {
+                break;
+            }
+        }
+    }
+}
+
+/// The hold was released: undo of the release and of the command, in both
+/// orders.
+#[test]
+fn n2_a_release_in_between() {
+    for script in [ACROSS[0], ACROSS[1], ACROSS[2], ACROSS[5]] {
+        for order in [[2, 1], [1, 2]] {
+            let (t, before) = moved_across("n2-release", script);
+            t.ok(&["release", "1"]);
+            t.undo(order);
+            assert_tree(&before, &t.p);
+        }
+    }
+}
+
+/// A file from before the command that went away with the folder is no work
+/// of the command: a plain undo says that it is missing.
+#[test]
+fn n2_a_file_from_before_that_went_with_the_folder() {
+    let (t, _) = moved_across(
+        "n2-before",
+        "cp -rT a u; mv -T a u/u; rm -rf u; mkdir u; mv g u/g",
+    );
+    t.refuses(1, &["u/g"]);
+}
+
+/// A person's new file at the name of one that went with the folder.
+#[test]
+fn n2_a_persons_file_where_a_hold_took_a_folder_away() {
+    for rest in ["", "; mkdir u; echo t1 > u/f"] {
+        for name in ["u/f", "u/.env", "u/mine"] {
+            for undo in [&["undo", "1"][..], &["undo", "1", "--force"]] {
+                let (t, _) = taken_away("n2-person", rest);
+                t.person(&format!("mkdir u; echo mine > {name}"));
+                let mine = tree_hash(&t.p);
+                let o = t.saqta(undo);
+                assert_eq!(mine, tree_hash(&t.p), "{rest} {undo:?}: {}", text(&o));
+            }
+        }
+    }
+}
+
+// ------------------------------------------------ the record of folders
+
+const FOLDERS: &str = "undo-folders.log";
+
+/// gc keeps the record as small as the commands that are left need it.
+#[test]
+fn folders_gc_keeps_the_record_small() {
+    let t = Project::new("folders-gc");
+    t.seed(&[("k/f", "f\n")]);
+    let before = tree_hash(&t.p);
+    t.agent("mkdir -p a/b; echo g > a/b/g");
+    for id in 2..12 {
+        t.agent("rm -r a k");
+        t.undo([id]);
+    }
+    let lines = || {
+        fs::read_to_string(t.home().join(FOLDERS))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(lines(), 30);
+    // A dry run changes nothing.
+    t.ok(&["gc", "--dry-run"]);
+    assert_eq!(lines(), 30);
+    t.ok(&["gc"]);
+    // One for each folder of the only command that can be undone.
+    assert_eq!(lines(), 2);
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+    t.ok(&["gc"]);
+    assert_eq!(lines(), 0);
+}
+
+/// A line that a full disk cut off says nothing and does not spoil the next.
+#[test]
+fn folders_a_line_that_was_cut_off() {
+    use std::io::Write;
+    let t = Project::new("folders-cut");
+    let before = tree_hash(&t.p);
+    t.agent("mkdir a; echo g > a/g");
+    t.agent("rm -r a");
+    t.undo([2]);
+    let log = t.home().join(FOLDERS);
+    let mut open = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    open.write_all(b"{\"new\":{\"dev\":1").unwrap();
+    t.agent("rm -r a");
+    t.undo([3, 1]);
+    assert_tree(&before, &t.p);
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+// ------------------------------------------------------- another version
+
+/// Records of one version read by another. `SAQTA_OLD_BIN` names a debug
+/// build from before decision 0074.
+fn old_build() -> Option<PathBuf> {
+    let old = std::env::var_os("SAQTA_OLD_BIN").map(PathBuf::from);
+    if old.is_none() {
+        note("SKIP: SAQTA_OLD_BIN names no older build");
+    }
+    old
+}
+
+impl Project {
+    /// Run one agent command or undo with the build `saqta`.
+    fn with(&self, saqta: &Path, args: &[&str]) -> Output {
+        std::thread::sleep(Duration::from_millis(10));
+        let mut c = self.s.command(saqta);
+        c.args(args).current_dir(&self.p);
+        run(c)
+    }
+}
+
+/// Run `commands` with one build and undo them newest first with another.
+/// Returns how each undo ended and the tree after it.
+fn made_and_undone(commands: &[&str], made: &Path, undone: &Path) -> Vec<(Option<i32>, bool)> {
+    let t = alone("mixed");
+    let mut before = Vec::new();
+    for command in commands {
+        before.push(tree_hash(&t.p));
+        t.with(made, &["exec", "--session", "newer", "-c", command]);
+    }
+    let mut found = Vec::new();
+    for (at, before) in before.iter().enumerate().rev() {
+        let o = t.with(undone, &["undo", &(at + 1).to_string()]);
+        found.push((o.status.code(), tree_hash(&t.p) == *before));
+        if !o.status.success() {
+            break;
+        }
+    }
+    found
+}
+
+/// The sessions in `ALONE` whose folder a hold of the old build made again.
+const HELD_BY_OLD: [usize; 4] = [2, 3, 9, 12];
+
+/// Point 11, and the other way round.
+#[test]
+fn p11_records_of_an_older_build_and_for_it() {
+    let Some(old) = old_build() else { return };
+    let new = Path::new(BIN);
+    let (mut better, mut refused) = (0, Vec::new());
+    for (at, commands) in ALONE.iter().enumerate() {
+        let its_own = made_and_undone(commands, &old, &old);
+        let of_new = made_and_undone(commands, new, &old);
+        assert_eq!(
+            of_new, its_own,
+            "the old build reads the new records: {commands:?}"
+        );
+        let of_old = made_and_undone(commands, &old, new);
+        let all = vec![(Some(0), true); commands.len()];
+        if of_old == all {
+            better += usize::from(its_own != all);
+        } else {
+            refused.push(at);
+        }
+    }
+    note(format!(
+        "{better} sessions that only the new build undoes, {refused:?} refused"
+    ));
+    // There the hold of the old build made a folder again, and nothing says
+    // for which one it stands. It could be the person's, as in A5.
+    assert_eq!(refused, HELD_BY_OLD);
+    // B1 and B2 refuse on records that the old build made.
+    for (command, work, newer) in [
+        (
+            "mkdir -p s/t; echo gen > s/t/g; mv s r",
+            "echo mine > r/t/m",
+            "r/t/m",
+        ),
+        (
+            "mkdir -p s/t; echo gen > s/t/g; mv s r",
+            "echo mine >> r/t/g",
+            "r/t/g",
+        ),
+        ("echo x >> b/f; mv b a", "echo mine >> a/f", "a/f"),
+        ("echo x > b/n; mv b a", "echo mine >> a/n", "a/n"),
+    ] {
+        let t = alone("mixed-newer");
+        assert_success(&t.with(&old, &["exec", "--session", "newer", "-c", command]));
+        t.person(work);
+        t.refuses(1, &[newer]);
+    }
+}

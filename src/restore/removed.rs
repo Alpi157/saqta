@@ -4,6 +4,7 @@ use std::ops::RangeBounds;
 
 /// For each name, the commands that took something away from it. The caller
 /// chooses how a command is marked: by its number, or by when it started.
+/// What a command's hold took back took nothing away.
 #[derive(Default)]
 pub(super) struct Removed(HashMap<PathBuf, BTreeSet<u64>>);
 
@@ -37,14 +38,12 @@ impl Removed {
             return removed;
         };
         for folder in entries.flatten().map(|entry| entry.path()) {
-            let started = journal::read_json_optional::<journal::Meta>(&folder.join("meta"))
-                .ok()
-                .flatten()
-                .map(|meta| meta.start_ns);
-            if let Some(started) = started.filter(|&at| at > since)
-                && let Ok(effects) = journal::read_effects(&folder)
+            let meta = journal::read_json_optional::<journal::Meta>(&folder.join("meta"));
+            if let Ok(Some(meta)) = meta
+                && meta.start_ns > since
+                && let Ok(other) = others::read(home, meta.id)
             {
-                removed.add(started, &effects);
+                removed.add(meta.start_ns, &other.applied);
             }
         }
         removed
