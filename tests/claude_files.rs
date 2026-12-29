@@ -532,6 +532,17 @@ fn birth_is_seen_by_later_session_commands(mut p: Probe) {
         String::from_utf8_lossy(&o.stderr)
     );
     assert_eq!(read(&p.project.join(".env.prod")), b"TOKEN=person\n");
+    // So is a new file at the path of a Write that nobody reported.
+    let pre = p.retarget(p.pre("toolu_fixture04"), "toolu_gone", ".env.dev");
+    assert_eq!(p.hook(&pre), "");
+    p.set_call(p.id_of("toolu_gone"), |c| {
+        c["claude_pid"] = json!(reaped_pid())
+    });
+    fs::write(p.project.join(".env.dev"), b"TOKEN=person\n").unwrap();
+    p.quiet(&p.event("SessionStart"));
+    let o = p.exec(S1, "rm .env.dev");
+    assert_eq!(o.status.code(), Some(77));
+    assert_eq!(read(&p.project.join(".env.dev")), b"TOKEN=person\n");
 }
 
 // fixture05 ran after fixture02 in the probe: its originalFile is
@@ -912,9 +923,260 @@ fn write_without_post_tool_use_is_recorded() {
             .quarantine(id)
             .join(shown["effects"][0]["quarantine"].as_str().unwrap());
         assert_eq!(read(&copy), before);
-        assert_success(&p.undo(id));
-        assert_eq!(read(path), before);
+        // Nobody reported the write, so it can be the person's.
+        undo_of_an_unreported_edit(&p, id, path, Some(before));
     }
+}
+
+// The files with these bytes in undo's recovery folder of a command.
+fn recovered(p: &Probe, id: u64, bytes: &[u8]) -> usize {
+    let mut found = 0;
+    let mut stack: Vec<PathBuf> = fs::read_dir(p.home.join("q/main"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            name.starts_with(&format!("undo-{id}-"))
+        })
+        .collect();
+    while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            stack.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else if fs::read(&path).is_ok_and(|b| b == bytes) {
+            found += 1;
+        }
+    }
+    found
+}
+
+// Plain undo changes nothing and says why. --force puts the old version back
+// and keeps the one that was there.
+fn undo_of_an_unreported_edit(p: &Probe, id: u64, path: &Path, before: Option<&[u8]>) {
+    let current = read(path);
+    let shown = p.show(id);
+    let folder = p
+        .home
+        .join("q/main")
+        .join(format!("undo-{id}-{}", shown["meta"]["start_ns"]));
+    let refusal = format!(
+        "Claude Code never reported this edit, so the file may hold your own change:\n{}\nRun `saqta undo {id} --force` to put the old version back. The current file is moved to {} first.",
+        fs::canonicalize(path).unwrap().display(),
+        fs::canonicalize(&p.home)
+            .unwrap()
+            .join(folder.strip_prefix(&p.home).unwrap())
+            .display(),
+    );
+    let o = p.saqta(&["undo", &id.to_string(), "--dry-run"]);
+    assert_success(&o);
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(said.contains(&refusal), "{said}");
+    let o = p.undo(id);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(125), "{err}");
+    assert!(err.trim_end().ends_with(&refusal), "{err}\n{refusal}");
+    assert!(err.trim_end().lines().count() <= 5, "{err}");
+    assert_eq!(read(path), current);
+    assert_eq!(recovered(p, id, &current), 0);
+
+    assert_success(&p.saqta(&["undo", &id.to_string(), "--force"]));
+    match before {
+        Some(before) => assert_eq!(read(path), before),
+        None => assert!(!path.exists()),
+    }
+    assert_eq!(recovered(p, id, &current), 1);
+}
+
+const BEFORE: &[u8] = b"one\ntwo\nthree\n";
+const WRITTEN: &[u8] = b"one\nTWO\nthree\n";
+const YOURS: &[u8] = b"one\nTWO\nthree\nyours\n";
+
+#[test]
+fn an_edit_after_claude_code_died_is_yours() {
+    for (name, wrote, sweep) in [
+        ("files-died-after", true, true),
+        ("files-died-before", false, true),
+        // Undo itself finds the call open.
+        ("files-died-undo", true, false),
+    ] {
+        let p = setup(name);
+        let file = p.project.join("edit-me.txt");
+        assert_eq!(p.hook(&p.pre("toolu_fixture02")), "");
+        let id = p.id_of("toolu_fixture02");
+        if wrote {
+            replace_like_claude(&file, WRITTEN);
+        }
+        p.set_call(id, |c| c["claude_pid"] = json!(reaped_pid()));
+        write_in_place(&file, YOURS);
+        if sweep {
+            p.quiet(&p.event("SessionStart"));
+            assert_eq!(p.status(id), "finished");
+        } else {
+            let o = p.undo(id);
+            assert_eq!(o.status.code(), Some(125));
+            assert_eq!(read(&file), YOURS);
+        }
+        undo_of_an_unreported_edit(&p, id, &file, Some(BEFORE));
+    }
+}
+
+// Replays docs/models/ClaudeFileCalls-any-close-reports.cfg.
+#[test]
+fn a_session_that_ended_during_the_approval() {
+    let p = setup("files-ended-asking");
+    let file = p.project.join("edit-me.txt");
+    // The person edits after the session ended: that is no part of the call.
+    assert_eq!(p.hook(&p.pre("toolu_fixture02")), "");
+    let id = p.id_of("toolu_fixture02");
+    p.quiet(&p.in_session(p.event("SessionEnd"), S1));
+    write_in_place(&file, YOURS);
+    assert_eq!(p.ops(id), Vec::<String>::new());
+    assert_success(&p.undo(id));
+    assert_eq!(read(&file), YOURS);
+    // The person edits while Claude Code still asks.
+    let busy = p.project.join("busy.txt");
+    assert_eq!(p.hook(&p.pre("toolu_fixture19")), "");
+    let id = p.id_of("toolu_fixture19");
+    write_in_place(&busy, b"a\nyours\n");
+    p.quiet(&p.event("SessionEnd"));
+    undo_of_an_unreported_edit(&p, id, &busy, Some(b"a\n"));
+}
+
+// Replays docs/models/ClaudeFileCalls-transcript-reports.cfg. Saqta reads
+// the file only when a later event closes the call.
+#[test]
+fn a_result_in_the_transcript_closes_a_call_but_reports_nothing() {
+    for event in ["UserPromptSubmit", "Stop"] {
+        late_result(event);
+    }
+}
+
+fn late_result(event: &str) {
+    let p = setup("files-transcript-late");
+    let file = p.project.join("edit-me.txt");
+    assert_eq!(p.hook(&p.pre("toolu_fixture02")), "");
+    let id = p.id_of("toolu_fixture02");
+    replace_like_claude(&file, WRITTEN);
+    // PostToolUse and the batch are lost. The result says that it worked.
+    let record = p.fill(&fixture("transcript-file-rejected.jsonl"));
+    let mut record: Value = serde_json::from_str(record.trim()).unwrap();
+    let text = format!(
+        "The file {} has been updated successfully.",
+        file.to_str().unwrap()
+    );
+    record["toolUseResult"] = json!({"filePath": file});
+    let result = &mut record["message"]["content"][0];
+    result["tool_use_id"] = json!("toolu_fixture02");
+    result["content"] = json!(text);
+    result.as_object_mut().unwrap().remove("is_error");
+    fs::write(p.transcript(S1), format!("{record}\n")).unwrap();
+    write_in_place(&file, YOURS);
+    assert_eq!(p.status(id), "pending");
+    p.quiet(&p.in_session(p.event(event), S1));
+    assert_eq!(p.status(id), "finished");
+    undo_of_an_unreported_edit(&p, id, &file, Some(BEFORE));
+}
+
+// Replays docs/models/ClaudeFileCalls-any-batch-reports.cfg.
+#[test]
+fn a_batch_reports_only_the_calls_that_worked() {
+    // The recorded text of each call that worked, without its PostToolUse.
+    for (id, file, now) in [
+        ("toolu_fixture02", "edit-me.txt", WRITTEN),
+        ("toolu_fixture04", "new-dir/fresh.txt", b"hello".as_slice()),
+        ("toolu_fixture05", "edit-me.txt", b"replaced"),
+        ("toolu_fixture12", "nb.ipynb", b"{}"),
+        ("toolu_fixture19", "busy.txt", b"A\n"),
+    ] {
+        let p = setup("files-batch-worked");
+        let file = p.project.join(file);
+        let before = fs::read(&file).ok();
+        assert_eq!(p.hook(&p.pre(id)), "");
+        let command = p.id_of(id);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, now).unwrap();
+        p.quiet(&p.batch(id));
+        assert_eq!(p.show(command)["exit_status"], 0, "{id}");
+        assert_success(&p.undo(command));
+        assert_eq!(fs::read(&file).ok(), before, "{id}");
+    }
+    // The recorded text of each call that didn't, and an unknown one.
+    let answer = |p: &Probe, id: &str| p.batch(id)["tool_calls"][0]["tool_response"].clone();
+    for pick in 0..5 {
+        let p = setup("files-batch-refused");
+        let file = p.project.join("edit-me.txt");
+        assert_eq!(p.hook(&p.pre("toolu_fixture02")), "");
+        let id = p.id_of("toolu_fixture02");
+        write_in_place(&file, YOURS);
+        let mut batch = p.batch("toolu_fixture02");
+        batch["tool_calls"][0]["tool_response"] = match pick {
+            0 => answer(&p, "toolu_fixture07"),
+            1 => answer(&p, "toolu_fixture17"),
+            2 => answer(&p, "toolu_fixture24"),
+            // The text of another file's call.
+            3 => answer(&p, "toolu_fixture19"),
+            _ => json!("Done."),
+        };
+        p.quiet(&batch);
+        assert_eq!(p.show(id)["exit_status"], 1);
+        undo_of_an_unreported_edit(&p, id, &file, Some(BEFORE));
+    }
+}
+
+#[test]
+fn a_failed_call_reports_nothing() {
+    let p = setup("files-failure");
+    let file = p.project.join("edit-me.txt");
+    assert_eq!(p.hook(&p.pre("toolu_fixture02")), "");
+    let id = p.id_of("toolu_fixture02");
+    write_in_place(&file, YOURS);
+    let mut failure = p.post("toolu_fixture02");
+    failure["hook_event_name"] = json!("PostToolUseFailure");
+    failure.as_object_mut().unwrap().remove("tool_response");
+    p.quiet(&failure);
+    undo_of_an_unreported_edit(&p, id, &file, Some(BEFORE));
+}
+
+#[test]
+fn an_unreported_new_file_can_be_yours() {
+    let p = setup("files-unreported-new");
+    let file = p.project.join("new-dir/fresh.txt");
+    assert_eq!(p.hook(&p.pre("toolu_fixture04")), "");
+    let id = p.id_of("toolu_fixture04");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, YOURS).unwrap();
+    p.quiet(&p.in_session(p.event("SessionEnd"), S1));
+    assert_eq!(p.ops(id), ["create", "create"]);
+    undo_of_an_unreported_edit(&p, id, &file, None);
+    assert!(!file.parent().unwrap().exists());
+}
+
+// An older Saqta wrote the same record for every call without a PostToolUse,
+// also when a batch reported it.
+#[test]
+fn an_edit_that_an_older_saqta_closed_without_a_report() {
+    let p = setup("files-older-close");
+    let id = approved_edit(&p);
+    let end = p.folder(id).join("end");
+    let mut record: Value = serde_json::from_slice(&fs::read(&end).unwrap()).unwrap();
+    assert_eq!(record["status"], 0);
+    record["status"] = json!(1 << 8);
+    fs::write(&end, serde_json::to_vec(&record).unwrap()).unwrap();
+    undo_of_an_unreported_edit(&p, id, &p.project.join("edit-me.txt"), Some(BEFORE));
+}
+
+// Undo has no old version to put back here, so there is nothing to refuse.
+#[test]
+fn an_unreported_edit_without_a_kept_version_changes_nothing() {
+    let mut p = setup("files-unreported-gap");
+    p.s.env.insert("SAQTA_MAX_COPY".into(), "1".into());
+    let file = p.project.join("edit-me.txt");
+    assert!(p.hook(&p.pre("toolu_fixture02")).contains("too large"));
+    let id = p.id_of("toolu_fixture02");
+    replace_like_claude(&file, WRITTEN);
+    p.quiet(&p.in_session(p.event("SessionEnd"), S1));
+    assert_eq!(p.ops(id), ["not protected"]);
+    p.undo(id);
+    assert_eq!(read(&file), WRITTEN);
 }
 
 // Replays the counterexample of docs/models/ClaudeFileCalls-prompt-closes-all.cfg:

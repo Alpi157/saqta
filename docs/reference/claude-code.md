@@ -57,9 +57,12 @@ it.
 - Claude Code saves a file by writing a new one and renaming it over the old
   one, so an edit shows as one deletion and one new file. A Write that makes
   folders records them too, and undo removes them.
-- A call is `pending` until Claude Code reports it finished, and undo refuses
-  it. A call you reject, or one that fails, shows exit code 1 and changes
-  nothing.
+- A call is `pending` until it is over, and undo refuses it. A call you reject,
+  or one that fails, shows exit code 1 and changes nothing.
+- When Claude Code never reports that an edit finished, for example because it
+  was closed, Saqta can't tell its change from yours. The call shows exit code
+  1, and plain `saqta undo ID` refuses if the file changed. `--force` puts the
+  old version back and keeps the current one in undo's recovery folder.
 - The rules don't apply to file edits: they're kept for undo, never held.
   Claude Code's own checkpoints cover them too.
 

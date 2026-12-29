@@ -8,31 +8,32 @@ prompt. A rejected, refused or failed call can send no further event.
 
 ## Decision
 
-PreToolUse opens a journal and keeps a copy of the target, as supervised capture
-does. When a closing event proves the call is over (PostToolUse, a batch, Stop,
-SubagentStop, a transcript result, SessionEnd, or Claude Code gone), Saqta
-observes the file. Unchanged bytes and mode record nothing. The same inode with
-new content is a modify. Anything else is a delete of the kept version, then a
-create. A path that existed with no copy can only be "not protected". A copy is
-never dropped while the call could still write. Until it closes, the command is
+PreToolUse opens a journal and keeps a copy of the target. When an event proves
+the call is over (PostToolUse, a batch, Stop, SubagentStop, a transcript result,
+SessionEnd, or Claude Code gone), Saqta observes the file. Unchanged bytes and
+mode record nothing. The same inode is a modify, anything else a delete and a
+create. A path with no copy is "not protected". Until it closes, the command is
 "pending" and undo refuses it.
 
-Claude Code's `originalFile` shows what it replaced. If it differs from the kept
-copy, the file changed while the prompt waited. Saqta keeps both: the effects
-use the kept version, and Claude Code's text goes to `replaced-<seq>` with a
-warning.
+Only an event right after the write reports it: PostToolUse, or a batch whose
+text for the call is a recorded success text. A transcript result only closes
+it. Saqta reads it, and the file, at the next prompt, so your changes since the
+write would count as Claude's. Without a report the end state is unknown
+([0050](0050-saqtas-own-failures-after-a-command.md)): plain undo refuses,
+`--force` keeps both versions.
+
+If `originalFile` differs from the kept copy, the file changed while the prompt
+waited. Claude Code's text goes to `replaced-<seq>` with a warning.
 
 ## Alternatives considered
 
-- A staging area: a second copy store beside journals and gc.
-- Deciding by events: a rejection sends no event, so a lost copy is possible.
-- A pre-image built from `originalFile`: fabricated metadata breaks undo's
-  identity checks and gc's pre-image checks.
-- Hard links instead of copies: exact for in-place concurrent changes, but they
-  need alias freezing, which no hook can do.
+- Deciding by events: a rejection sends none, so a lost copy is possible.
+- A pre-image built from `originalFile`: fabricated metadata breaks undo.
+- Hard links instead of copies: they need alias freezing.
 
 ## Consequences
 
-Every changing call is one undoable command. Undo of a stale edit also removes
-the person's change. A call stays pending if Claude Code
-crashes, until the next session starts, gc runs, or undo finds it gone.
+Undo of a stale edit also removes the person's change. A batch that closes a
+call whose PostToolUse was lost leaves a short gap between the write and the
+batch: a change in it counts as Claude's. New wording in Claude Code makes undo
+refuse. A crashed call stays pending until the next session, gc or undo.

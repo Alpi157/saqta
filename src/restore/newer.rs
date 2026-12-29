@@ -23,6 +23,8 @@ pub struct Ended {
     pub own: HashSet<PathBuf>,
     /// The command is the release of a hold.
     pub release: bool,
+    /// Files of a Claude Code edit that nobody reported.
+    pub unreported: Vec<String>,
 }
 
 /// Something that the command touched, or a name that it left empty.

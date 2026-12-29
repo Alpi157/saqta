@@ -14,21 +14,26 @@ config and its outcome.
 
 One file, one call on the main thread, one in a background subagent, and a
 person who can change the file at any time. Claude Code can reject, refuse,
-approve, write, lose a PostToolUse hook run, end a turn, exit, or crash.
+approve, write, lose a PostToolUse or PostToolBatch hook run, end a turn, exit,
+or crash.
 
 | Rule | Meaning |
 |---|---|
 | NeverDropWhileWritable | A copy is never dropped while its call could still write. |
 | EveryWriteIsKept | Every write the tool made has its old version journaled. |
+| YourLateEditsStayYours | A plain undo takes back only what the tool wrote, never a change you made after Claude Code's last chance to report the call. |
 | NothingLeftOpen | Once Claude Code is gone and a later session started, no call is open. |
 
 | Config | Design | TLC must report |
 |---|---|---|
-| ClaudeFileCalls.cfg | As built | No error (about 6,000 states) |
+| ClaudeFileCalls.cfg | As built | No error (about 14,000 states) |
 | ClaudeFileCalls-decide-by-event.cfg | Trust the closing event instead of looking at the file | EveryWriteIsKept |
 | ClaudeFileCalls-prompt-closes-all.cfg | UserPromptSubmit closes every open call | NeverDropWhileWritable |
 | ClaudeFileCalls-stop-closes-all.cfg | Stop closes every open call | NeverDropWhileWritable |
 | ClaudeFileCalls-no-gone-sweep.cfg | Nothing closes a crashed session's calls | NothingLeftOpen |
+| ClaudeFileCalls-any-close-reports.cfg | Every closing event counts as a report | YourLateEditsStayYours |
+| ClaudeFileCalls-any-batch-reports.cfg | A batch reports every call it lists, also a refused one | YourLateEditsStayYours |
+| ClaudeFileCalls-transcript-reports.cfg | A good result in the transcript counts as a report | YourLateEditsStayYours |
 
 ## ClaudeMarkers: Claude's Bash commands and your own (ADR 0028, 0029, 0030, 0032)
 
@@ -57,6 +62,9 @@ exact text of any of them with `!`.
 | ClaudeFileCalls-prompt-closes-all | Subagent PreToolUse, Stop, UserPromptSubmit | `claude_files::waiting_subagent_call_survives_stop_and_prompt` |
 | ClaudeFileCalls-stop-closes-all | Subagent PreToolUse, Stop | `claude_files::stop_closes_main_thread_calls_only` |
 | ClaudeFileCalls-no-gone-sweep | PreToolUse, crash, next session | `claude_files::gone_claude_process_is_closed_by_session_start_and_gc` |
+| ClaudeFileCalls-any-close-reports | PreToolUse, your edit, SessionEnd | `claude_files::a_session_that_ended_during_the_approval` |
+| ClaudeFileCalls-any-batch-reports | PreToolUse, refusal, your edit, PostToolBatch | `claude_files::a_batch_reports_only_the_calls_that_worked` |
+| ClaudeFileCalls-transcript-reports | PreToolUse, approve, write, both reports lost, your edit, Stop | `claude_files::a_result_in_the_transcript_closes_a_call_but_reports_nothing` |
 | ClaudeMarkers-no-markers | The person types a command | `claude::person_command_is_kept_never_held` |
 | ClaudeMarkers-no-transcript-check | Main-thread PreToolUse, rejection, the person types it | `claude::rejected_call_cannot_make_a_person_command_held` |
 | ClaudeMarkers-no-agent-transcript | Subagent PreToolUse, rejection, the person types it | `claude::subagent_rejected_bash_call_is_never_claimed` |
@@ -70,6 +78,8 @@ exact text of any of them with `!`.
 - The person can't type a `!` command while a permission prompt is open.
 - A prefix starts within milliseconds of approval, so the person can't type a
   command between a call's approval and its start.
+- Your change to the file between Claude's write and its report, or while the
+  prompt waits. A plain undo takes that back too (ADR 0032).
 - One file per file-tool call. The stale check, symlink targets and new folders
   are covered by tests, not by the model.
 - The facts about Claude Code are the ones measured on 2.1.337 and 2.1.339,

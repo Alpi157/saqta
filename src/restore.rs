@@ -1350,10 +1350,42 @@ fn is_git_index(p: &Path) -> bool {
         })
 }
 
-fn conflict_message(id: u64, conflicts: &[String], backup: &Path) -> String {
-    conflict_message_naming(id, conflicts, backup, &undo_command(id, false, true))
+/// Why a plain undo changes nothing. `unreported` are the files of a Claude
+/// Code edit that nobody reported.
+fn refusal(id: u64, conflicts: &[String], unreported: &[String], backup: &Path) -> String {
+    let command = undo_command(id, false, true);
+    if unreported.is_empty() {
+        return conflict_message_naming(id, conflicts, backup, &command);
+    }
+    format!(
+        "Claude Code never reported this edit, so the file may hold your own change:\n{}\nRun `{command}` to put the old version back. The current file is moved to {} first.",
+        unreported.join("\n"),
+        journal::display(backup)
+    )
 }
-/// `conflict_message`, naming `command` as the way on.
+
+/// The files that undo would change in a Claude Code edit that nobody
+/// reported: at most a link and its target. What Saqta kept no version of
+/// stays as it is, so there the state from the end of the call will do.
+fn unreported_files(
+    r: &journal::Record,
+    states: BTreeMap<String, Option<State>>,
+    posts: &mut BTreeMap<String, Option<State>>,
+    unknown: &mut BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    for (name, state) in states {
+        let mut effects = r.effects.iter().filter(|e| e.path == name);
+        if effects.all(|e| e.op == "not protected") {
+            unknown.remove(&name);
+            posts.insert(name, state);
+        } else if state.as_ref().is_none_or(|state| !state.directory()) {
+            files.push(name);
+        }
+    }
+    files
+}
+/// Plain undo refuses over newer work, and `command` is the way on.
 fn conflict_message_naming(id: u64, conflicts: &[String], backup: &Path, command: &str) -> String {
     let mut message = format!(
         "paths changed after command {id}; refusing to overwrite newer work:\n{}",
@@ -1810,9 +1842,11 @@ fn undo(
     }
     let journal::PostStates {
         known: mut posts,
-        unknown,
+        mut unknown,
         late,
+        unreported,
     } = journal::post_states(&folder)?;
+    let unreported = unreported_files(&r, unreported, &mut posts, &mut unknown);
     let mut had = Versions::new(&r.effects);
     let last = newer::last_ns(&r);
     // What was only read after a kill can be a person's version.
@@ -1857,6 +1891,7 @@ fn undo(
             late,
             own,
             release: held != id,
+            unreported,
         }
     };
     // A path a hold put back has the state it sealed then.
@@ -2236,7 +2271,10 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
             .into());
         }
-        bail!("{}", conflict_message(id, &conflicts, &backup_path));
+        bail!(
+            "{}",
+            refusal(id, &conflicts, &ended.unreported, &backup_path)
+        );
     }
     if !inaccessible.is_empty() && !dry_run {
         bail!(
@@ -2313,7 +2351,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         if !conflicts.is_empty() {
             output.line(format_args!(
                 "{}",
-                conflict_message(id, &conflicts, &backup_path)
+                refusal(id, &conflicts, &ended.unreported, &backup_path)
             ));
             output.line(format_args!(
                 "with --force, would keep newer entries there before restoring"

@@ -41,6 +41,12 @@ alpha releases may change behavior between versions.
   folder that the release had put in place. Only a new entry directly in that
   folder made it refuse. Now it compares everything below the folder. Such work
   is in undo's recovery folder too.
+- Plain undo of a Claude Code file edit could take away your own change. It
+  happened when Claude Code never reported the edit, because it died or you
+  closed it while it asked for approval, and you then changed the file. Now undo
+  refuses, says so and names the file. `--force` puts the old version back and
+  keeps the current one. Edits that an earlier version recorded this way are
+  treated the same.
 - An automatic restore could take away a file that the command had only moved.
   It happened when the command moved the file into a new folder that the
   restore then removed. No message said so, and cleanup could delete the last

@@ -183,7 +183,11 @@ fn read_command(
     end: Option<journal::End>,
 ) -> Option<Command> {
     let effects = journal::read_effects(folder).ok()?;
-    let mut posts = journal::post_states(folder).ok()?.known;
+    let journal::PostStates {
+        known: mut posts,
+        unreported,
+        ..
+    } = journal::post_states(folder).ok()?;
     // The states at the names from the end of the command are for undo
     // (decision 0074). Whose a file is depends on the names in the effects.
     let named: HashSet<&str> = effects
@@ -200,6 +204,8 @@ fn read_command(
     let births = journal::read_json_optional::<HashSet<Birth>>(&folder.join("created"))
         .ok()
         .flatten()
+        // A person can have made the file of an edit that nobody reported.
+        .filter(|_| unreported.is_empty())
         .unwrap_or_default();
     let mut command = Command {
         id,
