@@ -1623,6 +1623,8 @@ fn release_and_a_later_command_in_its_folder_that_was_undone() {
             if old_record {
                 without_entries_below(&t);
             }
+            // Without recorded states only a clearly later time says so.
+            t.person(":");
             t.agent(later);
             t.refuses(2, &[]);
             t.undo([3]);
@@ -1779,4 +1781,151 @@ fn c_a_folder_from_before_that_was_made_again_keeps_what_moved_in() {
     assert_eq!(t.read("a/.env"), "A\n");
     t.undo([1]);
     assert_tree(&before, &t.p);
+}
+
+// ---------------------- the folder of something that has to go back is gone
+
+/// `(command, person, folder)`: the person removes `folder`, which the
+/// command only renamed with a folder above it.
+const FOLDER_GONE: [(&str, &str, &str); 6] = [
+    ("rm b/s/t/f; mv b u", "rm -r u/s/t", "u/s/t"),
+    ("rm b/s/t/f; mv b u", "rm -r u/s", "u/s"),
+    ("mv b/s/f b/g; mv b u", "rm -r u/s", "u/s"),
+    ("mv b/s/t b/w; mv b u", "rm -r u/s", "u/s"),
+    ("mv b/s/t/f b/s/g; mv b u; mv u v", "rm -r v/s/t", "v/s/t"),
+    (
+        "rm b/s/t/f; mv b u",
+        "rm -r u/s/t; echo mine > u/s/t",
+        "u/s/t",
+    ),
+];
+
+fn folders_in_folders(name: &str) -> Project {
+    let t = Project::new(name);
+    t.seed(&[
+        ("a/f", "in a/f\n"),
+        ("b/f", "in b/f\n"),
+        ("b/s/f", "in b/s/f\n"),
+        ("b/s/t/f", "in b/s/t/f\n"),
+    ]);
+    t
+}
+
+#[test]
+fn e_a_folder_that_is_gone_refuses_before_anything_changes() {
+    for (command, work, folder) in FOLDER_GONE {
+        let t = folders_in_folders("gone");
+        t.agent(command);
+        t.person(work);
+        t.refuses(1, &[folder]);
+        assert!(!t.home().join("cmd/1/undo-in-progress").exists());
+    }
+}
+
+#[test]
+fn e_force_makes_the_folder_that_is_gone() {
+    for (command, work, _) in FOLDER_GONE {
+        let t = folders_in_folders("gone-force");
+        let before = tree_hash(&t.p);
+        t.agent(command);
+        t.person(work);
+        if work.contains("mine") {
+            t.forced(1, "mine\n");
+        } else {
+            t.ok(&["undo", "1", "--force"]);
+        }
+        // What the command took away is there again, at its old name.
+        let after = tree_hash(&t.p);
+        let taken = if command.contains("b/s/f") {
+            "b/s/f"
+        } else {
+            "b/s/t/f"
+        };
+        assert_eq!(t.read(taken), format!("in {taken}\n"));
+        let new: Vec<_> = after.keys().filter(|n| !before.contains_key(*n)).collect();
+        assert!(new.is_empty(), "{command}: {new:?}");
+    }
+}
+
+/// Found by the random sessions, seed 20261228102.
+#[test]
+fn e_a_later_command_moved_the_folder_away() {
+    for undo in [&[][..], &["--force"]] {
+        let t = folders_in_folders("gone-session");
+        let before = tree_hash(&t.p);
+        t.agent("rm b/s/f; mv -T b u");
+        t.agent("mv -T u/s a/u");
+        t.agent("echo t1 > u/f");
+        t.undo([3]);
+        if undo.is_empty() {
+            t.refuses(1, &["u/s"]);
+            t.undo([2, 1]);
+            assert_tree(&before, &t.p);
+        } else {
+            t.ok(&["undo", "1", "--force"]);
+            assert_eq!(t.read("b/s/f"), "in b/s/f\n");
+            assert_eq!(t.read("a/u/t/f"), "in b/s/t/f\n");
+        }
+    }
+}
+
+/// Someone removes the folder when the undo has begun: a plain resume makes
+/// it again.
+#[test]
+fn e_an_undo_that_has_begun_makes_the_folder() {
+    for point in ["SAQTA_TEST_ABORT_AFTER", "SAQTA_TEST_ABORT_PLANNED"] {
+        for (work, resume) in [
+            ("rm -r b/s", &["undo", "1", "--resume"][..]),
+            ("rm -r b/s", &["undo", "1", "--resume", "--force"]),
+            (
+                "rm -r b/s; echo mine > b/s",
+                &["undo", "1", "--resume", "--force"],
+            ),
+        ] {
+            let t = folders_in_folders("gone-begun");
+            t.agent("rm b/s/t/f; mv b u");
+            // `u` is `b` again, and the file is not back yet.
+            assert!(t.killed(1, (point, "1")), "{point}");
+            t.person(work);
+            if work.contains("mine") {
+                let o = t.saqta(&["undo", "1", "--resume"]);
+                assert_eq!(o.status.code(), Some(125), "{}", text(&o));
+                assert_eq!(t.read("b/s"), "mine\n");
+            }
+            t.ok(resume);
+            assert_eq!(t.read("b/s/t/f"), "in b/s/t/f\n");
+            if work.contains("mine") {
+                let kept = fs::read_dir(t.home().join("q/main"))
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .as_encoded_bytes()
+                            .starts_with(b"undo-1-")
+                    })
+                    .unwrap();
+                assert!(contents(&kept).iter().any(|c| c == "mine\n"));
+            }
+        }
+    }
+}
+
+/// The same with an undo that an older Saqta began and that got stuck.
+#[test]
+fn e_an_undo_that_an_older_saqta_left_stuck() {
+    let Some(old) = old_build() else {
+        return;
+    };
+    let t = folders_in_folders("gone-older");
+    let before = tree_hash(&t.p);
+    t.agent("rm b/s/t/f; mv b u");
+    t.person("rm -r u/s/t");
+    let o = t.with(&old, &["undo", "1"]);
+    assert_eq!(o.status.code(), Some(125), "{}", text(&o));
+    assert!(t.home().join("cmd/1/undo-in-progress").exists());
+    t.ok(&["undo", "1", "--resume"]);
+    let after = tree_hash(&t.p);
+    assert!(before.keys().eq(after.keys()));
+    assert_eq!(t.read("b/s/t/f"), "in b/s/t/f\n");
 }

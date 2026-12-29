@@ -33,6 +33,8 @@ pub(super) struct Thing {
     left: Kind,
     /// Its state before the command moved or removed it.
     was: Option<State>,
+    /// The last effect that named it.
+    last: Side,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,9 +70,51 @@ pub(super) fn things(r: &journal::Record) -> Vec<Thing> {
                 path,
                 left,
                 was: was.cloned(),
+                last: end.last,
             }
         })
         .collect()
+}
+
+/// The folders that an undo puts something back into and that are gone,
+/// each by the name that it should have now. Undo brings a folder back that
+/// the command removed or moved away. It doesn't bring back one that someone
+/// else removed.
+pub(super) fn missing_folders(
+    root: i32,
+    things: &[Thing],
+    places: &BTreeMap<String, String>,
+    leave: &Leave,
+) -> Vec<String> {
+    let emptied: HashSet<&Path> = (things.iter())
+        .filter(|thing| thing.left == Kind::Gone)
+        .map(|thing| thing.path.as_path())
+        .collect();
+    let mut looked = HashSet::new();
+    let mut missing = HashSet::new();
+    for thing in things.iter().filter(|thing| thing.left == Kind::Gone) {
+        let left = leave.skips(thing.last.0) || leave.is_free(thing.last);
+        if left || (thing.path.ancestors().skip(1)).any(|above| emptied.contains(above)) {
+            continue;
+        }
+        let path = match places.get(&thing.name).map(|place| journal::path(place)) {
+            Some(Ok(place)) => place,
+            _ => thing.path.clone(),
+        };
+        let Some(folder) = path.parent().map(Path::to_owned) else {
+            continue;
+        };
+        if looked.insert(folder.clone()) && parent_missing(root, &path) {
+            // With several, the one that all the others were in.
+            let top = (folder.ancestors())
+                .take_while(|folder| parent_missing(root, folder))
+                .last()
+                .and_then(Path::parent)
+                .unwrap_or(&folder);
+            missing.insert(journal::display(top));
+        }
+    }
+    missing.into_iter().collect()
 }
 
 /// The names of these things.

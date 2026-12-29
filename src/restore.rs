@@ -406,25 +406,29 @@ impl Undo {
                 }
                 making = true;
             }
-            let now = journal::now();
-            let name = journal::display(&a);
-            if let Some(bits) = self.folders.get(&name) {
-                mode = libc::S_IFDIR | folders::working(*bits);
-            }
-            self.recovery.pending.push(Action::Directory {
-                path: name,
-                before: State {
-                    mode,
-                    dev: 0,
-                    ino: 0,
-                    size: 0,
-                    mtime: i64::try_from(now / 1_000_000_000).unwrap_or(0),
-                    mtime_ns: i64::try_from(now % 1_000_000_000).unwrap_or(0),
-                    incarnation: sys::Incarnation::default(),
-                },
-            });
+            let path = journal::display(&a);
+            let before = self.new_folder(&path, mode);
+            mode = before.mode;
+            self.recovery
+                .pending
+                .push(Action::Directory { path, before });
         }
         Ok(())
+    }
+    /// The state for a folder that stands for no older one. It is in a
+    /// folder with this `mode`.
+    fn new_folder(&self, name: &str, mode: u32) -> State {
+        let now = journal::now();
+        let bits = self.folders.get(name);
+        State {
+            mode: bits.map_or(mode, |bits| libc::S_IFDIR | folders::working(*bits)),
+            dev: 0,
+            ino: 0,
+            size: 0,
+            mtime: i64::try_from(now / 1_000_000_000).unwrap_or(0),
+            mtime_ns: i64::try_from(now % 1_000_000_000).unwrap_or(0),
+            incarnation: sys::Incarnation::default(),
+        }
     }
     fn regular_file(&self, p: &Path) -> Option<Inode> {
         let state = self.state(p).ok().flatten()?;
@@ -2193,6 +2197,12 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     // A path undo must make again under a folder that is gone or is now a
     // file, unless this command brings that folder back: a conflict. --force
     // moves a blocking file aside and makes the folders (`make_parents`).
+    conflicts.extend(newer::missing_folders(
+        root.as_raw_fd(),
+        &things,
+        &places,
+        &leave,
+    ));
     let orphans: HashSet<String> = orphans
         .into_iter()
         .filter(|(_, p)| !p.ancestors().skip(1).any(|a| named.contains(a)))

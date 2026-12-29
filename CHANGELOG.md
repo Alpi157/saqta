@@ -45,6 +45,12 @@ alpha releases may change behavior between versions.
   It happened when the command moved the file into a new folder that the
   restore then removed. No message said so, and cleanup could delete the last
   copy. Now the file goes back to its old name, and the message names it.
+- `saqta undo` could stop halfway, with some paths back and some not, and then
+  `--resume` and `--force` failed too. It happened when the command had renamed
+  a folder after it deleted or moved something in it, and you removed the folder
+  where that has to go back. Now undo refuses before it changes anything and
+  names the missing folder. `--force` makes the folder, and `--resume` finishes
+  an undo that an earlier version left stuck.
 - After you upgrade, a plain undo can refuse where an older version had put a
   folder back: nothing says that it is the same folder. Look at the paths it
   names, then use `--force`.
