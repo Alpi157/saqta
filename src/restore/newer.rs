@@ -6,7 +6,8 @@
 //! has when the command is over (`finals`). It counts as unchanged when it is
 //! as the command left it, or for a folder, as an undo or a hold left that
 //! same folder since. A folder that the command made may hold nothing else
-//! than what the command put there.
+//! than what the command put there. A release puts whole folders in place:
+//! everything below them is compared (`below`).
 use super::{objects::Leave, stands::Stands, *};
 use crate::finals::{self, Left, Side};
 
@@ -20,6 +21,8 @@ pub struct Ended {
     pub late: BTreeSet<String>,
     /// Other names that are the command's own.
     pub own: HashSet<PathBuf>,
+    /// The command is the release of a hold.
+    pub release: bool,
 }
 
 /// Something that the command touched, or a name that it left empty.
@@ -187,8 +190,8 @@ pub(super) struct Store<'a> {
 
 /// What a plain undo compares the project with.
 pub(super) struct Check<'a> {
-    root: i32,
-    posts: &'a Posts,
+    pub(super) root: i32,
+    pub(super) posts: &'a Posts,
     late: &'a BTreeSet<String>,
     store: Store<'a>,
     /// Changes after this are newer where no state is recorded: the end of
@@ -197,6 +200,7 @@ pub(super) struct Check<'a> {
     /// The names that the command's things have now.
     own: HashSet<PathBuf>,
     id: u64,
+    release: bool,
     /// What the undos of later commands left. Read when it is first needed.
     left: std::cell::OnceCell<HashSet<PathBuf>>,
 }
@@ -217,6 +221,7 @@ impl<'a> Check<'a> {
             end_ns: r.end_ns.unwrap_or_else(|| last_ns(r)),
             own: ended.own.clone(),
             id: r.meta.id,
+            release: ended.release,
             left: std::cell::OnceCell::new(),
         }
     }
@@ -227,9 +232,9 @@ impl<'a> Check<'a> {
             (Some(left), Some(now)) if left.directory() && now.directory() => {
                 // An observation says nothing about a folder from before it,
                 // and nothing at all about another folder at the name.
-                self.store.stands.leads(now, left)
-                    && (same_version(left, now)
-                        || self.store.observations.get(name).and_then(Option::as_ref) == Some(now))
+                // What is below a folder of a release decides (`below`).
+                self.release && self.same_folder(Some(left), Some(now))
+                    || self.as_left(name, left, now)
             }
             _ if same_post(left, now) => true,
             // Only these need a look at the name.
@@ -241,8 +246,15 @@ impl<'a> Check<'a> {
         }
     }
 
+    /// Whether nothing was added to a folder or taken out of it.
+    fn as_left(&self, name: &str, left: &State, now: &State) -> bool {
+        self.store.stands.leads(now, left)
+            && (same_version(left, now)
+                || self.store.observations.get(name).and_then(Option::as_ref) == Some(now))
+    }
+
     /// Whether the undo of a later command left this name in a repository.
-    fn left(&self, path: &Path) -> bool {
+    pub(super) fn left(&self, path: &Path) -> bool {
         self.left
             .get_or_init(|| objects::left_by_later_undos(self.store.home, self.id))
             .contains(path)
@@ -251,7 +263,7 @@ impl<'a> Check<'a> {
     /// Whether only the time of a folder changed. What is in it decides: a
     /// folder that the command made is listed, and any other one takes what
     /// is in it along.
-    fn same_folder(&self, left: Option<&State>, now: Option<&State>) -> bool {
+    pub(super) fn same_folder(&self, left: Option<&State>, now: Option<&State>) -> bool {
         left.zip(now).is_some_and(|(left, now)| {
             left.directory() && left.mode == now.mode && self.store.stands.leads(now, left)
         })
@@ -280,6 +292,15 @@ impl<'a> Check<'a> {
             let name = journal::display(path);
             let recorded = self.posts.get(&name);
             let proven = recorded.is_some() && !self.late.contains(&name);
+            if self.release
+                && let Some(left) = recorded.and_then(Option::as_ref)
+                && let Ok(Some(now)) = current_unfollowed(self.root, path)
+                && self.same_folder(Some(left), Some(&now))
+            {
+                let as_left = self.as_left(&name, left, &now);
+                self.below(&thing.name, path, as_left, &mut newer);
+                continue;
+            }
             // The caller has compared a file already, and that is all.
             if proven && thing.left != Kind::Made && compared(&name) {
                 continue;
@@ -298,7 +319,7 @@ impl<'a> Check<'a> {
                     && !self.same_folder(left, now)
                     && !(is_git_object(path) && same_object(left, now))
             });
-            if changed || !proven && now.as_ref().is_some_and(|now| self.came_later(thing, now)) {
+            if changed || !proven && now.as_ref().is_some_and(|now| self.is_later(thing, now)) {
                 newer.push(name.clone());
             }
             let Some(now) = now.filter(State::directory) else {
@@ -317,7 +338,7 @@ impl<'a> Check<'a> {
 
     /// For a thing whose state at the end of the command nobody recorded:
     /// whether what is there now is newer.
-    fn came_later(&self, thing: &Thing, now: &State) -> bool {
+    fn is_later(&self, thing: &Thing, now: &State) -> bool {
         let changed = changed_after(now, self.end_ns);
         if thing.left == Kind::Gone {
             // The call may not have happened: then it is still there.
@@ -329,14 +350,27 @@ impl<'a> Check<'a> {
         if !now.directory() {
             return changed;
         }
-        let born = now.incarnation.birth;
-        let born_later = born.is_some_and(|(sec, ns)| later(sec, i128::from(ns), self.end_ns));
-        born_later && !self.store.stands.has(now)
+        self.came_later(now)
             || thing.left == Kind::Moved
                 && thing
                     .was
                     .as_ref()
                     .is_some_and(|was| !self.store.stands.leads(now, was))
+    }
+
+    /// Whether a file changed after the command ended, or a folder was made
+    /// that stands for no older one.
+    pub(super) fn came_later(&self, now: &State) -> bool {
+        if !now.directory() {
+            return changed_after(now, self.end_ns);
+        }
+        let born = now.incarnation.birth;
+        born.is_some_and(|(sec, ns)| later(sec, i128::from(ns), self.end_ns))
+            && !self.store.stands.has(now)
+    }
+    /// Whether a time is later than the end of the command.
+    pub(super) fn after(&self, (sec, ns): (i64, i64)) -> bool {
+        later(sec, i128::from(ns), self.end_ns)
     }
 
     /// The names in a folder that the command made and did not put there.

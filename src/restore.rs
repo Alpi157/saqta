@@ -1,4 +1,5 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
+mod below;
 mod checkpoints;
 pub mod dependencies;
 mod disk;
@@ -1848,7 +1849,11 @@ fn undo(
         } else {
             BTreeSet::new()
         };
-        newer::Ended { late, own }
+        newer::Ended {
+            late,
+            own,
+            release: held != id,
+        }
     };
     // A path a hold put back has the state it sealed then.
     let unknown = unknown

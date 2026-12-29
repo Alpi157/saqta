@@ -37,6 +37,10 @@ alpha releases may change behavior between versions.
   Now undo refuses in all of them, changes nothing and names the newer paths.
   `--force` still moves them aside and says where. If you ran plain undos with
   an earlier version, look in those recovery folders for anything you miss.
+- Plain undo of a `saqta release` could take away your newer work inside a
+  folder that the release had put in place. Only a new entry directly in that
+  folder made it refuse. Now it compares everything below the folder. Such work
+  is in undo's recovery folder too.
 - After you upgrade, a plain undo can refuse where an older version had put a
   folder back: nothing says that it is the same folder. Look at the paths it
   names, then use `--force`.

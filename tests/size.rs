@@ -376,3 +376,39 @@ fn databases_that_a_hold_puts_back() {
         [took]
     });
 }
+
+/// The undo of a release compares everything below the folder.
+#[test]
+fn undo_of_a_release_that_put_a_folder_in_place() {
+    grows_in_proportion("size-release", 1_500, ["refusal", "undo"], |t| {
+        let config = PathBuf::from(&t.s.env[OsStr::new("HOME")]).join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "release_without_terminal = true\n",
+        )
+        .unwrap();
+        t.write("data", "old");
+        t.write("new", "new");
+        // Git has all of these, so only `.env` is held.
+        t.commit();
+        fs::write(t.p.join("data/.env"), "KEY=1\n").unwrap();
+        let mut c = t.s.exec(&["--", "sh", "-c", "rm -rf data; mv new data"]);
+        c.current_dir(&t.p);
+        assert_eq!(finish(c).status.code(), Some(77));
+        let mut c = t.s.saqta(&["release", "1"]);
+        c.current_dir(&t.p);
+        assert_success(&finish(c));
+        std::thread::sleep(Duration::from_millis(50));
+        let mine = t.p.join("data/d0/mine");
+        fs::write(&mine, "mine\n").unwrap();
+        let mut c = t.s.saqta(&["undo", "2"]);
+        c.current_dir(&t.p);
+        let started = Instant::now();
+        let o = finish(c);
+        assert_eq!(o.status.code(), Some(125), "{o:?}");
+        let refusal = started.elapsed();
+        fs::remove_file(mine).unwrap();
+        [refusal, t.undo(&["2"])]
+    });
+}

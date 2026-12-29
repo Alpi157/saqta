@@ -1489,3 +1489,157 @@ fn p11_records_of_an_older_build_and_for_it() {
         t.refuses(1, &[newer]);
     }
 }
+
+// --------------------------------------------------- undo of a release
+
+/// A hold that was released: command 2 put a whole new `data` in place.
+/// Returns the tree from before the release.
+fn released(name: &str, more: &str) -> (Project, BTreeMap<Vec<u8>, u64>) {
+    let t = Project::new(name);
+    for folder in ["data", "new"] {
+        for file in [".env", "s/f1", "s/f2", "s/t/g", "top"] {
+            t.seed(&[(&format!("{folder}/{file}"), folder)]);
+        }
+    }
+    t.person(&format!("mkdir new/empty; echo older > older; {more}"));
+    t.held("rm -rf data; mv new data");
+    let before = tree_hash(&t.p);
+    t.ok(&["release", "1"]);
+    assert_eq!(t.read("data/s/f1"), "new");
+    (t, before)
+}
+
+/// Take what the record of the release has below its folders out of it.
+fn without_entries_below(t: &Project) {
+    let path = t.home().join("cmd/2/recovered-post.json");
+    let mut posts: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let all = posts.len();
+    let folder = format!("{}/", encoded_path(&t.p.join("data")));
+    posts.retain(|post| !post["path"].as_str().unwrap().starts_with(&folder));
+    assert!(posts.len() < all, "no entries below the folder");
+    fs::write(path, serde_json::to_vec(&posts).unwrap()).unwrap();
+}
+
+/// What the person does in the released folder, the path that is newer then,
+/// and a content that only `--force` moves away.
+const IN_RELEASED: [(&str, &str, &str); 4] = [
+    ("echo mine >> data/s/f1", "data/s/f1", "newmine\n"),
+    ("echo mine > data/top", "data/top", "mine\n"),
+    ("echo mine > data/s/mine", "data/s/mine", "mine\n"),
+    (
+        "mkdir data/s/m; echo mine > data/s/m/x",
+        "data/s/m",
+        "mine\n",
+    ),
+];
+
+#[test]
+fn release_with_newer_work_below_its_folder() {
+    for old_record in [false, true] {
+        for (work, newer, content) in IN_RELEASED {
+            let (t, before) = released("below", ":");
+            if old_record {
+                without_entries_below(&t);
+            }
+            t.person(work);
+            t.refuses(2, &[newer]);
+            t.forced(2, content);
+            assert_tree(&before, &t.p);
+        }
+    }
+}
+
+#[test]
+fn release_with_a_missing_an_older_or_a_replaced_entry() {
+    for (work, newer) in [
+        ("rm data/s/f1", "data/s/f1"),
+        ("rm -r data/s", "data/s"),
+        ("mv older data/s/", "data/s/older"),
+        ("mv data/s/f1 data/s/f3", "data/s/f3"),
+        ("mkdir data/s/m", "data/s/m"),
+        ("rm data/s/f1; mkdir data/s/f1", "data/s/f1"),
+        ("rm -r data/s; echo mine > data/s", "data/s"),
+        ("rm data/top; ln -s older data/top", "data/top"),
+        (
+            "rm -r data/s; mkdir data/s; cp -p older data/s/f1",
+            "data/s",
+        ),
+        ("mv older data/empty/", "data/empty/older"),
+    ] {
+        let (t, _) = released("below-other", ":");
+        t.person(work);
+        t.refuses(2, &[newer]);
+    }
+    // Without a recorded state, a file from before that moved in directly.
+    let (t, _) = released("below-moved-in", ":");
+    without_entries_below(&t);
+    t.person("mv older data/");
+    t.refuses(2, &["data/older"]);
+}
+
+#[test]
+fn release_whose_folder_only_has_another_time() {
+    for old_record in [false, true] {
+        for work in [
+            ":",
+            "touch data data/s data/s/t data/empty",
+            "echo x > data/x; rm data/x; mkdir data/s/x; rmdir data/s/x",
+        ] {
+            let (t, before) = released("below-time", ":");
+            if old_record {
+                without_entries_below(&t);
+            }
+            t.person(work);
+            t.undo([2]);
+            assert_tree(&before, &t.p);
+        }
+    }
+}
+
+#[test]
+fn release_and_a_later_command_in_its_folder_that_was_undone() {
+    for old_record in [false, true] {
+        for later in [
+            "echo agent >> data/s/f1; echo agent > data/new; mkdir data/s/m; echo a > data/s/m/x; rm data/top data/s/f2",
+            "sed -i s/new/agent/ data/s/f1; rm -r data/s/t; mv data/top data/s/top",
+            "mv data/s data/r; rm -r data/r/t; mkdir data/s; echo a > data/s/f1",
+            "mv data moved; echo a > moved/s/f1; rm moved/top",
+        ] {
+            let (t, before) = released("below-later", ":");
+            let all = tree_hash(&t.p);
+            if old_record {
+                without_entries_below(&t);
+            }
+            t.agent(later);
+            t.refuses(2, &[]);
+            t.undo([3]);
+            assert_tree(&all, &t.p);
+            t.undo([2]);
+            assert_tree(&before, &t.p);
+            t.undo([1]);
+        }
+    }
+}
+
+/// Git only refreshes the index of a repository in the folder, and an undo
+/// left objects there.
+#[test]
+fn release_with_a_repository_in_its_folder() {
+    let git = "git -c user.name=n -c user.email=n@example.invalid";
+    let (t, before) = released(
+        "below-git",
+        &format!("cd new/s; git init -q; git add -A; {git} commit -qm new"),
+    );
+    t.agent(&format!(
+        "cd data/s; echo w > w; git add w; {git} commit -qm w"
+    ));
+    t.undo([3]);
+    t.person("cd data/s; git read-tree HEAD");
+    let o = t.ok(&["undo", "2"]);
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("displaced versions kept"),
+        "{}",
+        text(&o)
+    );
+    assert_tree(&before, &t.p);
+}
