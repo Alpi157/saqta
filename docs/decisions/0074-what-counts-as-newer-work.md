@@ -25,4 +25,4 @@ Plain undo took newer work away. It trusted folders another undo had looked at, 
 
 ## Consequences
 
-Plain undo refuses for a folder that an older Saqta made again or copied (no line), and for a killed command that went on writing. An older file that a person moved into a copied folder isn't seen: it moves along.
+Plain undo refuses for a folder that an older Saqta made again or copied (no line), and for a killed command that went on writing. Known limit: an older file or an empty folder that a person put into a folder that the command only moved isn't seen after a hold or a release. It stays in the folder and moves back with it.
