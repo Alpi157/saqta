@@ -757,3 +757,71 @@ fn an_undo_of_an_older_saqta_finishes_from_every_step() {
         }
     }
 }
+
+/// What an undo with --force says about names that it left without their file.
+fn notes(t: &Project) -> Vec<String> {
+    let said = t.undo(&["1", "--force"]);
+    let notes = said.lines().filter(|line| line.starts_with("left "));
+    let mut notes: Vec<String> = notes.map(str::to_owned).collect();
+    notes.retain(|line| !line.contains("git object"));
+    notes
+}
+
+const EXCHANGE: &str = "exchange() { python3 -c 'import ctypes, os, sys; a, b = map(os.fsencode, sys.argv[1:]); sys.exit(ctypes.CDLL(None).renameat2(-100, a, -100, b, 2) != 0)' \"$1\" \"$2\"; };";
+
+#[test]
+fn no_note_about_what_the_command_made() {
+    // Nothing is gone here: the command replaced its own versions.
+    for command in [
+        "echo c >> a.py; git add -A; git commit -qm y",
+        "git switch -qc feat; echo c >> a.py; git commit -qam y; git switch -q master",
+    ] {
+        let t = Project::new("no-note");
+        let before = t.state();
+        t.agent(command);
+        assert_eq!(notes(&t), Vec::<String>::new(), "{command}");
+        t.is_as(&before);
+    }
+    // The person removed the command's own file.
+    let mut cases = vec![
+        ("echo 1 > t; mv t c.py".to_owned(), "c.py"),
+        ("echo 1 > t; mv t b.py".to_owned(), "b.py"),
+        ("ln b.py t; mv t c.py".to_owned(), "c.py"),
+    ];
+    if python(&Project::empty("python").s) {
+        cases.push((format!("{EXCHANGE} echo 1 > t; exchange t b.py"), "b.py"));
+        cases.push((format!("{EXCHANGE} echo 1 > t; exchange b.py t"), "b.py"));
+    }
+    for (command, removed) in cases {
+        let t = Project::new("no-note-gone");
+        let before = t.tree();
+        t.agent(&command);
+        t.person(&format!("rm {removed}"));
+        assert_eq!(notes(&t), Vec::<String>::new(), "{command}");
+        assert_eq!(t.tree(), before, "{command}");
+    }
+}
+
+#[test]
+fn a_note_about_a_file_from_before_that_is_gone() {
+    let mut cases = vec![(
+        "mv b.py c.py".to_owned(),
+        "c.py",
+        "left {}/b.py as it is: {}/c.py, where command 1 moved it, is gone",
+    )];
+    if python(&Project::empty("python").s) {
+        cases.push((
+            format!("{EXCHANGE} echo 1 > t; exchange t b.py"),
+            "t",
+            "left {}/b.py empty: {}/t, which command 1 exchanged with it, is gone",
+        ));
+    }
+    for (command, removed, note) in cases {
+        let t = Project::new("note");
+        t.agent(&command);
+        t.person(&format!("rm {removed}"));
+        let note = note.replace("{}", t.p.to_str().unwrap());
+        assert_eq!(notes(&t), [note], "{command}");
+        assert!(!t.p.join("b.py").exists());
+    }
+}

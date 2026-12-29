@@ -80,6 +80,8 @@ pub(super) struct Leave {
     dropped: HashSet<u64>,
     /// Renames that made an object from a file that was there before.
     copied: HashSet<u64>,
+    /// Renames of what the command made, by the side that it came from.
+    own: HashSet<Side>,
     /// The files that are new objects.
     files: HashSet<Inode>,
     /// The new objects, each with the name that the command added it under
@@ -168,6 +170,12 @@ impl Leave {
             }
         }
         walk.finish()
+    }
+
+    /// Whether what this effect moved away from its name on this side is
+    /// something that the command made.
+    pub(super) fn moved_own(&self, side: Side) -> bool {
+        self.own.contains(&side)
     }
 
     /// Whether the undo leaves the effect with this number out.
@@ -397,6 +405,7 @@ impl<'r> Walk<'r, '_> {
                     self.leave.free.insert(first);
                 }
                 if made {
+                    self.leave.own.insert(first);
                     if inside(there) {
                         self.leave.free.insert(second);
                     }
@@ -418,7 +427,10 @@ impl<'r> Walk<'r, '_> {
                 let steps = [before, e.note.before2.as_ref()]
                     .map(|before| step(Did::Exchanged, false, before));
                 let things = [self.thing(path), self.thing(path2)];
-                for (thing, step) in things.into_iter().zip(steps) {
+                for ((thing, step), side) in things.into_iter().zip(steps).zip([first, second]) {
+                    if self.things[thing].made {
+                        self.leave.own.insert(side);
+                    }
                     self.things[thing].steps.push(step);
                 }
                 self.tree.moved(path, path2, true);

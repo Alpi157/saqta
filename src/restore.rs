@@ -747,7 +747,12 @@ impl Undo {
             "rename" => {
                 let dest = journal::path(&e.path2)?;
                 let Some(now) = self.state(&dest)? else {
-                    // What the command moved is gone: nothing goes back.
+                    // What the command moved is gone: nothing goes back. Its
+                    // own file was not there before, so nothing is missing.
+                    if self.leave.moved_own((e.seq, false)) {
+                        self.recovery.noted = true;
+                        return Ok(());
+                    }
                     return self.note(format!(
                         "left {} as it is: {}, where command {} moved it, is gone",
                         e.path, e.path2, self.id
@@ -803,11 +808,17 @@ impl Undo {
                     (None, Some(_)) => {
                         self.recovery.begin_unit(None);
                         self.push_move(&dest, &p);
+                        if self.leave.moved_own((e.seq, true)) {
+                            return Ok(());
+                        }
                         return self.note(gone(&e.path2, &e.path));
                     }
                     (Some(_), None) => {
                         self.recovery.begin_unit(None);
                         self.push_move(&p, &dest);
+                        if self.leave.moved_own((e.seq, false)) {
+                            return Ok(());
+                        }
                         return self.note(gone(&e.path, &e.path2));
                     }
                     (None, None) => {

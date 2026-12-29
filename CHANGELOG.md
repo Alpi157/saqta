@@ -60,6 +60,9 @@ alpha releases may change behavior between versions.
 - After an undo that was killed in its first moments, `saqta undo` said only
   `File exists (os error 17)`. Now it says that a previous undo stopped partway
   and to run it with `--resume`.
+- Undo no longer says that it left a name as it is when nothing is missing.
+  `left .git/index.lock as it is: ...` came after an undo of `git add` and
+  `git commit` that had put everything back.
 - After you upgrade, a plain undo can refuse where an older version had put a
   folder back: nothing says that it is the same folder. Look at the paths it
   names, then use `--force`.
