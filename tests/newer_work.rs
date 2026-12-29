@@ -1638,6 +1638,166 @@ fn release_and_a_later_command_in_its_folder_that_was_undone() {
 
 /// Git only refreshes the index of a repository in the folder, and an undo
 /// left objects there.
+/// `before` runs, then a held command. The undos of both the release and the
+/// held command work. Returns what was there before the held command.
+fn undone_release(name: &str, before: &[Step], held: &str) -> (Project, u64) {
+    let t = Project::new(name);
+    t.seed(&[("b/.env", "b"), ("b/f", "b"), ("a/f", "a"), ("a/s/f", "a")]);
+    t.person(":");
+    let mut agents = 0;
+    for step in before {
+        match step {
+            Step::Agent(script) => {
+                t.agent(script);
+                agents += 1;
+            }
+            Step::Person(script) => t.person(script),
+        }
+    }
+    let id = agents + 1;
+    let tree = tree_hash(&t.p);
+    t.held(held);
+    t.ok(&["release", &id.to_string()]);
+    t.undo([id + 1, id]);
+    assert_tree(&tree, &t.p);
+    (t, agents)
+}
+
+enum Step {
+    Agent(&'static str),
+    Person(&'static str),
+}
+use Step::{Agent, Person};
+
+/// The release keeps copies of folders, and its undo puts them there. They
+/// stand for the folders of the earlier commands.
+#[test]
+fn release_of_folders_that_earlier_commands_moved() {
+    for (before, held) in [
+        (&[Agent("mv a b/u")][..], "rm -rf b; echo t > f"),
+        (
+            &[Agent("rm a/f"), Agent("mv b u")],
+            "mv u/f a/.env; mv u v; rm v/.env",
+        ),
+        (
+            &[Agent("mkdir -p b/n/m; mv a b/n/m/a")],
+            "rm -rf b; echo t > f",
+        ),
+        (
+            &[Agent("mv a b/u"), Agent("mv b/u/s b/s")],
+            "mv b c; rm c/.env",
+        ),
+    ] {
+        let (t, agents) = undone_release("release-moved", before, held);
+        for id in (1..=agents).rev() {
+            t.ok(&["undo", &id.to_string()]);
+        }
+        let mut files: Vec<_> = tree_hash(&t.p)
+            .into_keys()
+            .map(|name| String::from_utf8(name).unwrap())
+            .filter(|name| !name.is_empty() && !name.starts_with(".git"))
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            ["a", "a/f", "a/s", "a/s/f", "b", "b/.env", "b/f"],
+            "{held}"
+        );
+    }
+}
+
+const MADE_W: Step = Agent("mkdir -p w/k; echo gen > w/g; echo gen > w/k/g");
+
+/// What a person had there before the release is in the copy too. It stays
+/// newer than the earlier commands.
+#[test]
+fn release_with_a_persons_work_from_before_it() {
+    let held = "rm -rf w; echo t > f";
+    for (before, held, newer) in [
+        (
+            &[MADE_W, Person("echo mine > w/k/mine; echo s > w/.env")],
+            held,
+            "w/k/mine",
+        ),
+        (
+            &[MADE_W, Person("echo mine >> w/k/g; echo s > w/.env")],
+            held,
+            "w/k/g",
+        ),
+        (
+            &[
+                Agent("mv a b/u"),
+                Person("mv b/u z; mkdir b/u; echo mine > b/u/m"),
+            ],
+            "rm -rf b; echo t > f",
+            "b/u",
+        ),
+        // The command moved the folder, and has no list of what was in it.
+        (
+            &[Agent("mv a b/u"), Person("echo mine > b/u/mine")],
+            "rm -rf b; echo t > f",
+            "b/u",
+        ),
+        (
+            &[Agent("mv a b/u"), Person("echo mine >> b/u/s/f")],
+            "rm -rf b; echo t > f",
+            "b/u",
+        ),
+        (
+            &[
+                Agent("mv a b/u"),
+                Person("mkdir b/u/s/m; echo mine > b/u/s/m/x"),
+            ],
+            "rm -rf b; echo t > f",
+            "b/u",
+        ),
+    ] {
+        let (t, _) = undone_release("release-persons", before, held);
+        let o = t.saqta(&["undo", "1"]);
+        assert_eq!(o.status.code(), Some(125), "{}", text(&o));
+        t.refuses(1, &[newer]);
+    }
+}
+
+/// A hold brings no empty folder back, so the copy has none. The undo of the
+/// held command makes it again, and it goes where the folder around it goes.
+#[test]
+fn release_with_a_persons_empty_folder_from_before_it() {
+    let before = [Agent("mv a b/u"), Person("mkdir b/u/s/mine")];
+    let (t, _) = undone_release("release-empty", &before, "rm -rf b; echo t > f");
+    t.undo([1]);
+    assert!(t.p.join("a/s/mine").is_dir());
+}
+
+/// The person works in the folders between the release and its undo.
+#[test]
+fn release_with_a_persons_work_before_its_undo() {
+    for work in [
+        "mkdir -p w/k; echo mine > w/k/mine",
+        "mkdir -p w/k; echo mine >> w/k/g",
+    ] {
+        for held_too in [true, false] {
+            let t = Project::new("release-between");
+            t.agent("mkdir -p w/k; echo gen > w/g; echo gen > w/k/g");
+            t.person("echo s > w/.env");
+            t.held("rm -rf w; echo t > f");
+            t.ok(&["release", "2"]);
+            t.person(work);
+            t.refuses(3, &["w"]);
+            let recovery = t.forced(3, "mine\n");
+            if held_too {
+                t.undo([2]);
+            }
+            let before = tree_hash(&t.p);
+            let o = t.saqta(&["undo", "1"]);
+            assert_eq!(o.status.code(), Some(125), "{}", text(&o));
+            assert_tree(&before, &t.p);
+            assert_eq!(t.read("w/.env"), "s\n");
+            assert!(contents(&recovery).iter().any(|c| c == "mine\n"));
+        }
+    }
+}
+
 #[test]
 fn release_with_a_repository_in_its_folder() {
     let git = "git -c user.name=n -c user.email=n@example.invalid";

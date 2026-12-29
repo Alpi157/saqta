@@ -21,8 +21,8 @@ pub struct Ended {
     pub late: BTreeSet<String>,
     /// Other names that are the command's own.
     pub own: HashSet<PathBuf>,
-    /// The command is the release of a hold.
-    pub release: bool,
+    /// The held command, when this one is its release.
+    pub release: Option<u64>,
     /// Files of a Claude Code edit that nobody reported.
     pub unreported: Vec<String>,
 }
@@ -176,7 +176,7 @@ pub(super) fn add_folders(folder: Option<&Path>, folders: &mut HashSet<PathBuf>)
 }
 
 /// The same version, whatever file or folder it is.
-fn same_version(a: &State, b: &State) -> bool {
+pub(super) fn same_version(a: &State, b: &State) -> bool {
     (a.mode, a.size, a.mtime, a.mtime_ns) == (b.mode, b.size, b.mtime, b.mtime_ns)
 }
 
@@ -267,7 +267,7 @@ impl<'a> Check<'a> {
             end_ns: r.end_ns.unwrap_or_else(|| last_ns(r)),
             own: ended.own.clone(),
             id: r.meta.id,
-            release: ended.release,
+            release: ended.release.is_some(),
             left: std::cell::OnceCell::new(),
         }
     }

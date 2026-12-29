@@ -412,3 +412,32 @@ fn undo_of_a_release_that_put_a_folder_in_place() {
         [refusal, t.undo(&["2"])]
     });
 }
+
+/// A release copies the folders that it takes away, and says for each which
+/// one it stands for. Its undo looks at all of them again.
+#[test]
+fn release_of_many_folders() {
+    grows_in_proportion("size-release-folders", 250, ["release", "undo"], |t| {
+        let config = PathBuf::from(&t.s.env[OsStr::new("HOME")]).join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "release_without_terminal = true\n",
+        )
+        .unwrap();
+        for i in 0..t.n {
+            let folder = t.p.join(format!("data/d{}/s{i}", i % 10));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(".env"), "KEY=1\n").unwrap();
+        }
+        let mut c = t.s.exec(&["--", "sh", "-c", "mv data all; rm -rf all"]);
+        c.current_dir(&t.p);
+        assert_eq!(finish(c).status.code(), Some(77));
+        let mut c = t.s.saqta(&["release", "1"]);
+        c.current_dir(&t.p);
+        let started = Instant::now();
+        assert_success(&finish(c));
+        let release = started.elapsed();
+        [release, t.undo(&["2"])]
+    });
+}

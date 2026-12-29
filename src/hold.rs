@@ -452,13 +452,14 @@ pub fn seal_posts(root: i32, effects: &[Effect], output: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The effects that put copies of `base` back, and the folders in them.
 fn snapshot_plan(
     root: i32,
     target: &Path,
     base: &BTreeSet<String>,
     posts: &Posts,
     in_place: &BTreeSet<String>,
-) -> Result<Vec<Effect>> {
+) -> Result<(Vec<Effect>, Vec<restore::Copied>)> {
     let dir = open_dir(target)?;
     let mut ordered = base
         .iter()
@@ -467,6 +468,7 @@ fn snapshot_plan(
     ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut parents = BTreeSet::new();
     let mut result = Vec::new();
+    let mut copied = Vec::new();
     for (path, name) in ordered {
         if path.ancestors().skip(1).any(|p| parents.contains(p)) {
             continue;
@@ -506,7 +508,12 @@ fn snapshot_plan(
         };
         if present {
             e.quarantine = format!("version-{}", result.len() + 1);
-            restore::snapshot_entry(root, &path, dir.as_raw_fd(), &e.quarantine)?;
+            copied.extend(restore::snapshot_entry(
+                root,
+                &path,
+                dir.as_raw_fd(),
+                &e.quarantine,
+            )?);
             e.note.before = if in_place.contains(name) {
                 expected.clone()
             } else {
@@ -523,7 +530,7 @@ fn snapshot_plan(
     for (i, e) in result.iter_mut().enumerate() {
         e.seq = i as u64 + 1;
     }
-    Ok(result)
+    Ok((result, copied))
 }
 
 /// The effects a hold reverses, and those among them it holds only because
@@ -1222,7 +1229,7 @@ fn prepare(
         }
     }
     in_place.retain(|name| !replaced.contains(name));
-    let agent = snapshot_plan(
+    let (agent, _) = snapshot_plan(
         root.as_raw_fd(),
         &agent_dir,
         &agent_names,
@@ -1473,13 +1480,23 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
             .filter(|e| e.op == "modify")
             .map(|e| e.path.clone())
             .collect();
-        for mut e in snapshot_plan(
+        let (effects, copied) = snapshot_plan(
             root.as_raw_fd(),
             &j.quarantine,
             &names,
             &restored,
             &in_place,
-        )? {
+        )?;
+        // Without the note a later plain undo refuses, and nothing is lost.
+        let tops: Vec<_> = effects
+            .iter()
+            .filter(|e| !e.quarantine.is_empty())
+            .map(|e| j.quarantine.join(&e.quarantine))
+            .collect();
+        if let Err(e) = restore::copies::note(home, id, &tops, &copied) {
+            journal::warn_at(&j.folder, &format!("folder record: {e:#}"));
+        }
+        for mut e in effects {
             e.note.ordinary = ordinary.contains(&e.path);
             j.append(e)?;
         }

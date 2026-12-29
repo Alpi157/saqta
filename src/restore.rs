@@ -1,6 +1,7 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
 mod below;
 mod checkpoints;
+pub(crate) mod copies;
 pub mod dependencies;
 mod disk;
 pub mod folders;
@@ -843,12 +844,24 @@ impl Undo {
         }
         Ok(())
     }
+    /// The folder at `p`, as it is once its last permission bits are set.
+    fn closed_folder(&self, p: &Path) -> io::Result<Option<State>> {
+        let mut folder = self.state(p)?.filter(State::directory);
+        if let Some(st) = &mut folder
+            && let Some(bits) = self.folders.get(&journal::display(p))
+            && st.mode & 0o7777 == folders::working(*bits)
+        {
+            st.mode = libc::S_IFDIR | bits;
+        }
+        Ok(folder)
+    }
     fn save_directory_observations(
         &self,
         home: &Path,
         r: &journal::Record,
         restored: &BTreeMap<String, State>,
         observations: BTreeMap<String, Option<State>>,
+        seen: Vec<PathBuf>,
     ) -> io::Result<()> {
         let earlier: BTreeMap<PathBuf, Option<State>> = observations
             .into_iter()
@@ -892,18 +905,10 @@ impl Undo {
             };
             newer::add_folders(folder, &mut parents);
         }
+        parents.extend(seen);
         for p in parents {
-            if let Ok(Some(mut st)) = self.state(&p)
-                && st.directory()
-            {
-                let name = journal::display(&p);
-                // As it is once its last permission bits are set.
-                if let Some(bits) = self.folders.get(&name)
-                    && st.mode & 0o7777 == folders::working(*bits)
-                {
-                    st.mode = libc::S_IFDIR | bits;
-                }
-                observations.insert(name, Some(st));
+            if let Ok(Some(st)) = self.closed_folder(&p) {
+                observations.insert(journal::display(&p), Some(st));
             }
         }
         for (p, before) in self.recovery.alias_parents.iter() {
@@ -1075,7 +1080,20 @@ impl Undo {
     }
 }
 
-pub fn snapshot_entry(root: i32, path: &Path, target: i32, name: &str) -> io::Result<()> {
+/// A folder, and the one that it is a copy of.
+pub(crate) struct Copied {
+    pub(crate) new: State,
+    pub(crate) old: State,
+}
+
+/// Copy what is at `path` to `name` in the folder `target`. Returns the
+/// folders that it made.
+pub(crate) fn snapshot_entry(
+    root: i32,
+    path: &Path,
+    target: i32,
+    name: &str,
+) -> io::Result<Vec<Copied>> {
     let parent = path
         .parent()
         .and_then(|p| p.strip_prefix("/").ok())
@@ -1090,12 +1108,15 @@ pub fn snapshot_entry(root: i32, path: &Path, target: i32, name: &str) -> io::Re
         path.file_name()
             .ok_or_else(|| io::Error::other("missing snapshot name"))?,
     )?;
-    Undo::copy_tree(
+    let mut made = Vec::new();
+    Undo::copy_folders(
         source.as_raw_fd(),
         &source_name,
         target,
         &CString::new(name)?,
-    )
+        &mut made,
+    )?;
+    Ok(made)
 }
 
 /// `current_secure` for a hold's post-states: a symlink where a folder
@@ -1913,7 +1934,7 @@ fn undo(
         newer::Ended {
             late,
             own,
-            release: held != id,
+            release: (held != id).then_some(held),
             unreported,
         }
     };
@@ -2636,7 +2657,11 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     let result = restore_effects(&mut undo, &r, verbose, &mut summary).and_then(|()| {
         undo.settle(&r)?;
         let restored = restored_origins(&r)?;
-        undo.save_directory_observations(home, &r, &restored, observations)?;
+        let seen = match ended.release {
+            Some(held) => undo.seen_by_the_hold(held),
+            None => Vec::new(),
+        };
+        undo.save_directory_observations(home, &r, &restored, observations, seen)?;
         let (alias_posts, alias_times) = reverse_alias_names(&r, alias_posts, &alias_times)?;
         undo.save_alias_observations(home, &r, restored, alias_posts, alias_times)?;
         if let Some(path) = seal {

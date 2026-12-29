@@ -7,14 +7,14 @@ use super::{newer::Check, *};
 use std::os::unix::fs::MetadataExt;
 
 /// One entry of a folder.
-struct Entry {
-    path: PathBuf,
-    now: State,
+pub(super) struct Entry {
+    pub(super) path: PathBuf,
+    pub(super) now: State,
     /// When its content or its names last changed.
     ctime: (i64, i64),
 }
 
-fn entries(root: i32, folder: &Path) -> io::Result<Vec<Entry>> {
+pub(super) fn entries(root: i32, folder: &Path) -> io::Result<Vec<Entry>> {
     let open = journal::open_folder(root, folder)?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(format!("/proc/self/fd/{}", open.as_raw_fd()))? {
@@ -32,6 +32,39 @@ fn entries(root: i32, folder: &Path) -> io::Result<Vec<Entry>> {
         });
     }
     Ok(entries)
+}
+
+impl Undo {
+    /// The folders of a hold whose release is undone here, that are again as
+    /// the hold left them, for `save_directory_observations`. The release kept
+    /// copies: each has to stand for the very folder that the hold saw, and
+    /// look like it (decisions 0015 and 0074). Without them a later plain undo
+    /// refuses, and nothing is lost. So a failure never stops the undo.
+    pub(super) fn seen_by_the_hold(&self, held: u64) -> Vec<PathBuf> {
+        let seen = || -> Result<Vec<PathBuf>> {
+            let restored = crate::hold::restored(&self.home, held)?;
+            let stands = stands::Stands::read(&self.home)?;
+            let mut seen = Vec::new();
+            for (name, left) in restored.into_iter().flat_map(|(_, posts)| posts) {
+                let Some(left) = left.filter(State::directory) else {
+                    continue;
+                };
+                let path = journal::path(&name)?;
+                if let Ok(Some(now)) = self.closed_folder(&path)
+                    && newer::same_version(&left, &now)
+                    && stands.leads(&now, &left)
+                {
+                    seen.push(path);
+                }
+            }
+            Ok(seen)
+        };
+        seen().unwrap_or_else(|e| {
+            let folder = self.home.join("cmd").join(self.id.to_string());
+            journal::warn_at(&folder, &format!("folder record: {e:#}"));
+            Vec::new()
+        })
+    }
 }
 
 impl Check<'_> {

@@ -8,6 +8,19 @@ impl Undo {
         to: i32,
         dest: &std::ffi::CStr,
     ) -> io::Result<()> {
+        Self::copy_folders(from, name, to, dest, &mut Vec::new())
+    }
+
+    /// `copy_tree` that adds each folder it makes to `made`, with the folder
+    /// that it is a copy of. Both are the open folders, whatever happens to
+    /// their names meanwhile.
+    pub(super) fn copy_folders(
+        from: i32,
+        name: &std::ffi::CStr,
+        to: i32,
+        dest: &std::ffi::CStr,
+        made: &mut Vec<Copied>,
+    ) -> io::Result<()> {
         let st = sys::stat_at(from, name)?
             .ok_or_else(|| io::Error::other("missing displaced move input"))?;
         if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
@@ -28,7 +41,13 @@ impl Undo {
         )?;
         for entry in fs::read_dir(format!("/proc/self/fd/{}", source.as_raw_fd()))? {
             let child = cstr(&entry?.file_name())?;
-            Self::copy_tree(source.as_raw_fd(), &child, target.as_raw_fd(), &child)?;
+            Self::copy_folders(source.as_raw_fd(), &child, target.as_raw_fd(), &child, made)?;
+        }
+        if let (Some(new), Some(old)) = (
+            journal::state_at(target.as_raw_fd(), c".")?,
+            journal::state_at(source.as_raw_fd(), c".")?,
+        ) {
+            made.push(Copied { new, old });
         }
         sys::metadata_fd(
             target.as_raw_fd(),

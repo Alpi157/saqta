@@ -2,13 +2,14 @@
 
 ## Context
 
-Plain undo took newer work away. It trusted folders another undo had looked at, never compared what had moved with a folder, and after a kill took everything until Saqta's next look.
+Plain undo took newer work away. It trusted folders another undo had looked at, never compared what had moved with a folder, and after a kill took too much.
 
 ## Decision
 
 - When a command ends, Saqta follows each touched thing and emptied name through its renames (`src/finals.rs`). `post.log` gets the state there too.
 - `undo-folders.log` says which new folder stands for which old one when an undo or a hold made it again or left it standing (0069).
 - What an undo saw of a folder (0015) counts only for the recorded folder or one that stands for it.
+- A release copies folders. Each copy stands for the folder that was read, not for a name, unless it holds something newer than an earlier command (`src/restore/copies.rs`).
 - A folder the command made, no longer exactly as left, may hold only the command's names, at any depth.
 - All below a folder that a release put in place is compared with its recorded states, or by time without any (`src/restore/below.rs`). A folder's time alone is nothing newer.
 - Without a recorded state, a change over 20 ms after the end is newer. A command that never ended ends with its last effect.
@@ -24,4 +25,4 @@ Plain undo took newer work away. It trusted folders another undo had looked at, 
 
 ## Consequences
 
-Plain undo refuses for a folder that an older Saqta made again (no line), and for a killed command that went on writing.
+Plain undo refuses for a folder that an older Saqta made again or copied (no line), and for a killed command that went on writing. An older file that a person moved into a copied folder isn't seen: it moves along.
