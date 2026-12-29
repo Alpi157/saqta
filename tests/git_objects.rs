@@ -37,6 +37,10 @@ impl Project {
             ("GIT_AUTHOR_EMAIL", "n@example.invalid"),
             ("GIT_COMMITTER_NAME", "n"),
             ("GIT_COMMITTER_EMAIL", "n@example.invalid"),
+            // The names of the commits, and so their folders, are always the
+            // same.
+            ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+            ("GIT_COMMITTER_DATE", "1700000000 +0000"),
         ] {
             s.env.insert(name.into(), value.into());
         }
