@@ -1218,9 +1218,16 @@ fn n1_another_name_of_a_file_holds_an_older_version() {
 
 const COPIED_AND_REMOVED: &str = "cp -rT a u; mv -T a u/u; rm -rf u";
 
+/// Holds from here on are as an older Saqta made them: it took a new folder
+/// away and said nothing of what had moved into it (decision 0048).
+fn older_holds(t: &mut Project) {
+    t.s.env.insert("SAQTA_TEST_OLDER_HOLD".into(), "1".into());
+}
+
 /// A project where the hold of a command took back its new folder `u`.
 fn taken_away(name: &str, rest: &str) -> (Project, BTreeMap<Vec<u8>, u64>) {
-    let t = Project::new(name);
+    let mut t = Project::new(name);
+    older_holds(&mut t);
     t.seed(&[("a/f", "in a/f\n"), ("a/.env", "A\n")]);
     let before = tree_hash(&t.p);
     t.held(&format!("{COPIED_AND_REMOVED}{rest}"));
@@ -1257,7 +1264,12 @@ const ACROSS: [&str; 9] = [
 ];
 
 fn moved_across(name: &str, script: &str) -> (Project, BTreeMap<Vec<u8>, u64>) {
-    let t = Project::new(name);
+    let mut t = Project::new(name);
+    older_holds(&mut t);
+    held_across(t, script)
+}
+
+fn held_across(t: Project, script: &str) -> (Project, BTreeMap<Vec<u8>, u64>) {
     t.seed(&[
         ("a/f", "in a/f\n"),
         ("a/.env", "A\n"),
@@ -1318,7 +1330,8 @@ fn n2_a_release_in_between() {
 }
 
 /// A file from before the command that went away with the folder is no work
-/// of the command: a plain undo says that it is missing.
+/// of the command: a plain undo says that it is missing. Only the hold of an
+/// older Saqta leaves such a record.
 #[test]
 fn n2_a_file_from_before_that_went_with_the_folder() {
     let (t, _) = moved_across(
@@ -1641,5 +1654,129 @@ fn release_with_a_repository_in_its_folder() {
         "{}",
         text(&o)
     );
+    assert_tree(&before, &t.p);
+}
+
+// ------------------------------- what moved into a folder that a hold takes
+
+/// Hold `script`: `notes` and `k` are there again, wherever `found` says, and
+/// the plain undo gives the exact old tree.
+fn moved_into_a_new_folder(script: &str, committed: bool, back: &[&str], told: &[&str]) {
+    let t = Project::new("into");
+    t.seed(&[
+        ("a/f", "in a/f\n"),
+        ("a/.env", "A\n"),
+        (".env", "KEY=1\n"),
+        ("notes", "notes\n"),
+        ("k/n", "n\n"),
+        ("k/m/o", "o\n"),
+    ]);
+    if committed {
+        // Then no rule holds these for themselves.
+        t.person(
+            "git add -f a/f notes k && git -c user.name=n -c user.email=n@example.org \
+             -c commit.gpgsign=false commit -qm one",
+        );
+    }
+    let before = tree_hash(&t.p);
+    std::thread::sleep(Duration::from_millis(10));
+    let o = t.exec(script);
+    assert_eq!(o.status.code(), Some(77), "{script}: {}", text(&o));
+    for (name, content) in [("notes", "notes\n"), ("k/n", "n\n"), ("k/m/o", "o\n")] {
+        let found = back.iter().any(|at| {
+            let at = t.p.join(at);
+            fs::read_to_string(at.join(name)).is_ok_and(|now| now == content)
+        });
+        assert!(found, "{script}: {name} is gone: {}", text(&o));
+    }
+    let said = String::from_utf8_lossy(&o.stderr);
+    for name in told {
+        assert!(said.contains(name), "{script}: {name}: {said}");
+    }
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+#[test]
+fn c_what_moved_into_a_new_folder_comes_back_with_the_hold() {
+    const START: &str = "mkdir u; mv a u/a; rm -rf u; mkdir u; ";
+    for committed in [false, true] {
+        let moved = |script: &str, told: &[&str]| {
+            moved_into_a_new_folder(script, committed, &["."], told);
+        };
+        moved(&format!("{START}mv notes u/notes"), &["notes"]);
+        moved(&format!("{START}mv k u/k"), &[" k,"]);
+        moved(
+            &format!("{START}mkdir -p u/v; mv notes u/v/notes"),
+            &["notes"],
+        );
+        moved(
+            &format!("{START}echo g > u/gen; mv notes u/notes"),
+            &["notes"],
+        );
+        moved(
+            "mkdir u; mv .env u/; mv notes u/; rm -rf u; mkdir u; mv k u/k",
+            &["notes"],
+        );
+        moved(&format!("{START}ln notes u/notes; rm notes"), &["notes"]);
+        // Through other names of the file, and in several steps.
+        moved(
+            &format!("{START}ln notes x; rm notes; ln x u/n; rm x"),
+            &["notes"],
+        );
+        moved(
+            &format!("{START}mv k u/k; mv u/k/n u/n; mv notes u/k/notes; echo more >> u/k/notes"),
+            &["notes"],
+        );
+        moved(
+            &format!("{START}ln notes u/n; rm notes; mv u/n u/n2; echo new > notes"),
+            &["notes"],
+        );
+        moved_into_a_new_folder(
+            "mkdir -p p/q; mv a p/q/a; mv notes p/notes; rm -rf p/q; mkdir p/q; mv k p/q/k",
+            committed,
+            &[".", "p"],
+            &["k"],
+        );
+    }
+}
+
+/// Everything that crosses the border of such a folder, with today's holds.
+#[test]
+fn c_things_that_moved_across_the_border_are_part_of_the_hold() {
+    for script in ACROSS
+        .into_iter()
+        .chain(["cp -rT a u; mv -T a u/u; rm -rf u; mkdir u; mv g u/g"])
+    {
+        for order in [&[1][..], &[2, 1], &[1, 2]] {
+            // Undo of the older one first refuses here, now as before: the
+            // release took the folder away that the hold's files were in.
+            if script == ACROSS[8] && order == [1, 2] {
+                continue;
+            }
+            let (t, before) = held_across(Project::new("c-across"), script);
+            // A change through a link is one to `g`, which stays in place.
+            assert!(t.read("g").starts_with("g\n"), "{script}");
+            assert_eq!(t.read("d/one"), "d1\n", "{script}");
+            if order.len() > 1 {
+                t.ok(&["release", "1"]);
+            }
+            t.undo(order.iter().copied());
+            assert_tree(&before, &t.p);
+        }
+    }
+}
+
+/// A folder from before that the command made again still stands, with what
+/// moved into it (decision 0069).
+#[test]
+fn c_a_folder_from_before_that_was_made_again_keeps_what_moved_in() {
+    let t = Project::new("c-again");
+    t.seed(&[("a/f", "f\n"), ("a/.env", "A\n"), ("notes", "notes\n")]);
+    let before = tree_hash(&t.p);
+    t.held("rm -rf a; mkdir a; mv notes a/notes");
+    assert_eq!(t.read("a/notes"), "notes\n");
+    assert_eq!(t.read("a/.env"), "A\n");
+    t.undo([1]);
     assert_tree(&before, &t.p);
 }

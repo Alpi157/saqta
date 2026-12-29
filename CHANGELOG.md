@@ -41,6 +41,10 @@ alpha releases may change behavior between versions.
   folder that the release had put in place. Only a new entry directly in that
   folder made it refuse. Now it compares everything below the folder. Such work
   is in undo's recovery folder too.
+- An automatic restore could take away a file that the command had only moved.
+  It happened when the command moved the file into a new folder that the
+  restore then removed. No message said so, and cleanup could delete the last
+  copy. Now the file goes back to its old name, and the message names it.
 - After you upgrade, a plain undo can refuse where an older version had put a
   folder back: nothing says that it is the same folder. Look at the paths it
   names, then use `--force`.

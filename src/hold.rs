@@ -17,7 +17,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::{CString, OsString},
     fs::{self, OpenOptions},
     io::{self, IsTerminal},
@@ -528,10 +528,15 @@ fn snapshot_plan(
 
 /// The effects a hold reverses, and those among them it holds only because
 /// they changed a held file through another name.
+///
+/// A folder that didn't exist before the command goes away when its creation
+/// is reversed. Then everything that the command did below it is reversed
+/// too: something from before can have moved into it (decision 0048).
 fn select(
     record: &Record,
     decision: &Decision,
     after: u64,
+    left: &Posts,
 ) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
     let all = decision.rule() == Some(Rule::R1);
     let mut paths = decision.names();
@@ -566,6 +571,16 @@ fn select(
             .flatten()
             .any(|state| files.find(state).is_some())
     };
+    let new = new_names(record)?;
+    // The files that go away with a folder. One of them can be from before,
+    // when the command linked it there and deleted its old name.
+    let mut went: Files<()> = Files::default();
+    let last_name_went = |e: &Effect, went: &Files<()>| {
+        let before = e.note.before.as_ref().filter(|state| !state.directory());
+        e.op == "delete"
+            && !as_an_older_hold()
+            && before.is_some_and(|state| went.find(state).is_some())
+    };
     loop {
         let previous = selected.len();
         for (e, first, second) in &effects {
@@ -576,9 +591,10 @@ fn select(
             // swap a file with the directory that held a selected path.
             let first_directory = e.note.before.as_ref().is_some_and(State::directory);
             let second_directory = e.note.before2.as_ref().is_some_and(State::directory);
+            let below = |p: &Path| p.ancestors().skip(1).any(|p| subtrees.contains(p));
             let overlaps = |p: &Path, directory: bool| {
                 paths.contains(p)
-                    || p.ancestors().skip(1).any(|p| subtrees.contains(p))
+                    || below(p)
                     || (directory
                         && paths
                             .range(p.to_owned()..)
@@ -590,11 +606,25 @@ fn select(
                 || second
                     .as_ref()
                     .is_some_and(|p| overlaps(p, second_directory));
-            if named || same_file(e) {
+            if named || same_file(e) || last_name_went(e, &went) {
                 if !named {
                     by_file.insert(e.seq);
                 }
                 selected.insert(e.seq);
+                for (path, before) in [
+                    (Some(first), &e.note.before),
+                    (second.as_ref(), &e.note.before2),
+                ] {
+                    if let Some(path) = path.filter(|path| below(path)) {
+                        let last = left.get(&journal::display(path)).and_then(Option::as_ref);
+                        for state in before.iter().chain(last).filter(|state| !state.directory()) {
+                            went.add(state.clone(), ());
+                        }
+                    }
+                }
+                if e.op == "create" && new.contains(first) {
+                    subtrees.insert(first.clone());
+                }
                 paths.insert(first.clone());
                 paths.extend(second.iter().cloned());
                 if (first_directory || second_directory)
@@ -610,6 +640,32 @@ fn select(
         }
     }
     Ok((selected, by_file))
+}
+
+/// For tests of old records: make the hold as a Saqta did that left what is
+/// below a new folder out of it.
+fn as_an_older_hold() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SAQTA_TEST_OLDER_HOLD").is_some()
+}
+
+/// The names that the command made something at before it did anything else
+/// there: nothing was there before.
+fn new_names(record: &Record) -> Result<HashSet<PathBuf>> {
+    if as_an_older_hold() {
+        return Ok(HashSet::new());
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut new = HashSet::new();
+    let happened = |e: &&Effect| {
+        e.op != "blocked" && !e.note.lookup_failed && record.outcomes.get(&e.seq) != Some(&false)
+    };
+    for e in record.effects.iter().filter(happened) {
+        if seen.insert(&e.path) && e.op == "create" {
+            new.insert(journal::path(&e.path)?);
+        }
+        seen.insert(&e.path2);
+    }
+    Ok(new)
 }
 
 /// The files the held paths named before the command: the first state the
@@ -1072,7 +1128,8 @@ fn prepare(
     let Some(rule) = decision.rule() else {
         return Ok(Prepared::default());
     };
-    let (selected, by_file) = select(record, decision, after)?;
+    let observed = journal::post_states(&j.folder)?;
+    let (selected, by_file) = select(record, decision, after, &observed.known)?;
     // the index. The undo engine keeps the locks in the recovery directory.
     let interrupted_locks = names(record, &decision.interrupted_locks);
     let all: BTreeSet<u64> = selected
@@ -1080,7 +1137,6 @@ fn prepare(
         .copied()
         .collect();
     let root = root()?;
-    let observed = journal::post_states(&j.folder)?;
     // What can't go back safely stays, with what belongs to it. Leaving a
     // path out changes which names the plan looks at, so look until nothing
     // new turns up.
