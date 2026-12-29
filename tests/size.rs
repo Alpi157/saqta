@@ -414,10 +414,11 @@ fn undo_of_a_release_that_put_a_folder_in_place() {
 }
 
 /// A release copies the folders that it takes away, and says for each which
-/// one it stands for. Its undo looks at all of them again.
+/// one it stands for. Its undo looks at all of them again. Below about 500
+/// folders each one costs half as much, so a smaller start proves nothing.
 #[test]
 fn release_of_many_folders() {
-    grows_in_proportion("size-release-folders", 250, ["release", "undo"], |t| {
+    grows_in_proportion("size-release-folders", 500, ["release", "undo"], |t| {
         let config = PathBuf::from(&t.s.env[OsStr::new("HOME")]).join(".config/saqta");
         fs::create_dir_all(&config).unwrap();
         fs::write(
