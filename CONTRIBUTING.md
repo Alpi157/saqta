@@ -61,8 +61,8 @@ PROPTEST_RNG_SEED=SEED SAQTA_HARNESS_CASES=5000 SAQTA_HARNESS_RULES_CASES=2000 \
   PROPTEST_MAX_SHRINK_ITERS=20000 cargo test --locked --test harness
 ```
 
-`tests/newer_sessions.rs` puts a person's work between the commands and checks
-that a plain undo never takes it away
+`tests/newer_sessions.rs` puts a person's work between the commands, releases
+some holds, and checks that a plain undo never takes newer work away
 ([decision 0074](docs/decisions/0074-what-counts-as-newer-work.md)). It has its
 own `DEFAULT_SEED` and runs 48 sessions, or `SAQTA_NEWER_CASES`. The nightly
 workflow runs 2,000 with the same fresh seed.
