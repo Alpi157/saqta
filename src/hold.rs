@@ -1,6 +1,7 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
 mod folders;
 mod leave;
+mod links;
 mod taken;
 mod undid;
 use crate::{
@@ -17,7 +18,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{CString, OsString},
     fs::{self, OpenOptions},
     io::{self, IsTerminal},
@@ -536,15 +537,20 @@ fn snapshot_plan(
 /// The effects a hold reverses, and those among them it holds only because
 /// they changed a held file through another name.
 ///
-/// A folder that didn't exist before the command goes away when its creation
-/// is reversed. Then everything that the command did below it is reversed
-/// too: something from before can have moved into it (decision 0048).
+/// A folder that the command made goes away when its creation is reversed.
+/// Then everything that the command did below it is reversed too: something
+/// from before can have moved into it. Only the folders in `stay` don't go
+/// (decision 0069). A name that the command had linked to a file from before
+/// goes away the same way. Then the file gets its other names back, so it
+/// never loses its last one (decision 0048).
 fn select(
     record: &Record,
     decision: &Decision,
     after: u64,
     left: &Posts,
+    stay: &BTreeSet<PathBuf>,
 ) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
+    let older_hold = as_an_older_hold();
     let all = decision.rule() == Some(Rule::R1);
     let mut paths = decision.names();
     // Every file of a held database goes back, or none (decision 0065).
@@ -578,15 +584,20 @@ fn select(
             .flatten()
             .any(|state| files.find(state).is_some())
     };
-    let new = new_names(record)?;
-    // The files that go away with a folder. One of them can be from before,
-    // when the command linked it there and deleted its old name.
-    let mut went: Files<()> = Files::default();
-    let last_name_went = |e: &Effect, went: &Files<()>| {
-        let before = e.note.before.as_ref().filter(|state| !state.directory());
-        e.op == "delete"
-            && !as_an_older_hold()
-            && before.is_some_and(|state| went.find(state).is_some())
+    let links = if older_hold {
+        HashMap::new()
+    } else {
+        links::to_older_files(record, left)?
+    };
+    // The files that lose one of these links.
+    let mut unlinked: Files<()> = Files::default();
+    // Whether the effect took a name away from one of them.
+    let took_a_name = |e: &Effect, unlinked: &Files<()>| {
+        matches!(e.op.as_str(), "delete" | "rename" | "exchange")
+            && [&e.note.before, &e.note.before2]
+                .into_iter()
+                .flatten()
+                .any(|state| unlinked.find(state).is_some())
     };
     loop {
         let previous = selected.len();
@@ -613,23 +624,15 @@ fn select(
                 || second
                     .as_ref()
                     .is_some_and(|p| overlaps(p, second_directory));
-            if named || same_file(e) || last_name_went(e, &went) {
+            if named || same_file(e) || took_a_name(e, &unlinked) {
                 if !named {
                     by_file.insert(e.seq);
                 }
                 selected.insert(e.seq);
-                for (path, before) in [
-                    (Some(first), &e.note.before),
-                    (second.as_ref(), &e.note.before2),
-                ] {
-                    if let Some(path) = path.filter(|path| below(path)) {
-                        let last = left.get(&journal::display(path)).and_then(Option::as_ref);
-                        for state in before.iter().chain(last).filter(|state| !state.directory()) {
-                            went.add(state.clone(), ());
-                        }
-                    }
+                if let Some(file) = links.get(&e.seq) {
+                    unlinked.add(file.clone(), ());
                 }
-                if e.op == "create" && new.contains(first) {
+                if e.op == "create" && !older_hold && !stay.contains(first) {
                     subtrees.insert(first.clone());
                 }
                 paths.insert(first.clone());
@@ -653,26 +656,6 @@ fn select(
 /// below a new folder out of it.
 fn as_an_older_hold() -> bool {
     cfg!(debug_assertions) && std::env::var_os("SAQTA_TEST_OLDER_HOLD").is_some()
-}
-
-/// The names that the command made something at before it did anything else
-/// there: nothing was there before.
-fn new_names(record: &Record) -> Result<HashSet<PathBuf>> {
-    if as_an_older_hold() {
-        return Ok(HashSet::new());
-    }
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut new = HashSet::new();
-    let happened = |e: &&Effect| {
-        e.op != "blocked" && !e.note.lookup_failed && record.outcomes.get(&e.seq) != Some(&false)
-    };
-    for e in record.effects.iter().filter(happened) {
-        if seen.insert(&e.path) && e.op == "create" {
-            new.insert(journal::path(&e.path)?);
-        }
-        seen.insert(&e.path2);
-    }
-    Ok(new)
 }
 
 /// The files the held paths named before the command: the first state the
@@ -1136,14 +1119,15 @@ fn prepare(
         return Ok(Prepared::default());
     };
     let observed = journal::post_states(&j.folder)?;
-    let (selected, by_file) = select(record, decision, after, &observed.known)?;
+    let root = root()?;
+    let stay = folders::staying(root.as_raw_fd(), record, &observed)?;
+    let (selected, by_file) = select(record, decision, after, &observed.known, &stay)?;
     // the index. The undo engine keeps the locks in the recovery directory.
     let interrupted_locks = names(record, &decision.interrupted_locks);
     let all: BTreeSet<u64> = selected
         .union(&decision.interrupted_locks)
         .copied()
         .collect();
-    let root = root()?;
     // What can't go back safely stays, with what belongs to it. Leaving a
     // path out changes which names the plan looks at, so look until nothing
     // new turns up.

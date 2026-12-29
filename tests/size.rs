@@ -413,6 +413,35 @@ fn undo_of_a_release_that_put_a_folder_in_place() {
     });
 }
 
+/// A hold follows each link to its file, and gives the files their old names
+/// back.
+#[test]
+fn hold_of_a_folder_with_many_links() {
+    const LINK: &str = "os.system('mv k w; rm -rf w')
+os.mkdir('k')
+for i, p in enumerate(names):
+    os.link('t/' + p, f'k/l{i}')
+    os.unlink('t/' + p)";
+    grows_in_proportion("size-links", 200, ["command", "undo"], |t| {
+        t.committed();
+        fs::create_dir_all(t.p.join("k")).unwrap();
+        fs::write(t.p.join("k/.env"), "KEY=1\n").unwrap();
+        let script = format!(
+            "import os\nnames = [f'd{{i // 100}}/f{{i}}' for i in range({})]\n{LINK}",
+            t.n
+        );
+        let mut c =
+            t.s.exec(&["--session", "size", "--", "python3", "-c", &script]);
+        c.current_dir(&t.p);
+        let started = Instant::now();
+        let o = finish(c);
+        let command = started.elapsed();
+        assert_eq!(o.status.code(), Some(77), "{o:?}");
+        assert!(t.files("t").all(|path| path.exists()));
+        [command, t.undo(&["1"])]
+    });
+}
+
 /// A release copies the folders that it takes away, and says for each which
 /// one it stands for. Its undo looks at all of them again. Below about 500
 /// folders each one costs half as much, so a smaller start proves nothing.

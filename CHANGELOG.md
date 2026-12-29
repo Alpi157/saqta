@@ -48,9 +48,11 @@ alpha releases may change behavior between versions.
   keeps the current one. Edits that an earlier version recorded this way are
   treated the same.
 - An automatic restore could take away a file that the command had only moved.
-  It happened when the command moved the file into a new folder that the
-  restore then removed. No message said so, and cleanup could delete the last
-  copy. Now the file goes back to its old name, and the message names it.
+  It happened when the command moved the file into a folder that it had made,
+  and the restore then removed that folder. It also happened when the command
+  linked the file there and deleted its old name. No message said so, and
+  cleanup could delete the last copy. Now the file goes back to its old name,
+  and the message names it.
 - `saqta undo` could stop halfway, with some paths back and some not, and then
   `--resume` and `--force` failed too. It happened when the command had renamed
   a folder after it deleted or moved something in it, and you removed the folder

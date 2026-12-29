@@ -1943,6 +1943,104 @@ fn c_a_folder_from_before_that_was_made_again_keeps_what_moved_in() {
     assert_tree(&before, &t.p);
 }
 
+/// A small project with `.env` ignored and all but `notes` committed.
+fn mixed(name: &str) -> Project {
+    let t = Project::new(name);
+    t.seed(&[(".gitignore", ".env\n")]);
+    for name in ["a/f", "b/f", "b/s/f", "b/s/k", "f", "k/n", "d/one"] {
+        t.seed(&[(name, &format!("in {name}\n"))]);
+    }
+    t.person(
+        "git add -A && git -c user.name=n -c user.email=n@example.org \
+         -c commit.gpgsign=false commit -qm start",
+    );
+    t.seed(&[("a/.env", "A\n"), ("k/.env", "K\n"), ("notes", "notes\n")]);
+    t
+}
+
+/// `script` is held. Then every file from before is there with its content, and
+/// the message names `told`. A plain undo gives the old tree.
+fn hold_loses_nothing(script: &str, told: &[&str]) -> Project {
+    let t = mixed("c-loses");
+    let before = tree_hash(&t.p);
+    let files = contents(&t.p);
+    let o = t.exec(script);
+    let said = text(&o);
+    assert_eq!(o.status.code(), Some(77), "{script}: {said}");
+    let there = contents(&t.p);
+    for file in files.iter().filter(|c| c.len() < 20) {
+        assert!(there.contains(file), "{script}: {file:?} is gone: {said}");
+    }
+    for name in told {
+        assert!(said.contains(name), "{script}: {name} isn't named: {said}");
+    }
+    let undone = t.saqta(&["undo", "1"]);
+    assert!(undone.status.success(), "{script}: {}", text(&undone));
+    assert_tree(&before, &t.p);
+    t
+}
+
+/// A folder that a hold takes away can have had the same name before. The
+/// folder above it was renamed, so it doesn't stand (decision 0069).
+#[test]
+fn c_what_moved_into_a_folder_made_again_below_a_renamed_one() {
+    const AGAIN: &str = "mv b u; mv a u/s/; rm -rf u/s; mkdir u/s; ";
+    let again = |last: &str, told: &[&str]| {
+        hold_loses_nothing(&format!("{AGAIN}{last}"), told);
+    };
+    // The session of seed 6038740065658047701.
+    hold_loses_nothing(
+        "mv -T b u; mv -T a u/s/u; rm -rf u/s; mkdir u/s; echo t > u/s/f",
+        &["u/s"],
+    );
+    again("echo t > u/s/new", &["u/s"]);
+    again("mv notes u/s/notes", &["notes"]);
+    again("mv k u/s/k", &["k"]);
+    again("mv f u/s/f", &["u/s"]);
+    hold_loses_nothing(
+        "mkdir -p v/s; mv a/.env v/s/; rm -rf v/s; cp -r k v/s; mv notes v/s/",
+        &["notes"],
+    );
+    hold_loses_nothing(
+        "mkdir -p u/s; mv k u/s/; rm -rf u/s; mkdir -p u/s/n; mv notes u/s/; mv notes u/",
+        &["notes"],
+    );
+}
+
+/// A hold that takes a link away gives the file its other names back.
+#[test]
+fn c_the_last_name_of_a_file_from_before_stays() {
+    for script in [
+        "mv k w; rm -rf w; mkdir k; ln notes k/l; rm notes",
+        "mv b u; mv a u/s/a; rm -rf u/s; cp -r k u/s; ln notes u/s/l; rm notes",
+        // Another file has the name now.
+        "mv k w; rm -rf w; mkdir k; ln notes k/l; echo new > x; mv x notes",
+        // Through a third name, and through a folder that moved.
+        "mv k w; rm -rf w; mkdir k; ln notes x; rm notes; ln x k/l; rm x",
+        "mv k w; rm -rf w; mkdir k; mv notes d/m; ln d/m k/l; rm d/m",
+        "mkdir w; mv k/.env w/; rm -rf w; mkdir w; ln notes w/l; rm notes; mv w k/w",
+        // The link itself has the name that goes back.
+        "rm k/.env; ln notes k/.env; rm notes",
+        "rm k/.env; ln notes x; rm notes; mv x k/.env",
+        "rm -rf k; ln notes k; rm notes",
+    ] {
+        let t = hold_loses_nothing(script, &["notes"]);
+        assert_eq!(t.read("notes"), "notes\n", "{script}");
+    }
+}
+
+/// Without a rename above it, such a folder stands (decision 0069).
+#[test]
+fn c_a_folder_made_again_keeps_the_commands_new_files() {
+    let t = mixed("c-stands");
+    let before = tree_hash(&t.p);
+    t.held("mv -T a b/s/u; rm -rf b/s; mkdir b/s; echo t > b/s/f");
+    assert_eq!(t.read("b/s/f"), "t\n");
+    assert_eq!(t.read("a/.env"), "A\n");
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
 // ---------------------- the folder of something that has to go back is gone
 
 /// `(command, person, folder)`: the person removes `folder`, which the
