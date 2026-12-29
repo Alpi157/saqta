@@ -143,6 +143,21 @@ impl<M: Mark> Tree<M> {
         }
     }
 
+    /// The marks of the folders above `path`, the nearest one first.
+    pub fn above(&self, path: &Path) -> impl Iterator<Item = &M> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        let above = path.parent().unwrap_or(Path::new(""));
+        for part in above.components().map(|part| part.as_os_str()) {
+            let Some(&next) = self.nodes[at].below.get(part) else {
+                break;
+            };
+            at = next;
+            found.extend(self.nodes[at].mark.as_ref());
+        }
+        found.into_iter().rev()
+    }
+
     /// Every marked name, with its mark.
     pub fn into_marks(mut self) -> Vec<(PathBuf, M)> {
         let mut found = Vec::new();

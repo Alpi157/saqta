@@ -95,6 +95,8 @@ pub(crate) struct Versions<'a> {
     /// changed first needs it. Saqta makes and removes these names, and it
     /// does neither while it looks at them.
     own: Option<HashMap<names::Inode, u64>>,
+    /// Files that are git objects under another name.
+    pub(super) objects: HashSet<names::Inode>,
 }
 
 impl<'a> Versions<'a> {
@@ -111,6 +113,7 @@ impl<'a> Versions<'a> {
             qpath,
             effects: named,
             own: None,
+            objects: HashSet::new(),
         }
     }
 
@@ -132,14 +135,26 @@ impl<'a> Versions<'a> {
         {
             return Ok(Kept::Same);
         }
+        let same_file = || -> io::Result<bool> {
+            Ok(journal::state(&self.qpath.join(&e.quarantine))?
+                .is_some_and(|now| now.same_inode(expected)))
+        };
+        // Git sets the time of an object that it needs again, through any of
+        // its names (decision 0075).
+        if (saved.st_mode, saved.st_size) == (expected.mode, expected.size)
+            && (self.objects.contains(&(saved.st_dev, saved.st_ino))
+                || journal::path(&e.path).is_ok_and(|path| objects::is_object(&path)))
+            && same_file()?
+        {
+            return Ok(Kept::Same);
+        }
         // The file itself, not a copy: Saqta's link has kept the inode alive
         // since the command, so the number can't belong to another file.
         let the_file = e.op == "delete"
             && e.note.kept == "hard link"
             && saved.st_mode == expected.mode
             && saved.st_mode & libc::S_IFMT == libc::S_IFREG
-            && journal::state(&self.qpath.join(&e.quarantine))?
-                .is_some_and(|now| now.same_inode(expected));
+            && same_file()?;
         if !the_file || self.named_outside(&saved)? {
             return Ok(Kept::Changed);
         }

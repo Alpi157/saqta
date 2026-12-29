@@ -136,6 +136,17 @@ through a second name of the file, undo refuses with `pre-image changed`, and
 Undo the newest first. If a later command changed the same files, undo of the
 earlier one refuses until you undo the later one, or use `--force`.
 
+## Undo in a git repository
+
+Undo of `git add`, `git commit` or `git fetch` puts the branch, the index and
+your files back. What git stored in `.git/objects` stays, because a commit you
+made since may need it: `left 3 new git objects in place: a commit may need
+them`. No branch has these objects, so `git push` doesn't send them, and git
+clears them by itself, normally after two weeks. If the command added a secret,
+it is on your disk until then. `git gc --prune=now` clears it at once, together
+with everything else that no branch, tag or log needs. A repository that the
+command made, for example with `git clone`, goes away as a whole.
+
 ## Claude's own file edits
 
 Claude's Edit and Write calls are commands too: `saqta log` shows them as, for
@@ -199,3 +210,4 @@ it first.
 
 How undo checks for conflicts: [decision 0006](../decisions/0006-undo-safety.md).
 How it resumes: [decision 0009](../decisions/0009-resumable-undo.md).
+Why git objects stay: [decision 0075](../decisions/0075-undo-leaves-git-objects.md).

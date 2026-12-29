@@ -67,6 +67,12 @@ that a plain undo never takes it away
 own `DEFAULT_SEED` and runs 48 sessions, or `SAQTA_NEWER_CASES`. The nightly
 workflow runs 2,000 with the same fresh seed.
 
+`tests/git_sessions.rs` lets an agent and a person use git in one repository.
+After every undo `git fsck` must report nothing new, and with the agent alone
+no plain undo may refuse
+([decision 0075](docs/decisions/0075-undo-leaves-git-objects.md)). It runs 32
+sessions, or `SAQTA_GIT_CASES`, and 1,000 each night.
+
 A failing run keeps its fixtures, operations, system call results and journals
 in `target/saqta-tests/harness-*`. Running the harness workflow by hand with no
 seed replays the default seed; that run is part of the merge check.

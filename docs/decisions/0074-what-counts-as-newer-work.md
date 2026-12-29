@@ -11,7 +11,7 @@ Plain undo took newer work away. It trusted folders another undo had looked at. 
 - What an undo saw of a folder (0015) counts only for the recorded folder or one that stands for it.
 - A folder the command made, no longer exactly as left, may hold only the command's names, at any depth.
 - Without a recorded state, a change over 20 ms after the end is newer. A command that never ended ends with its last effect.
-- Undo refuses first and names each path. `--force` works as before. At a last name, git setting an object file's time is nothing newer.
+- Undo refuses first and names each path. `--force` works as before. Git objects have their own rules (0075).
 - Other commands' failed calls, and what their holds took back, count for nothing.
 - What a command made in a folder that its hold took away is gone: undo skips it. If things moved across that folder's border, undo makes it again meanwhile.
 

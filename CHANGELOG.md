@@ -5,6 +5,24 @@ alpha releases may change behavior between versions.
 
 ## Unreleased
 
+- **`saqta undo` could break a git repository.** It took away the git objects
+  that the command had added, also when a newer commit, branch, tag or merge of
+  yours needed them. It exited with 0 and said nothing. Now undo leaves these
+  objects where they are, with `--force` too, and says how many:
+  `left 3 new git objects in place: a commit may need them`. Everything else in
+  `.git` is undone as before. A repository that the command made still goes away
+  as a whole.
+
+  If you undid commands that ran `git add`, `git commit` or `git fetch` with an
+  earlier version, run `git fsck` in the project. When it says `missing blob`,
+  `bad object` or `invalid sha1 pointer`, the missing objects are in undo's
+  recovery folders (`q/main/undo-...` in Saqta's store) until cleanup removes
+  them. `recovery.log` there says which path each one came from: copy them back.
+- `saqta undo` no longer refuses with nobody else at work because git set the
+  time of an object that it needed again. That happened after `git stash pop`,
+  a second revert, `git gc` or two files with the same content.
+- A file that the command made and deleted again never stops an undo any more,
+  whatever became of its kept copy or its folder.
 - **Plain `saqta undo` could take away work that was newer than the command.**
   It exited with 0 and said nothing. The work was still in undo's recovery
   folder (`q/main/undo-...` in Saqta's store), but gone from the project. It

@@ -73,6 +73,11 @@ folder. When Saqta was killed during a command, everything that changed after
 the last thing Saqta recorded counts as newer
 ([0074](../decisions/0074-what-counts-as-newer-work.md)).
 
+In a git repository, undo puts back branches, `HEAD`, the index, logs and
+settings. It leaves the objects that the command added, as git does when you
+drop a commit: a newer commit may need them
+([0075](../decisions/0075-undo-leaves-git-objects.md)).
+
 ## When Saqta can't supervise
 
 If Saqta can't supervise a command, for example because the command already

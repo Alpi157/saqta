@@ -51,6 +51,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0071](0071-undo-syncs-in-groups.md) An undo syncs in groups
 - [0073](0073-copies-within-the-store-have-no-marker.md) Copies within the store have no marker
 - [0074](0074-what-counts-as-newer-work.md) What counts as newer work
+- [0075](0075-undo-leaves-git-objects.md) Undo leaves git objects
 
 ## Rules and holds
 

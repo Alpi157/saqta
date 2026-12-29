@@ -7,6 +7,7 @@ pub(crate) mod kept;
 mod known;
 mod names;
 pub mod newer;
+mod objects;
 #[cfg(test)]
 pub(crate) use names::tests as random;
 mod origins;
@@ -184,6 +185,8 @@ struct Undo {
     known: Option<Known>,
     alias_keys: BTreeSet<(u64, u64)>,
     output: Progress<io::Stdout>,
+    /// What it leaves as it is (decision 0075).
+    leave: objects::Leave,
     /// Size-only growth whose original bytes are gone: the file was replaced
     /// after the command. Only --force leaves these as they are.
     lost_prefixes: BTreeSet<u64>,
@@ -626,11 +629,34 @@ impl Undo {
         }
         Ok(())
     }
+    /// Whether this undo leaves `e` out. In a resume, one that an older
+    /// Saqta began can have reversed a part of what this one leaves out.
+    fn leaves(&self, e: &Effect) -> bool {
+        self.leave.skips(e.seq)
+            && !(self.resuming && self.leave.returned(e, &|p| self.state(p).ok().flatten()))
+    }
+    /// Whether nothing has to be done for `e`.
+    fn passes(&self, e: &Effect) -> bool {
+        // An older Saqta planned this one, and it began.
+        let begun = self.recovery.effect == e.seq && !self.recovery.pending.is_empty();
+        !begun && self.leaves(e) && !self.recovery.conflicts.contains(objects::name_after(e))
+    }
     fn plan(&mut self, e: &Effect) -> io::Result<()> {
         if self.recovery.changed_preimages.contains(&e.seq) {
             return self.keep_changed_preimage(e);
         }
+        if self.leaves(e) {
+            // Something newer has the name of a file that the command made
+            // and that is not there any more.
+            return self
+                .save_current(&journal::path(objects::name_after(e))?)
+                .map(|_| ());
+        }
         let p = journal::path(&e.path)?;
+        // An object that is there again at its name stays, whoever put it
+        // there.
+        let there_again = self.leave.is_free((e.seq, false))
+            && self.state(&p)?.is_some_and(|now| !now.directory());
         // Decided now, after the later effects were reversed: a folder the
         // preflight expected back may have been moved aside by another undo.
         let parent_missing = |this: &Self, p: &Path| {
@@ -638,7 +664,8 @@ impl Undo {
                 .is_some_and(|parent| !matches!(this.state(parent), Ok(Some(s)) if s.directory()))
         };
         if e.op != "create"
-            && (self.recovery.orphans.contains(&e.path) || (self.force && parent_missing(self, &p)))
+            && (self.recovery.orphans.contains(&e.path)
+                || (self.force || self.leave.is_free((e.seq, false))) && parent_missing(self, &p))
         {
             self.make_parents(&p)?;
         }
@@ -664,6 +691,7 @@ impl Undo {
                     }
                 }
             }
+            "delete" if there_again => self.recovery.noted = true,
             "delete" if !e.quarantine.is_empty() => {
                 if !self.absent.contains(&p) {
                     self.save_current(&p)?;
@@ -705,6 +733,12 @@ impl Undo {
                     }
                 }
             }
+            "rename" if there_again || self.leave.drops(e.seq) => {
+                self.recovery.noted = true;
+                self.recovery.begin_unit(None);
+                self.recovery.take_conflict(&e.path2);
+                self.save_current(&journal::path(&e.path2)?)?;
+            }
             "rename" => {
                 let dest = journal::path(&e.path2)?;
                 let Some(now) = self.state(&dest)? else {
@@ -741,7 +775,11 @@ impl Undo {
                 self.keep_move_input(&dest)?;
                 self.save_current(&p)?;
                 self.recovery.begin_unit(None);
-                self.push_move(&dest, &p);
+                if self.leave.copies(e.seq) {
+                    self.push_copy(&dest, &p);
+                } else {
+                    self.push_move(&dest, &p);
+                }
             }
             "exchange" => {
                 let dest = journal::path(&e.path2)?;
@@ -749,25 +787,23 @@ impl Undo {
                 let second = self.state(&dest)?;
                 // A side that is gone can't go back: the other name, which
                 // should get it, ends up empty.
+                let id = self.id;
                 let gone = |empty: &str, gone: &str| {
                     format!(
-                        "left {empty} empty: {gone}, which command {} exchanged with it, is gone",
-                        self.id
+                        "left {empty} empty: {gone}, which command {id} exchanged with it, is gone"
                     )
                 };
                 let (first, second) = match (first, second) {
                     (Some(a), Some(b)) => (a, b),
                     (None, Some(_)) => {
-                        let note = gone(&e.path2, &e.path);
                         self.recovery.begin_unit(None);
                         self.push_move(&dest, &p);
-                        return self.note(note);
+                        return self.note(gone(&e.path2, &e.path));
                     }
                     (Some(_), None) => {
-                        let note = gone(&e.path, &e.path2);
                         self.recovery.begin_unit(None);
                         self.push_move(&p, &dest);
-                        return self.note(note);
+                        return self.note(gone(&e.path, &e.path2));
                     }
                     (None, None) => {
                         return self.note(format!(
@@ -1514,6 +1550,9 @@ fn restore_effects(
         {
             continue;
         }
+        if undo.passes(e) {
+            continue;
+        }
         if undo.recovery.effect != e.seq {
             undo.recovery.pending.clear();
             undo.recovery.units.clear();
@@ -1545,6 +1584,7 @@ fn restore_effects(
         if undo.recovery.changed_preimages.contains(&e.seq)
             || undo.lost_prefixes.contains(&e.seq)
             || undo.recovery.noted
+            || undo.leave.skips(e.seq)
         {
             continue;
         }
@@ -1943,8 +1983,14 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             folder.display()
         );
     }
+    // Decided from the record, before its names follow earlier undos.
+    let leave = if automatic {
+        objects::Leave::default()
+    } else {
+        objects::Leave::of(&r, &posts)
+    };
     let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
-    let resumed = if resuming {
+    let mut resumed = if resuming {
         let mut recovery = checkpoints::load(&backup_path)?;
         // A crash while planning logged serials no checkpoint counts: never
         // reuse them.
@@ -1988,8 +2034,19 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     // anything; --force plans the unit it stopped at again, when that unit
     // never started, and otherwise replays it.
     let mut stale = None;
-    if let Some(recovery) = &resumed {
-        let check = units::resume_check(root.as_raw_fd(), home, &backup_path, recovery);
+    if let Some(recovery) = &mut resumed {
+        let mut check = units::resume_check(root.as_raw_fd(), home, &backup_path, recovery);
+        if leave.skips(recovery.effect) && !recovery.pending.is_empty() {
+            // An older Saqta stopped at something that is left now.
+            if check.unstarted && recovery.cursor == 0 {
+                // It is looked at again, like one that was never planned.
+                recovery.give_up_unstarted()?;
+                recovery.effect = 0;
+                check.changed.clear();
+            } else if leave.stays(recovery.effect) {
+                check.changed.clear();
+            }
+        }
         if force {
             stale = (check.unstarted && !check.changed.is_empty()).then_some(check.changed);
         } else {
@@ -2027,7 +2084,18 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     } else {
         stands::Stands::read(home)?
     };
-    let check = newer::Check::new(root.as_raw_fd(), &r, &posts, &ended, &observations, &stands);
+    let check = newer::Check::new(
+        root.as_raw_fd(),
+        &r,
+        &posts,
+        &ended,
+        newer::Store {
+            home,
+            observations: &observations,
+            stands: &stands,
+            leave: &leave,
+        },
+    );
     let mut compared = HashSet::new();
     let mut unrecorded = Vec::new();
     let mut conflicts = Vec::new();
@@ -2054,15 +2122,19 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         {
             continue;
         }
-        for name in [&e.path, &e.path2] {
+        for (name, second) in [(&e.path, false), (&e.path2, true)] {
             if name.is_empty() {
                 continue;
             }
-            compared.insert(name.as_str());
             let p = journal::path(name)?;
+            if leave.is_free((e.seq, second)) && objects::has_repository(root.as_raw_fd(), &p) {
+                continue;
+            }
+            compared.insert(name.as_str());
             let current = current_secure(root.as_raw_fd(), &p);
             if matches!(current, Ok(None))
                 && e.op != "create"
+                && !leave.skips(e.seq)
                 && parent_missing(root.as_raw_fd(), &p)
             {
                 orphans.push((name.clone(), p.clone()));
@@ -2170,11 +2242,19 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     )?;
     let mut changed_preimages = BTreeSet::new();
     let mut versions = kept::Versions::new(&qpath, &r.effects);
+    versions.objects.clone_from(leave.files());
     for e in r.effects.iter().filter(|_| !resuming) {
         if r.outcomes.get(&e.seq) == Some(&false) {
             continue;
         }
-        if !e.quarantine.is_empty() && e.op != "expired" {
+        // This file is not put back.
+        let left = leave.skips(e.seq)
+            || leave.is_free((e.seq, false))
+                && leave.is_quiet(&e.path)
+                && journal::path(&e.path)
+                    .and_then(|p| current_secure(root.as_raw_fd(), &p))
+                    .is_ok_and(|now| now.is_some_and(|now| !now.directory()));
+        if !left && !e.quarantine.is_empty() && e.op != "expired" {
             match versions.now(e)? {
                 kept::Kept::Same => {}
                 // The file has no name outside the store, so only a program
@@ -2206,6 +2286,13 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
         }
     }
+    let objects_left = leave.count(&|p| {
+        let p = places
+            .get(&journal::display(p))
+            .and_then(|place| journal::path(place).ok())
+            .unwrap_or_else(|| p.to_owned());
+        matches!(current_secure(root.as_raw_fd(), &p), Ok(Some(_)))
+    });
     if dry_run {
         output.line(format_args!("would undo command {id} (dry run)"));
         if !conflicts.is_empty() {
@@ -2235,12 +2322,15 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             .iter()
             .rev()
             .filter(|e| r.outcomes.get(&e.seq) != Some(&false))
-            .filter(|e| !changed_preimages.contains(&e.seq))
+            .filter(|e| !changed_preimages.contains(&e.seq) && !leave.skips(e.seq))
         {
             summary.record(e);
             if verbose && !matches!(e.op.as_str(), "blocked" | "not protected" | "expired") {
                 output.line(format_args!("would undo {} {}", e.op, e.path));
             }
+        }
+        if let Some(line) = objects::Leave::message(objects_left, true) {
+            output.line(format_args!("{line}"));
         }
         summary.print(&mut output, true, verbose, started);
         output.line(format_args!(
@@ -2407,6 +2497,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         folders,
         checked: None,
         output,
+        leave,
         lost_prefixes: BTreeSet::new(),
         force,
         id,
@@ -2502,6 +2593,8 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     });
     if result.is_err() {
         let _ = undo.moved.sync();
+    } else if let Some(line) = objects::Leave::message(objects_left, false) {
+        undo.output.line(format_args!("{line}"));
     }
     summary.print(&mut undo.output, false, verbose, started);
     if undo.recovery.serial > 0 {

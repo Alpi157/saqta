@@ -7,7 +7,7 @@
 //! as the command left it, or for a folder, as an undo or a hold left that
 //! same folder since. A folder that the command made may hold nothing else
 //! than what the command put there.
-use super::{stands::Stands, *};
+use super::{objects::Leave, stands::Stands, *};
 use crate::finals::{self, Left, Side};
 
 type Posts = BTreeMap<String, Option<State>>;
@@ -43,7 +43,7 @@ enum Kind {
 }
 
 /// The effects that did something, or may have.
-fn happened(r: &journal::Record) -> impl DoubleEndedIterator<Item = &Effect> {
+pub(super) fn happened(r: &journal::Record) -> impl DoubleEndedIterator<Item = &Effect> {
     r.effects.iter().filter(|e| {
         e.op != "blocked" && !e.note.lookup_failed && r.outcomes.get(&e.seq) != Some(&false)
     })
@@ -133,7 +133,7 @@ fn same_version(a: &State, b: &State) -> bool {
 
 /// A file that git names by its content, and never writes again. It only sets
 /// its time, also through a hard link: a clone shares these files.
-fn is_git_object(path: &Path) -> bool {
+pub(super) fn is_git_object(path: &Path) -> bool {
     let hex = |text: &str, lengths: [usize; 2]| {
         lengths.contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
     };
@@ -175,19 +175,30 @@ pub(super) fn changed_after(state: &State, end_ns: u64) -> bool {
     later(state.mtime, i128::from(state.mtime_ns), end_ns)
 }
 
+/// What the check asks beyond the states that the command left.
+pub(super) struct Store<'a> {
+    pub(super) home: &'a Path,
+    /// What earlier undos and holds left at a name.
+    pub(super) observations: &'a Posts,
+    pub(super) stands: &'a Stands,
+    /// What this undo leaves as it is, so nobody has to compare it.
+    pub(super) leave: &'a Leave,
+}
+
 /// What a plain undo compares the project with.
 pub(super) struct Check<'a> {
     root: i32,
     posts: &'a Posts,
     late: &'a BTreeSet<String>,
-    /// What earlier undos and holds left at a name.
-    observations: &'a Posts,
-    stands: &'a Stands,
+    store: Store<'a>,
     /// Changes after this are newer where no state is recorded: the end of
     /// the command, or its last effect when it never ended.
     end_ns: u64,
     /// The names that the command's things have now.
     own: HashSet<PathBuf>,
+    id: u64,
+    /// What the undos of later commands left. Read when it is first needed.
+    left: std::cell::OnceCell<HashSet<PathBuf>>,
 }
 
 impl<'a> Check<'a> {
@@ -196,17 +207,17 @@ impl<'a> Check<'a> {
         r: &journal::Record,
         posts: &'a Posts,
         ended: &'a Ended,
-        observations: &'a Posts,
-        stands: &'a Stands,
+        store: Store<'a>,
     ) -> Self {
         Self {
             root,
             posts,
             late: &ended.late,
-            observations,
-            stands,
+            store,
             end_ns: r.end_ns.unwrap_or_else(|| last_ns(r)),
             own: ended.own.clone(),
+            id: r.meta.id,
+            left: std::cell::OnceCell::new(),
         }
     }
 
@@ -216,12 +227,25 @@ impl<'a> Check<'a> {
             (Some(left), Some(now)) if left.directory() && now.directory() => {
                 // An observation says nothing about a folder from before it,
                 // and nothing at all about another folder at the name.
-                self.stands.leads(now, left)
+                self.store.stands.leads(now, left)
                     && (same_version(left, now)
-                        || self.observations.get(name).and_then(Option::as_ref) == Some(now))
+                        || self.store.observations.get(name).and_then(Option::as_ref) == Some(now))
             }
-            _ => same_post(left, now),
+            _ if same_post(left, now) => true,
+            // Only these need a look at the name.
+            _ => journal::path(name).is_ok_and(|path| {
+                objects::is_object(&path)
+                    && (same_object(left, now)
+                        || left.is_some() && now.is_some() && self.left(&path))
+            }),
         }
+    }
+
+    /// Whether the undo of a later command left this name in a repository.
+    fn left(&self, path: &Path) -> bool {
+        self.left
+            .get_or_init(|| objects::left_by_later_undos(self.store.home, self.id))
+            .contains(path)
     }
 
     /// Whether only the time of a folder changed. What is in it decides: a
@@ -229,7 +253,7 @@ impl<'a> Check<'a> {
     /// is in it along.
     fn same_folder(&self, left: Option<&State>, now: Option<&State>) -> bool {
         left.zip(now).is_some_and(|(left, now)| {
-            left.directory() && left.mode == now.mode && self.stands.leads(now, left)
+            left.directory() && left.mode == now.mode && self.store.stands.leads(now, left)
         })
     }
 
@@ -250,6 +274,9 @@ impl<'a> Check<'a> {
         self.own.extend(paths.iter().cloned());
         let mut newer = Vec::new();
         for (thing, path) in things.iter().zip(&paths) {
+            if self.store.leave.is_quiet(&thing.name) {
+                continue;
+            }
             let name = journal::display(path);
             let recorded = self.posts.get(&name);
             let proven = recorded.is_some() && !self.late.contains(&name);
@@ -295,7 +322,7 @@ impl<'a> Check<'a> {
         if thing.left == Kind::Gone {
             // The call may not have happened: then it is still there.
             let still_there = thing.was.as_ref().is_some_and(|was| {
-                was.directory() == now.directory() && self.stands.leads(now, was)
+                was.directory() == now.directory() && self.store.stands.leads(now, was)
             });
             return !still_there || changed && !now.directory();
         }
@@ -304,12 +331,12 @@ impl<'a> Check<'a> {
         }
         let born = now.incarnation.birth;
         let born_later = born.is_some_and(|(sec, ns)| later(sec, i128::from(ns), self.end_ns));
-        born_later && !self.stands.has(now)
+        born_later && !self.store.stands.has(now)
             || thing.left == Kind::Moved
                 && thing
                     .was
                     .as_ref()
-                    .is_some_and(|was| !self.stands.leads(now, was))
+                    .is_some_and(|was| !self.store.stands.leads(now, was))
     }
 
     /// The names in a folder that the command made and did not put there.
@@ -325,7 +352,7 @@ impl<'a> Check<'a> {
             Ok(found) => newer.extend(
                 found
                     .iter()
-                    .filter(|path| !self.own.contains(*path))
+                    .filter(|path| !self.own.contains(*path) && !self.left(path))
                     .map(|path| journal::display(path)),
             ),
             // What can't be read may hold anything.
