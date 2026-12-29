@@ -57,6 +57,9 @@ alpha releases may change behavior between versions.
   where that has to go back. Now undo refuses before it changes anything and
   names the missing folder. `--force` makes the folder, and `--resume` finishes
   an undo that an earlier version left stuck.
+- After an undo that was killed in its first moments, `saqta undo` said only
+  `File exists (os error 17)`. Now it says that a previous undo stopped partway
+  and to run it with `--resume`.
 - After you upgrade, a plain undo can refuse where an older version had put a
   folder back: nothing says that it is the same folder. Look at the paths it
   names, then use `--force`.

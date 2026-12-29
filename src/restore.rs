@@ -1350,6 +1350,12 @@ fn is_git_index(p: &Path) -> bool {
         })
 }
 
+/// An undo of the command in `folder` began and didn't finish. One that was
+/// killed in its first moments left its plan in `backup` and no marker.
+fn stopped_partway(folder: &Path, backup: &Path) -> bool {
+    folder.join("undo-in-progress").exists() || backup.join("state.json").exists()
+}
+
 /// Why a plain undo changes nothing. `unreported` are the files of a Claude
 /// Code edit that nobody reported.
 fn refusal(id: u64, conflicts: &[String], unreported: &[String], backup: &Path) -> String {
@@ -1817,6 +1823,12 @@ fn undo(
         }
         return Err(AlreadyUndone(id).into());
     }
+    if !resume && stopped_partway(&folder, &backup_path) {
+        bail!(
+            "a previous undo stopped partway; run `saqta undo {id} --resume`; recovery files: {}",
+            folder.display()
+        );
+    }
     if resume && crate::hold::pending(&home, id) {
         // This finishes an automatic restore. It isn't an undo.
         *refusable = false;
@@ -2019,14 +2031,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             undo_command(id, resume, true)
         );
     }
-    let resuming = folder.join("undo-in-progress").exists()
-        || (resume && backup_path.join("state.json").exists());
-    if resuming && !resume {
-        bail!(
-            "a previous undo stopped partway; run `saqta undo {id} --resume`; recovery files: {}",
-            folder.display()
-        );
-    }
+    let resuming = resume && stopped_partway(folder, &backup_path);
     // Decided from the record, before its names follow earlier undos.
     let leave = if automatic {
         objects::Leave::default()

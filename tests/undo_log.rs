@@ -104,6 +104,22 @@ fn a_kill_between_the_whole_state_and_the_empty_log() {
     }
 }
 
+/// Every undo without --resume says that one stopped partway, whatever else
+/// would stop it.
+fn refuses_without_resume(s: &Sandbox, folder: &Path) {
+    let said = format!(
+        "saqta: a previous undo stopped partway; run `saqta undo 1 --resume`; recovery files: {}\n",
+        folder.display()
+    );
+    fs::write(folder.join("error"), "an effect write failed").unwrap();
+    for args in [&[][..], &["--force"], &["--dry-run"]] {
+        let o = run(s.saqta(&[&["undo", "1"][..], args].concat()));
+        assert_eq!(o.status.code(), Some(125), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&o.stderr), said, "{args:?}");
+    }
+    fs::remove_file(folder.join("error")).unwrap();
+}
+
 #[test]
 fn a_kill_before_the_undo_is_marked_as_begun() {
     for state in [true, false] {
@@ -115,6 +131,9 @@ fn a_kill_before_the_undo_is_marked_as_begun() {
         if !state {
             // Killed a moment before that.
             fs::remove_file(backup(&s).join("state.json")).unwrap();
+        }
+        if state {
+            refuses_without_resume(&s, &folder);
         }
         // The resume is killed too, and gc can see that it began.
         stopped(&s, &["--resume"], &[("SAQTA_TEST_ABORT_AFTER", "9")]);
