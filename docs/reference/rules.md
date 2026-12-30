@@ -282,6 +282,12 @@ message says what. This is `rm -rf src && mv src.new src`:
 
 The message names up to three such paths. `saqta show ID` lists all of them.
 
+## Links to a held file
+
+A file can have several names, made with `ln` or `cp -l`. A hold puts the old
+content back under all of them. The message then ends with `Also put back, as
+other names of the same files: ...`.
+
 ## Files that a command moves
 
 If a command moves a file, or a folder above it, the rules and cleanup still go

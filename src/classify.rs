@@ -136,6 +136,7 @@ impl Change<'_> {
 }
 
 pub struct Decision {
+    pub policy: Policy,
     pub groups: BTreeMap<Rule, BTreeSet<PathBuf>>,
     pub valuable: usize,
     /// Files like the `valuable` ones, but whose old version Saqta couldn't
@@ -471,6 +472,7 @@ pub fn evaluate(
     }
     sets::drop_no_loss(&mut changes, &ends);
     let mut decision = Decision {
+        policy: policy.clone(),
         groups: BTreeMap::new(),
         valuable: 0,
         not_kept: 0,

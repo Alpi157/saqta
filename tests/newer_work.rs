@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Output,
     time::Duration,
@@ -2057,6 +2058,163 @@ const FOLDER_GONE: [(&str, &str, &str); 6] = [
         "u/s/t",
     ),
 ];
+
+/// Each name with its kind, its bits and its content, without those of git.
+/// The times of two runs of a command differ.
+fn plain_tree(p: &Path) -> BTreeMap<PathBuf, (u32, Option<Vec<u8>>)> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![p.to_owned()];
+    while let Some(folder) = open.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = fs::symlink_metadata(&path).unwrap();
+            if path == p.join(".git") {
+                continue;
+            }
+            let content = (!kind.is_dir()).then(|| fs::read(&path).unwrap());
+            let name = path.strip_prefix(p).unwrap().to_owned();
+            found.insert(name, (kind.permissions().mode(), content));
+            if kind.is_dir() {
+                open.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The hold of `script` takes nothing out of the project and says at which
+/// other names it changed something. A plain undo gives the old tree. So does
+/// one after a release and its undo, and those are exact too.
+fn hold_and_back(setup: &str, script: &str, told: &[&str]) {
+    let alone = hold_ready(setup);
+    let old = contents(&alone.p);
+    alone.person(script);
+    let kept = contents(&alone.p);
+    let start = || {
+        let t = hold_ready(setup);
+        let before = tree_hash(&t.p);
+        let o = t.exec(script);
+        let said = text(&o);
+        assert_eq!(o.status.code(), Some(77), "{script}: {said}");
+        let there = contents(&t.p);
+        for file in kept
+            .iter()
+            .filter(|c| c.starts_with("in ") || *c == "notes\n")
+        {
+            let lost = old.contains(file) && !there.contains(file);
+            assert!(!lost, "{script}: {file:?} is gone: {said}");
+        }
+        assert_eq!(t.read("a/.env"), "A\n", "{script}");
+        let sentence = said.split("Also put back").skip(1).collect::<String>();
+        let sentence = sentence.split('\n').next().unwrap_or_default().to_owned();
+        for name in told {
+            let mut words = sentence.split([' ', ',']);
+            let named = words.any(|word| word.trim_end_matches('.') == *name);
+            assert!(named, "{script}: {name} isn't named: {said}");
+        }
+        assert_eq!(told.is_empty(), sentence.is_empty(), "{script}: {said}");
+        assert!(said.lines().count() <= 8, "{script}: {said}");
+        let show = t.ok(&["show", "1"]);
+        let show = String::from_utf8_lossy(&show.stdout).into_owned();
+        let also = show.lines().find(|line| line.starts_with("also put back"));
+        for name in told {
+            let path = encoded_path(&t.p.join(name));
+            assert!(
+                also.is_some_and(|line| line.contains(&path)),
+                "{name}: {show}"
+            );
+        }
+        (t, before)
+    };
+    let (t, before) = start();
+    let undone = t.saqta(&["undo", "1"]);
+    assert!(undone.status.success(), "{script}: {}", text(&undone));
+    assert_tree(&before, &t.p);
+
+    let (t, before) = start();
+    let after = tree_hash(&t.p);
+    t.ok(&["release", "1"]);
+    assert_eq!(plain_tree(&t.p), plain_tree(&alone.p), "{script}");
+    t.undo([2]);
+    assert_tree(&after, &t.p);
+    t.undo([1]);
+    assert_tree(&before, &t.p);
+}
+
+fn hold_ready(setup: &str) -> Project {
+    let t = mixed("c-back");
+    t.person(setup);
+    t
+}
+
+/// The content of a held file goes back in place, so it changes at every name
+/// of the file, whichever one the command wrote through (decision 0048).
+#[test]
+fn c_every_name_of_a_written_file_is_part_of_the_hold() {
+    let held = |script: &str, told: &[&str]| hold_and_back("true", script, told);
+    held("ln a/.env u; echo new > u; rm -f a/.env", &["u"]);
+    held("ln a/.env u; echo new >> u; rm -f a/.env", &["u"]);
+    held("ln a/.env u; echo new > u", &["u"]);
+    held("ln a/.env u; echo new > a/.env; rm -f a/.env", &["u"]);
+    held("ln a/.env u; ln u w; echo new > w; rm -f a/.env u", &["w"]);
+    held(
+        "cp -l a/.env u; echo new > a/.env; mv a/.env b/.env",
+        &["u"],
+    );
+    held("ln a/.env u; echo new >> a/.env; rm -rf a", &["u"]);
+    // The hold takes these names away with what the command did to them.
+    held(
+        "ln a/.env u; echo new > u; mv u w; rm -f a/.env",
+        &["u", "w"],
+    );
+    held("ln a/.env u; rm -f a/.env; echo new > u", &["u"]);
+    held("mv a/.env u; echo new > u", &[]);
+    // In a folder that moved, and with another file at the old name.
+    held("ln a/.env b/l; echo new > b/l; mv b c; rm a/.env", &["c/l"]);
+    held("ln a/.env u; echo new > u; cp f x; mv x a/.env", &["u"]);
+}
+
+/// The log has no word of a link that the command never used.
+#[test]
+fn c_a_link_from_before_is_part_of_the_hold() {
+    let held = |script: &str| hold_and_back("ln a/.env b/s/l", script, &["b/s/l"]);
+    held("echo new > a/.env; rm a/.env");
+    held("echo new > a/.env; mv a/.env b/");
+    // One outside the project keeps it from no other name.
+    let script = "echo new > a/.env; rm a/.env";
+    hold_and_back("ln a/.env ../l; ln a/.env b/s/l", script, &["b/s/l"]);
+}
+
+/// What the person changes after the hold stops the undo of a command that
+/// left one of the names.
+#[test]
+fn c_a_change_to_a_name_of_a_held_file_is_newer_work() {
+    for script in [
+        "ln a/.env u; echo new > u; rm -f a/.env",
+        "ln a/.env u; echo new > u",
+        "ln a/.env u; echo new > a/.env; rm -f a/.env",
+        "cp -l a/.env u; echo new > a/.env; mv a/.env b/.env",
+        "ln a/.env u; echo new >> a/.env; rm -rf a",
+    ] {
+        for edit in [
+            "echo mine >> u",
+            "echo mine >> a/.env",
+            "echo mine > t; mv t u",
+        ] {
+            let t = hold_ready("true");
+            t.held(script);
+            t.person(edit);
+            t.refuses(1, &["u"]);
+            assert!(t.read("u").contains("mine"), "{script}");
+        }
+        // Nothing is left to undo at `a/.env`: the hold did it.
+        let t = hold_ready("true");
+        t.held(script);
+        t.person("echo mine > t; mv t a/.env");
+        t.undo([1]);
+        assert_eq!(t.read("a/.env"), "mine\n", "{script}");
+    }
+}
 
 fn folders_in_folders(name: &str) -> Project {
     let t = Project::new(name);

@@ -442,6 +442,51 @@ for i, p in enumerate(names):
     });
 }
 
+/// A hold of a python script, and its undo.
+fn held(t: &Project, script: &str) -> [Duration; 2] {
+    let script = format!("import os, shutil\nn = {}\n{script}", t.n);
+    let mut c =
+        t.s.exec(&["--session", "size", "--", "python3", "-c", &script]);
+    c.current_dir(&t.p);
+    let started = Instant::now();
+    let o = finish(c);
+    let command = started.elapsed();
+    assert_eq!(o.status.code(), Some(77), "{o:?}");
+    [command, t.undo(&["1"])]
+}
+
+/// Files of one size, each with other bytes, in one folder.
+fn of_one_size(t: &Project) {
+    fs::create_dir_all(t.p.join("k")).unwrap();
+    fs::create_dir_all(t.p.join("t")).unwrap();
+    fs::write(t.p.join("k/.env"), "KEY=1\n").unwrap();
+    for i in 0..t.n {
+        fs::write(t.p.join(format!("t/f{i}")), format!("{i:08}\n")).unwrap();
+    }
+    t.commit();
+}
+
+/// The content of a held file goes back at all of its names. The command
+/// never uses half of them.
+#[test]
+fn hold_of_a_file_with_many_names() {
+    grows_in_proportion("size-names", 250, ["command", "undo"], |t| {
+        of_one_size(t);
+        for i in 0..t.n {
+            fs::hard_link(t.p.join("k/.env"), t.p.join(format!("t/old{i}"))).unwrap();
+        }
+        let times = held(
+            t,
+            "for i in range(n): os.link('k/.env', f't/new{i}')
+open('k/.env', 'w').write('new\\n')
+os.unlink('k/.env')",
+        );
+        let old = fs::read(t.p.join(format!("t/old{}", t.n - 1))).unwrap();
+        assert_eq!(old, b"KEY=1\n");
+        times
+    });
+}
+
 /// A release copies the folders that it takes away, and says for each which
 /// one it stands for. Its undo looks at all of them again. Below about 500
 /// folders each one costs half as much, so a smaller start proves nothing.

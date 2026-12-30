@@ -53,6 +53,14 @@ alpha releases may change behavior between versions.
   linked the file there and deleted its old name. No message said so, and
   cleanup could delete the last copy. Now the file goes back to its old name,
   and the message names it.
+- An automatic restore changed a file at all of its names, but only told you
+  about some. After `ln .env u; echo new > u; rm .env` it put the old content
+  back in `u` too. The message said that everything else stays, plain
+  `saqta undo` refused over `u` with nobody else at work, and `saqta release`
+  left the old content in `u` and said nothing. Now the message and
+  `saqta show` name every such path in the project, undo works, and a release
+  gives what the command had left. Holds that an earlier version made keep the
+  old behavior.
 - `saqta undo` could stop halfway, with some paths back and some not, and then
   `--resume` and `--force` failed too. It happened when the command had renamed
   a folder after it deleted or moved something in it, and you removed the folder

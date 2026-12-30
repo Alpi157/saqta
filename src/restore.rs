@@ -1983,7 +1983,8 @@ pub struct Apply<'a> {
     pub verbose: bool,
     pub resume: bool,
     pub automatic: bool,
-    pub seal: Option<&'a Path>,
+    /// Where to write what it left at its names, and at which other ones.
+    pub seal: Option<(&'a Path, &'a BTreeSet<String>)>,
     /// Folders that stand and get files back, with the permission bits that
     /// they end with (decision 0069).
     pub folders: Folders,
@@ -2664,8 +2665,8 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         undo.save_directory_observations(home, &r, &restored, observations, seen)?;
         let (alias_posts, alias_times) = reverse_alias_names(&r, alias_posts, &alias_times)?;
         undo.save_alias_observations(home, &r, restored, alias_posts, alias_times)?;
-        if let Some(path) = seal {
-            crate::hold::seal_posts(undo.root.as_raw_fd(), &r.effects, path)?;
+        if let Some((path, others)) = seal {
+            crate::hold::seal_posts(undo.root.as_raw_fd(), &r.effects, others, path)?;
         }
         // Last of all, and before anything says that the restore is done.
         folders::close(&undo.folders)?;

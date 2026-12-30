@@ -440,12 +440,19 @@ fn guarded_posts(root: i32, names: impl IntoIterator<Item = String>) -> Result<P
     Ok(posts)
 }
 
-pub fn seal_posts(root: i32, effects: &[Effect], output: &Path) -> Result<()> {
+/// What a restore left at the names of its `effects` and at the `others`.
+pub fn seal_posts(
+    root: i32,
+    effects: &[Effect],
+    others: &BTreeSet<String>,
+    output: &Path,
+) -> Result<()> {
     if !output.exists() {
         let names = effects
             .iter()
             .flat_map(|e| [&e.path, &e.path2])
             .filter(|p| !p.is_empty())
+            .chain(others)
             .cloned();
         let posts = guarded_posts(root, names)?;
         journal::synced_json_write(output, &posts)?;
@@ -690,6 +697,15 @@ fn held_files(
     files
 }
 
+impl Hold {
+    /// The names in `also` that no reversed effect names: there the file
+    /// only changes with its other names.
+    fn others(&self, record: &Record) -> BTreeSet<String> {
+        let named = names(record, &self.effects);
+        self.also.difference(&named).cloned().collect()
+    }
+}
+
 fn names(record: &Record, effects: &BTreeSet<u64>) -> BTreeSet<String> {
     record
         .effects
@@ -790,6 +806,9 @@ pub fn start(
     // The files are back. A record that can't be read again only costs the
     // message this one sentence.
     prepared.beyond.undid = undid(&j.home, &record).unwrap_or_default();
+    if let Ok(also) = also_restored(&j.home, j.meta.id) {
+        prepared.beyond.also = also;
+    }
     Ok(Outcome::Held(prepared.beyond))
 }
 
@@ -905,12 +924,18 @@ fn narrow(
         return Ok(false);
     }
     let gone: BTreeSet<String> = left.names.keys().map(|p| journal::display(p)).collect();
+    let others = plan.others(record);
     plan.effects.retain(|seq| !left.effects.contains(seq));
     plan.names.retain(|name| !gone.contains(name));
     if plan.effects.is_empty() || plan.names.is_empty() {
         return Ok(false);
     }
-    let named = names(record, &plan.effects);
+    let mut named = names(record, &plan.effects);
+    let files = links::written(record, &plan.effects);
+    named.extend(others.into_iter().filter(|name| {
+        let state = plan.posts.get(name).and_then(Option::as_ref);
+        state.is_some_and(|state| files.find(state).is_some())
+    }));
     plan.posts.retain(|name, _| named.contains(name));
     plan.agent.retain(|agent| named.contains(&agent.path));
     plan.also.retain(|name| named.contains(name));
@@ -1135,7 +1160,7 @@ fn prepare(
     let removed = folders::removed(record, &all)?;
     let mut standing = BTreeMap::new();
     let mut effects = all.clone();
-    let (posts, left) = loop {
+    let (mut posts, left) = loop {
         // A folder that stands needs nothing but its permissions. Its own
         // effects are no part of the hold (decision 0069).
         standing.extend(folders::standing(root.as_raw_fd(), &removed, &observed)?);
@@ -1162,7 +1187,7 @@ fn prepare(
         }
     };
     let held: BTreeSet<u64> = selected.intersection(&effects).copied().collect();
-    let agent_names = names(record, &held);
+    let mut agent_names = names(record, &held);
     let ruled: BTreeSet<String> = decision
         .names()
         .iter()
@@ -1177,10 +1202,24 @@ fn prepare(
         }
         .into());
     }
-    let also: BTreeSet<String> = names(record, &by_file.intersection(&held).copied().collect())
-        .difference(&ruled)
-        .cloned()
-        .collect();
+    let others: Posts = if as_an_older_hold() {
+        Posts::new()
+    } else {
+        let left = &observed.known;
+        links::other_names(
+            root.as_raw_fd(),
+            j,
+            &decision.policy.project,
+            record,
+            &held,
+            &agent_names,
+            left,
+        )?
+    };
+    agent_names.extend(others.keys().cloned());
+    let mut also = names(record, &by_file.intersection(&held).copied().collect());
+    also.extend(others.keys().cloned());
+    let also: BTreeSet<String> = also.difference(&ruled).cloned().collect();
     let members = decision
         .sets
         .iter()
@@ -1213,6 +1252,8 @@ fn prepare(
         }
     }
     in_place.retain(|name| !replaced.contains(name));
+    in_place.extend(others.keys().cloned());
+    posts.extend(others);
     let (agent, _) = snapshot_plan(
         root.as_raw_fd(),
         &agent_dir,
@@ -1277,6 +1318,7 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
     };
     had.add(plan.posts.values().flatten());
     record.effects.retain(|e| plan.effects.contains(&e.seq));
+    let others = plan.others(&record);
     let folders = plan.permissions();
     let (result, began) = restore::apply_tracked(
         record,
@@ -1292,21 +1334,33 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             verbose: false,
             resume: true,
             automatic: true,
-            seal: Some(&dir.join("restored-posts")),
+            seal: Some((&dir.join("restored-posts"), &plan.also)),
             folders: folders.clone(),
             ended: restore::newer::Ended::default(),
             had,
         },
     );
     let result = result.and_then(|_| {
-        // For `saqta show`: permissions that Saqta may not change.
+        // For `saqta show`: permissions that Saqta may not change, and only
+        // names that changed. A name keeps its content when its file went
+        // back as a copy, from a store on another file system.
         let refused = restore::folders::close(&folders)?;
-        if !refused.is_empty() {
+        let restored: Posts = read(&dir.join("restored-posts"))?;
+        let kept =
+            |name: &String| others.contains(name) && plan.posts.get(name) == restored.get(name);
+        let same: Vec<String> = plan
+            .also
+            .iter()
+            .filter(|name| kept(name))
+            .cloned()
+            .collect();
+        if !refused.is_empty() || !same.is_empty() {
             for (name, mode) in refused {
                 if let Some(folder) = plan.folders.get_mut(&name) {
                     folder.refused = Some(mode);
                 }
             }
+            plan.also.retain(|name| !same.contains(name));
             journal::synced_json_write(&dir.join("plan"), &plan)?;
         }
         plan.note_standing(home, id, &again);
@@ -1508,7 +1562,7 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
             verbose: false,
             resume: true,
             automatic: true,
-            seal: Some(&release.join("released-posts")),
+            seal: Some((&release.join("released-posts"), &BTreeSet::new())),
             folders,
             ended: restore::newer::Ended::default(),
             had,

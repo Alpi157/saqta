@@ -6,6 +6,7 @@
 //! follows each thing through the command's renames until then.
 use super::*;
 use crate::finals::{Mark, Tree};
+use std::os::unix::fs::DirEntryExt;
 
 /// What the tree keeps at a name: the thing there, by its number.
 #[derive(Default)]
@@ -107,4 +108,125 @@ pub(super) fn to_older_files(record: &Record, left: &Posts) -> Result<HashMap<u6
         .filter_map(|thing| Some((thing.made?, thing.file?)))
         .filter(|(_, file)| older.find(file).is_some())
         .collect())
+}
+
+/// The files whose content the `effects` changed in place.
+pub(super) fn written(record: &Record, effects: &BTreeSet<u64>) -> Files<()> {
+    let mut files = Files::default();
+    for e in &record.effects {
+        if effects.contains(&e.seq)
+            && matches!(e.op.as_str(), "modify" | "size")
+            && let Some(before) = &e.note.before
+            && files.find(before).is_none()
+        {
+            files.add(before.clone(), ());
+        }
+    }
+    files
+}
+
+/// The names beside `named`, those of the reversed `effects`, under which a
+/// file still is whose content goes back in place, each with its state now.
+/// The content changes there too (decision 0048). The log has a write under
+/// one name of the file only. What is below a name in `named` goes with it,
+/// and a name that holds another file by now, or can't be read, is none.
+pub(super) fn other_names(
+    root: i32,
+    j: &Journal,
+    project: &Path,
+    record: &Record,
+    effects: &BTreeSet<u64>,
+    named: &BTreeSet<String>,
+    left: &Posts,
+) -> Result<Posts> {
+    let files = written(record, effects);
+    let numbers = files.numbers();
+    if numbers.is_empty() {
+        return Ok(Posts::new());
+    }
+    let named = named
+        .iter()
+        .map(|name| journal::path(name))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+    let now_at = |path: &Path| restore::current_unfollowed(root, path).ok().flatten();
+    let mut found = Posts::new();
+    let mut names = Names::default();
+    for (name, state) in left {
+        if !state.as_ref().is_some_and(|s| files.find(s).is_some()) {
+            continue;
+        }
+        let path = journal::path(name)?;
+        let now = now_at(&path);
+        if now == *state {
+            names.count(&path);
+            if !path.ancestors().any(|above| named.contains(above)) {
+                found.insert(name.clone(), now);
+            }
+        }
+    }
+    for entry in fs::read_dir(&j.quarantine)?.flatten() {
+        if numbers.contains(&entry.ino()) {
+            names.count(&entry.path());
+        }
+    }
+    for path in names.missing(project, &j.home) {
+        let name = journal::display(&path);
+        let now = now_at(&path);
+        if !left.contains_key(&name)
+            && !path.ancestors().any(|above| named.contains(above))
+            && now.as_ref().is_some_and(|now| files.find(now).is_some())
+        {
+            found.insert(name, now);
+        }
+    }
+    Ok(found)
+}
+
+/// How many names each file has, by device and inode number: those that were
+/// counted, and all.
+#[derive(Default)]
+struct Names(HashMap<(u64, u64), (u64, u64)>);
+
+impl Names {
+    /// So many names it looks at for one that the record doesn't have. The
+    /// project can be a whole home folder.
+    const MOST: usize = 300_000;
+
+    fn count(&mut self, path: &Path) {
+        if let Ok(file) = fs::symlink_metadata(path) {
+            let names = self.0.entry((file.dev(), file.ino())).or_default();
+            *names = (names.0 + 1, file.nlink());
+        }
+    }
+
+    /// The names in `project` of the files that have more names than were
+    /// counted. The person or an earlier command made those, and this command
+    /// never used them. A folder that can't be read has none.
+    fn missing(self, project: &Path, store: &Path) -> Vec<PathBuf> {
+        let files: BTreeSet<u64> = (self.0.iter())
+            .filter(|(_, (counted, all))| all > counted)
+            .map(|((_, ino), _)| *ino)
+            .collect();
+        let mut found = Vec::new();
+        let mut open = Vec::new();
+        if !files.is_empty() {
+            open.push(project.to_owned());
+        }
+        let mut looked_at = 0;
+        while let Some(folder) = open.pop() {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                looked_at += 1;
+                if looked_at > Self::MOST {
+                    return found;
+                }
+                if files.contains(&entry.ino()) {
+                    found.push(entry.path());
+                } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) && entry.path() != store
+                {
+                    open.push(entry.path());
+                }
+            }
+        }
+        found
+    }
 }
