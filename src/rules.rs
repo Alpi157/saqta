@@ -630,6 +630,8 @@ pub enum Rule {
 pub struct Beyond {
     /// Other names of held files that the hold put back too (decision 0048).
     pub also: BTreeSet<String>,
+    /// Those of them that went back because the hold took a copy away.
+    pub copied: BTreeSet<String>,
     /// The other files of held databases. The hold returned them to their
     /// state before the command: put back, or removed when the command made
     /// them (decision 0065).
@@ -739,7 +741,7 @@ impl Rule {
             ),
         };
         // No line of its own: the message stays at five lines.
-        let also = also_put_back(&beyond.also, project);
+        let also = also_put_back(beyond, project);
         let left = &beyond.left;
         format!(
             "[saqta {id}] {title}{listed}{advice}{ran}{also}{left}\n  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
@@ -866,14 +868,21 @@ pub fn listed(names: &BTreeSet<PathBuf>, project: &Path) -> String {
     listed
 }
 
-/// The sentence for other names of a held file that the hold put back
-/// (decision 0048). It starts with a space.
-fn also_put_back(also: &BTreeSet<String>, project: &Path) -> String {
-    if also.is_empty() {
-        return String::new();
+/// What the hold put back beyond the files that a rule named (decision 0048),
+/// in sentences that each start with a space.
+fn also_put_back(beyond: &Beyond, project: &Path) -> String {
+    let others = beyond.also.difference(&beyond.copied).cloned().collect();
+    let mut text = String::new();
+    for (why, names) in [
+        ("as other names of the same files", &others),
+        ("because the restore took their copies away", &beyond.copied),
+    ] {
+        if !names.is_empty() {
+            let listed = listed_names(names, project);
+            text.push_str(&format!(" Also put back, {why}: {listed}."));
+        }
     }
-    let listed = listed_names(also, project);
-    format!(" Also put back, as other names of the same files: {listed}.")
+    text
 }
 
 /// Up to three recorded names relative to the project, then how many more.

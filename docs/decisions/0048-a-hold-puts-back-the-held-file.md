@@ -10,7 +10,7 @@ A hold restores the paths a rule named, and the changes that overlap them by nam
 - The content goes back in place, the way undo's alias repair does, so all names stay one file. The plan has every name that the file has when the command ends, whichever one the command wrote through. When the link count says that the record lacks one, the hold looks for it in the project, up to 300,000 entries.
 - A recorded name is a name of the held file only while it holds that file (inode and incarnation). A name the command didn't change that now holds another file, or nothing, is left alone, isn't listed, and never stops the hold. Release follows the same rule.
 - When a hold takes away a folder that the command made, it takes back all that the command did below it, also when a folder had that name before. Only a folder that stays by 0069 is left out.
-- A hold never takes away the last name of a file from before. When it takes away a link to one, it also takes back each deletion and rename of the file's other names (`src/hold/links.rs`).
+- A hold never takes away the last name of a file from before. When it takes away a link to one, it also takes back each deletion and rename of the file's other names (`src/hold/links.rs`). For copies see 0076.
 - Release brings back the agent's result for the whole file. Dismiss keeps what the hold left.
 - The hold's message and `saqta show` name every path the hold put back beyond the rule's names. The plan keeps them in an optional `also` field.
 

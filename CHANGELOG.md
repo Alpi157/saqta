@@ -53,6 +53,13 @@ alpha releases may change behavior between versions.
   linked the file there and deleted its old name. No message said so, and
   cleanup could delete the last copy. Now the file goes back to its old name,
   and the message names it.
+- An automatic restore could take the only copy of a file away. It happened when
+  the command copied a file into a place that the restore took back, and then
+  deleted, replaced or changed the original. The content was gone from the
+  project, no message said so, and only `saqta undo` brought it back. Now the
+  restore puts the original back too, and the message names it. It leaves out
+  files that tools rebuild and git's own files, and it doesn't find content that
+  the command changed on the way, with `tar` or `sed` for example.
 - An automatic restore changed a file at all of its names, but only told you
   about some. After `ln .env u; echo new > u; rm .env` it put the old content
   back in `u` too. The message said that everything else stays, plain

@@ -73,10 +73,23 @@ impl Walk {
     }
 }
 
-/// The effects that gave a file from before another name, each with the file.
-/// `left` is what the command left at its names. A file whose old names the
-/// command didn't touch isn't here: it keeps them.
-pub(super) fn to_older_files(record: &Record, left: &Posts) -> Result<HashMap<u64, State>> {
+/// What the command's names stand for.
+#[derive(Default)]
+pub(super) struct Followed {
+    /// The effects that gave a file from before another name, each with the
+    /// file. A file whose old names the command didn't touch isn't here: it
+    /// keeps them.
+    pub(super) links: HashMap<u64, State>,
+    /// Where the other things are that the command made, by the effect that
+    /// made each. Without those that are gone.
+    pub(super) made: HashMap<u64, PathBuf>,
+    /// The files from before that the command did something to.
+    pub(super) older: Files<()>,
+}
+
+/// Follow every thing that the command named. `left` is what it left at its
+/// names.
+pub(super) fn follow(record: &Record, left: &Posts) -> Result<Followed> {
     let mut walk = Walk::default();
     for e in record.effects.iter().filter(|e| {
         e.op != "blocked" && !e.note.lookup_failed && record.outcomes.get(&e.seq) != Some(&false)
@@ -88,6 +101,7 @@ pub(super) fn to_older_files(record: &Record, left: &Posts) -> Result<HashMap<u6
         walk.step(e, &journal::path(&e.path)?, second.as_deref());
     }
     let mut things = walk.things;
+    let mut places = HashMap::new();
     for (path, there) in walk.tree.into_marks() {
         let Some(thing) = there.0.and_then(|at| things.get_mut(at)) else {
             continue;
@@ -96,18 +110,26 @@ pub(super) fn to_older_files(record: &Record, left: &Posts) -> Result<HashMap<u6
             let last = left.get(&journal::display(&path)).and_then(Option::as_ref);
             thing.file = last.filter(|state| !state.directory()).cloned();
         }
-    }
-    let mut older = Files::default();
-    for thing in things.iter().filter(|thing| thing.made.is_none()) {
-        if let Some(file) = &thing.file {
-            older.add(file.clone(), ());
+        if let Some(seq) = thing.made {
+            places.insert(seq, path);
         }
     }
-    Ok(things
-        .into_iter()
-        .filter_map(|thing| Some((thing.made?, thing.file?)))
-        .filter(|(_, file)| older.find(file).is_some())
-        .collect())
+    let mut found = Followed::default();
+    for thing in things.iter().filter(|thing| thing.made.is_none()) {
+        if let Some(file) = &thing.file {
+            found.older.add(file.clone(), ());
+        }
+    }
+    for thing in things {
+        if let (Some(seq), Some(file)) = (thing.made, thing.file)
+            && found.older.find(&file).is_some()
+        {
+            places.remove(&seq);
+            found.links.insert(seq, file);
+        }
+    }
+    found.made = places;
+    Ok(found)
 }
 
 /// The files whose content the `effects` changed in place.

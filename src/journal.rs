@@ -1793,7 +1793,7 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
             if !r.hold_also.is_empty() {
                 let also: Vec<&str> = r.hold_also.iter().map(String::as_str).collect();
                 println!(
-                    "also put back, as other names of the same files: {}",
+                    "also put back, as other names of the same files or because the restore took their copies away: {}",
                     also.join(", ")
                 );
             }

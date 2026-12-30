@@ -466,6 +466,40 @@ fn of_one_size(t: &Project) {
     t.commit();
 }
 
+/// A hold looks for the original of each copy that it takes away. Every file
+/// has the same size, and half of the copies have no original.
+#[test]
+fn hold_of_many_copies() {
+    grows_in_proportion("size-copies", 250, ["command", "undo"], |t| {
+        of_one_size(t);
+        let times = held(
+            t,
+            "os.system('mv k w; rm -rf w')
+os.mkdir('k')
+for i in range(n):
+    if i % 2: shutil.copyfile(f't/f{i}', f'k/c{i}')
+    else: open(f'k/c{i}', 'w').write(f'{i + n:08}\\n')
+    os.unlink(f't/f{i}')",
+        );
+        assert!((0..t.n).all(|i| t.p.join(format!("t/f{i}")).exists()));
+        times
+    });
+}
+
+/// Each file that goes back takes the copy of the next one away.
+#[test]
+fn hold_of_a_chain_of_copies() {
+    grows_in_proportion("size-chain", 250, ["command", "undo"], |t| {
+        of_one_size(t);
+        held(
+            t,
+            "shutil.copyfile('t/f0', 'k/.env')
+for i in range(1, n): shutil.copyfile(f't/f{i}', f't/f{i - 1}')
+os.unlink(f't/f{n - 1}')",
+        )
+    });
+}
+
 /// The content of a held file goes back at all of its names. The command
 /// never uses half of them.
 #[test]

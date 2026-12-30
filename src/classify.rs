@@ -167,6 +167,13 @@ impl Decision {
         self.groups.values().flatten().cloned().collect()
     }
 
+    /// Whether the file that `e` took away or changed at `path` is one that
+    /// the rules could hold. Tools rebuild the others, and one file of a git
+    /// repository alone would change the repository.
+    pub fn could_hold(&self, e: &Effect, path: &Path) -> bool {
+        !rebuilt(e, path, &self.policy) && !git_database(path)
+    }
+
     /// Take the database `base` out of the hold: no rule names a file of it
     /// any more. R1 stopped the command, so its group stays, even empty.
     pub fn leave(&mut self, base: &Path, why: Why) {

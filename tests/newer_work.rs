@@ -2216,6 +2216,79 @@ fn c_a_change_to_a_name_of_a_held_file_is_newer_work() {
     }
 }
 
+/// A copy that a hold takes away can be all that is left of a file.
+#[test]
+fn c_the_original_of_a_copy_goes_back_with_the_hold() {
+    let again = |last: &str, told: &[&str]| {
+        let script = format!("mkdir w; mv a w/; rm -rf w; mkdir w; {last}");
+        hold_and_back("true", &script, told);
+    };
+    again("cp notes w/n; rm notes", &["notes"]);
+    again("cp f w/f; rm f", &["f"]);
+    again("cat f > w/f; rm f", &["f"]);
+    again("cp -r k w; rm k/n", &["k/n"]);
+    // Overwritten, replaced or longer than before.
+    again("cp notes w/e; echo z > notes", &["notes"]);
+    again("cp notes w/e; cp f notes; rm f", &["notes"]);
+    again("cp notes w/e; mv f notes", &["notes"]);
+    again("cp notes w/e; echo z >> notes", &["notes"]);
+    // Moved before it was deleted, and one with another name.
+    again("cp notes w/e; mv notes x; rm x", &["notes", "x"]);
+    again("cp notes w/e; ln notes x; echo z > notes", &["notes", "x"]);
+    // The copy moved in its folder, and the original went with its own.
+    again(
+        "cp -r b w; mv w/b w/c; rm -rf b",
+        &["b/f", "b/s/f", "b/s/k"],
+    );
+    // Two files with the same bytes.
+    let script = "mkdir w; mv a w/; rm -rf w; mkdir w; cp f w/f; rm f g";
+    hold_and_back("cp f g", script, &["f", "g"]);
+    // What stood in the copy's place was the held file itself.
+    hold_and_back("true", "cp notes a/.env; rm notes", &["notes"]);
+    // One goes back, so the next copy goes away.
+    let chain = "cp notes a/.env; cp f notes; cp k/n f; rm k/n";
+    hold_and_back("true", chain, &["f", "k/n", "notes"]);
+    // The shrunk session of the random test.
+    let session = "mkdir -p w; mv a w/; mv -T w gone; rm -rf gone; cp -rT b w; rm -rf b/s";
+    hold_and_back("true", session, &["b/s/f", "b/s/k"]);
+}
+
+/// Another file, an empty one, or one that is still there stays as the command
+/// left it.
+#[test]
+fn c_only_the_original_of_a_copy_goes_back() {
+    for last in [
+        "echo in g > w/n; rm f",
+        "touch w/n; rm empty",
+        "cp notes w/n",
+        "sed s/in/IN/ f > w/f; rm f",
+    ] {
+        let t = hold_ready("touch empty");
+        let script = format!("mkdir w; mv a w/; rm -rf w; mkdir w; {last}");
+        let o = t.exec(&script);
+        assert_eq!(o.status.code(), Some(77), "{script}: {}", text(&o));
+        assert!(
+            !text(&o).contains("Also put back"),
+            "{script}: {}",
+            text(&o)
+        );
+        for name in ["f", "empty"] {
+            let stays = !last.contains(&format!("rm {name}"));
+            assert_eq!(t.p.join(name).exists(), stays, "{script}");
+        }
+    }
+    // Git's own files and those that tools rebuild. The clone has the old
+    // commit under the name of the branch.
+    let t = hold_ready("mkdir dist; echo built > dist/x");
+    let commit = "git -c user.name=n -c user.email=n@example.org \
+                  -c commit.gpgsign=false commit --allow-empty -qm second";
+    t.held(&format!(
+        "mkdir w; mv a w/; rm -rf w; git clone -q . w; {commit}; cp dist/x w/x; rm dist/x"
+    ));
+    assert!(!t.p.join("w").exists() && !t.p.join("dist/x").exists());
+    t.person("test $(git rev-list --count HEAD) = 2 && git --no-optional-locks fsck");
+}
+
 fn folders_in_folders(name: &str) -> Project {
     let t = Project::new(name);
     t.seed(&[
