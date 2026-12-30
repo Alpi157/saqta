@@ -58,6 +58,7 @@ jobs:
             tests/harness.proptest-regressions
             tests/newer_sessions.proptest-regressions
             tests/git_sessions.proptest-regressions
+            tests/held_commands.proptest-regressions
             target/saqta-tests/**/logs/
             target/saqta-tests/harness-*/
   models:

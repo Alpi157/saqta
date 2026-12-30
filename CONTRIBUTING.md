@@ -73,6 +73,14 @@ no plain undo may refuse
 ([decision 0075](docs/decisions/0075-undo-leaves-git-objects.md)). It runs 32
 sessions, or `SAQTA_GIT_CASES`, and 1,000 each night.
 
+`tests/held_commands.rs` runs random commands that a rule holds, each once more
+without Saqta. The hold must not take away content that the command had kept, a
+release must give what the command leaves on its own, and every plain undo must
+give the exact tree
+([decision 0048](docs/decisions/0048-a-hold-puts-back-the-held-file.md),
+[decision 0076](docs/decisions/0076-a-hold-puts-the-original-of-a-copy-back.md)).
+It runs 32 commands, or `SAQTA_HELD_CASES`, and 2,000 each night.
+
 A failing run keeps its fixtures, operations, system call results and journals
 in `target/saqta-tests/harness-*`. Running the harness workflow by hand with no
 seed replays the default seed; that run is part of the merge check.
