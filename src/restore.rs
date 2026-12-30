@@ -195,6 +195,11 @@ struct Undo {
     output: Progress<io::Stdout>,
     /// What it leaves as it is (decision 0075).
     leave: objects::Leave,
+    /// The names at which the command had something that it made itself.
+    made: HashSet<PathBuf>,
+    /// The effects on what someone else removed already: not counted, also
+    /// when the undo made a folder again to go through it.
+    gone: BTreeSet<u64>,
     /// Size-only growth whose original bytes are gone: the file was replaced
     /// after the command. Only --force leaves these as they are.
     lost_prefixes: BTreeSet<u64>,
@@ -675,16 +680,24 @@ impl Undo {
             p.parent()
                 .is_some_and(|parent| !matches!(this.state(parent), Ok(Some(s)) if s.directory()))
         };
+        // Something came through a folder that the command made and that
+        // someone removed since. It goes back through it: the undo makes the
+        // folder again, and takes it away when it gets to its `create`.
+        let may_make = |this: &Self, p: &Path| {
+            this.force || p.parent().is_some_and(|parent| this.made.contains(parent))
+        };
         if e.op != "create"
             && (self.recovery.orphans.contains(&e.path)
-                || (self.force || self.leave.is_free((e.seq, false))) && parent_missing(self, &p))
+                || (may_make(self, &p) || self.leave.is_free((e.seq, false)))
+                    && parent_missing(self, &p))
         {
             self.make_parents(&p)?;
         }
         // An exchange puts something back at both names.
         if e.op == "exchange" {
             let p2 = journal::path(&e.path2)?;
-            if self.recovery.orphans.contains(&e.path2) || (self.force && parent_missing(self, &p2))
+            if self.recovery.orphans.contains(&e.path2)
+                || (may_make(self, &p2) && parent_missing(self, &p2))
             {
                 self.make_parents(&p2)?;
             }
@@ -711,9 +724,8 @@ impl Undo {
                 let source = self.qpath.join(&e.quarantine);
                 self.push_move(&source, &p);
             }
-            "create" => {
-                self.save_current(&p)?;
-            }
+            // Someone else can have removed it already.
+            "create" => self.recovery.noted = self.save_current(&p)?.is_none(),
             "rmdir" => {
                 self.recovery.begin_unit(None);
                 if self.recovery.take_conflict(&e.path) {
@@ -1666,6 +1678,7 @@ fn restore_effects(
             || undo.lost_prefixes.contains(&e.seq)
             || undo.recovery.noted
             || undo.leave.skips(e.seq)
+            || undo.gone.contains(&e.seq)
         {
             continue;
         }
@@ -2172,6 +2185,13 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     } else {
         stands::Stands::read(home)?
     };
+    // What a release put in place is compared as a whole, and an automatic
+    // restore compares its names itself.
+    let gone = if ended.release.is_some() {
+        newer::Gone::default()
+    } else {
+        newer::Gone::of(root.as_raw_fd(), &things, &places, &leave)
+    };
     let check = newer::Check::new(
         root.as_raw_fd(),
         &r,
@@ -2218,8 +2238,17 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             if leave.is_free((e.seq, second)) && objects::has_repository(root.as_raw_fd(), &p) {
                 continue;
             }
-            compared.insert(name.as_str());
+            compared.insert(name.clone());
             let current = current_secure(root.as_raw_fd(), &p);
+            if matches!(current, Ok(None)) && gone.has(&p) {
+                continue;
+            }
+            if let Ok(now) = &current
+                && gone.is_from(&p)
+                && check.same_folder(posts.get(name).and_then(Option::as_ref), now.as_ref())
+            {
+                continue;
+            }
             if matches!(current, Ok(None))
                 && e.op != "create"
                 && !leave.skips(e.seq)
@@ -2271,7 +2300,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
         }
     }
-    conflicts.extend(check.newer(&things, &places, &|name| compared.contains(name)));
+    conflicts.extend(check.newer(&things, &places, &gone, &|name| compared.contains(name)));
     posts.extend(unrecorded);
     // A path undo must make again under a folder that is gone or is now a
     // file, unless this command brings that folder back: a conflict. --force
@@ -2281,6 +2310,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         &things,
         &places,
         &leave,
+        &gone,
     ));
     let orphans: HashSet<String> = orphans
         .into_iter()
@@ -2337,6 +2367,12 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         0,
     )?;
+    // What this undo leaves out. A resume keeps to what the start decided.
+    let mut left_out = match &resumed {
+        Some(recovery) => recovery.left_out.clone(),
+        None => gone.left_out.clone(),
+    };
+    r.effects.retain(|e| !left_out.contains(&e.seq));
     let mut changed_preimages = BTreeSet::new();
     let mut versions = kept::Versions::new(&qpath, &r.effects);
     versions.objects.clone_from(leave.files());
@@ -2383,12 +2419,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
         }
     }
-    // The files of git that can't come back stay as they are. A resume keeps
-    // to what the start of this undo decided.
-    let mut left_out = match &resumed {
-        Some(recovery) => recovery.left_out.clone(),
-        None => BTreeSet::new(),
-    };
+    // The files of git that can't come back stay as they are.
     let lost = if automatic || resuming {
         needs::Lost::default()
     } else {
@@ -2454,6 +2485,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             .rev()
             .filter(|e| r.outcomes.get(&e.seq) != Some(&false))
             .filter(|e| !changed_preimages.contains(&e.seq) && !leave.skips(e.seq))
+            .filter(|e| !gone.effects.contains(&e.seq))
         {
             summary.record(e);
             if verbose && !matches!(e.op.as_str(), "blocked" | "not protected" | "expired") {
@@ -2633,6 +2665,12 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         checked: None,
         output,
         leave,
+        made: if automatic {
+            HashSet::new()
+        } else {
+            newer::made_names(&r)
+        },
+        gone: gone.effects,
         lost_prefixes: BTreeSet::new(),
         force,
         id,

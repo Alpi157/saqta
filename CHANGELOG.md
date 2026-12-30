@@ -29,6 +29,11 @@ alpha releases may change behavior between versions.
 - `saqta undo` no longer refuses with nobody else at work because git set the
   time of an object that it needed again. That happened after `git stash pop`,
   a second revert, `git gc` or two files with the same content.
+- `saqta undo` no longer refuses because something that the command made is
+  gone. After `echo junk > junk.txt; echo x >> a.py`, it refused over
+  `junk.txt` once you had removed it. The same happened inside a new folder, and
+  when git's own background work removed its lock. A file from before that the
+  command moved, and that is gone from its new place, still makes undo refuse.
 - A file that the command made and deleted again never stops an undo any more,
   whatever became of its kept copy or its folder.
 - **Plain `saqta undo` could take away work that was newer than the command.**

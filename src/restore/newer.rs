@@ -37,6 +37,8 @@ pub(super) struct Thing {
     was: Option<State>,
     /// The last effect that named it.
     last: Side,
+    /// Something from before the command had this name.
+    older: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,9 +75,74 @@ pub(super) fn things(r: &journal::Record) -> Vec<Thing> {
                 left,
                 was: was.cloned(),
                 last: end.last,
+                older: end.older != Some(false),
             }
         })
         .collect()
+}
+
+/// What the command made at names that were free before it, and that someone
+/// has removed since. Nobody's work is at such a name, and the undo would have
+/// emptied it.
+#[derive(Default)]
+pub(super) struct Gone {
+    /// The names, as they are now.
+    names: HashSet<PathBuf>,
+    /// The folders that the command made and that such a name is in.
+    folders: HashSet<PathBuf>,
+    /// The effects on these things: nothing is left for them to do.
+    pub(super) effects: BTreeSet<u64>,
+    /// Those that the undo leaves out. It goes through the others: something
+    /// that is still there can have come through a folder that is gone.
+    pub(super) left_out: BTreeSet<u64>,
+}
+
+impl Gone {
+    pub(super) fn of(
+        root: i32,
+        things: &[Thing],
+        places: &BTreeMap<String, String>,
+        leave: &Leave,
+    ) -> Self {
+        let place = |thing: &Thing| match places.get(&thing.name) {
+            Some(place) => journal::path(place).unwrap_or_else(|_| thing.path.clone()),
+            None => thing.path.clone(),
+        };
+        let mut gone = Self::default();
+        for thing in things.iter().filter(|thing| {
+            thing.left == Kind::Made && !thing.older && !leave.is_quiet(&thing.name)
+        }) {
+            let (Some(made), path) = (leave.made(&thing.path), place(thing)) else {
+                continue;
+            };
+            // What was written through a link has to go back to the file.
+            if !made.alone && made.written || !matches!(current_secure(root, &path), Ok(None)) {
+                continue;
+            }
+            gone.effects.extend(&made.effects);
+            if made.alone {
+                gone.left_out.extend(&made.effects);
+            }
+            gone.names.insert(path);
+        }
+        let around: HashSet<&Path> = gone.names.iter().filter_map(|path| path.parent()).collect();
+        gone.folders = (things.iter())
+            .filter(|thing| thing.left == Kind::Made)
+            .map(place)
+            .filter(|path| around.contains(path.as_path()))
+            .collect();
+        gone
+    }
+
+    pub(super) fn has(&self, path: &Path) -> bool {
+        self.names.contains(path)
+    }
+
+    /// Whether something is missing in this folder, which the command made.
+    /// What else is in it says whether someone worked there.
+    pub(super) fn is_from(&self, path: &Path) -> bool {
+        self.folders.contains(path)
+    }
 }
 
 /// The folders that an undo puts something back into and that are gone,
@@ -87,6 +154,7 @@ pub(super) fn missing_folders(
     things: &[Thing],
     places: &BTreeMap<String, String>,
     leave: &Leave,
+    gone: &Gone,
 ) -> Vec<String> {
     let emptied: HashSet<&Path> = (things.iter())
         .filter(|thing| thing.left == Kind::Gone)
@@ -120,12 +188,33 @@ pub(super) fn missing_folders(
                 .unwrap_or(&folder);
             // `Check::newer` compares what the command put there.
             let there = || matches!(current_unfollowed(root, top), Ok(Some(_)));
-            if !(put.contains(top) && there()) {
+            // The undo makes such a folder again, for what came through it.
+            if !gone.has(top) && !(put.contains(top) && there()) {
                 missing.insert(journal::display(top));
             }
         }
     }
     missing.into_iter().collect()
+}
+
+/// Every name that something of the command's own had.
+pub(super) fn made_names(r: &journal::Record) -> HashSet<PathBuf> {
+    let mut names = HashSet::new();
+    for e in applied_effects(r) {
+        let (Ok(path), Ok(path2)) = (journal::path(&e.path), journal::path(&e.path2)) else {
+            continue;
+        };
+        match e.op.as_str() {
+            "create" => {
+                names.insert(path);
+            }
+            "rename" if names.contains(&path) => {
+                names.insert(path2);
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 /// The names of these things.
@@ -331,6 +420,7 @@ impl<'a> Check<'a> {
         mut self,
         things: &[Thing],
         places: &BTreeMap<String, String>,
+        gone: &Gone,
         compared: &dyn Fn(&str) -> bool,
     ) -> Vec<String> {
         let now_at = |thing: &Thing| match places.get(&thing.name) {
@@ -341,7 +431,7 @@ impl<'a> Check<'a> {
         self.own.extend(paths.iter().cloned());
         let mut newer = Vec::new();
         for (thing, path) in things.iter().zip(&paths) {
-            if self.store.leave.is_quiet(&thing.name) {
+            if self.store.leave.is_quiet(&thing.name) || gone.has(path) {
                 continue;
             }
             let name = journal::display(path);

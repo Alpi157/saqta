@@ -87,6 +87,20 @@ pub(super) struct Leave {
     /// The new objects, each with the name that the command added it under
     /// and the one that it has when the command is over.
     objects: Vec<(PathBuf, PathBuf)>,
+    /// What the command made and left, by its last name.
+    made: HashMap<PathBuf, Made>,
+}
+
+/// Something that the command made.
+pub(super) struct Made {
+    /// The effects on it.
+    pub(super) effects: Vec<u64>,
+    /// Only this command had to do with it: a new file, and no effect on it
+    /// is one on something else too.
+    pub(super) alone: bool,
+    /// Its content changed. That of a link can be the content of a file from
+    /// before the command.
+    pub(super) written: bool,
 }
 
 /// What the tree keeps at a name: the thing there, by its number.
@@ -176,6 +190,11 @@ impl Leave {
     /// something that the command made.
     pub(super) fn moved_own(&self, side: Side) -> bool {
         self.own.contains(&side)
+    }
+
+    /// What the command made and left at this name.
+    pub(super) fn made(&self, path: &Path) -> Option<&Made> {
+        self.made.get(path)
     }
 
     /// Whether the undo leaves the effect with this number out.
@@ -471,6 +490,21 @@ impl<'r> Walk<'r, '_> {
         let files = NewFiles::of(&self.things, &last, self.posts);
         for thing in self.things.iter().filter(|thing| thing.made) {
             self.leave.decide(thing, &files);
+        }
+        for (path, thing) in last {
+            let thing = self.things.get(thing);
+            // Where nobody saw what a call did, everything is compared.
+            if let Some(thing) = thing.filter(|thing| {
+                thing.made && !thing.gone && !thing.steps.iter().any(|step| step.unsure)
+            }) {
+                let did = |did| thing.steps.iter().any(|step| step.did == did);
+                let made = Made {
+                    effects: thing.steps.iter().map(|step| step.seq).collect(),
+                    alone: files.has(thing) && !did(Did::Exchanged),
+                    written: did(Did::Other),
+                };
+                self.leave.made.insert(path, made);
+            }
         }
         self.leave
     }
