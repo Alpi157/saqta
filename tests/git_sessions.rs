@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::Output,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Ordinary runs replay this seed, as in tests/harness.rs (decision 0049).
@@ -166,10 +166,14 @@ struct State {
     git: String,
 }
 
+/// How long a record may take to end, on a slow machine too.
+const RECORDS_END: Duration = Duration::from_secs(20);
+
 struct Session {
     s: Sandbox,
     p: PathBuf,
-    /// The commands, and whether each is undone.
+    /// The records in the store, oldest first, and whether each is undone.
+    /// What a held command left running has a record of its own.
     commands: Vec<(u64, bool)>,
     log: Vec<String>,
 }
@@ -219,18 +223,57 @@ impl Session {
         lines.join("\n") + "\n:"
     }
 
-    fn agent(&mut self, ops: &[Op]) {
+    fn agent(&mut self, script: &str) {
         std::thread::sleep(Duration::from_millis(5));
-        let script = Self::script(ops);
-        let mut c = self.s.exec(&["--session", "random", "-c", &script]);
+        let mut c = self.s.exec(&["--session", "random", "-c", script]);
         c.current_dir(&self.p);
         let o = run(c);
-        let id = self.commands.len() as u64 + 1;
+        let known = self.commands.len();
+        self.read_records();
+        let new: Vec<u64> = self.commands[known..].iter().map(|(id, _)| *id).collect();
         let code = o.status.code();
         self.log
-            .push(format!("command {id}, exit {code:?}:\n{script}"));
+            .push(format!("command {new:?}, exit {code:?}:\n{script}"));
         assert!(matches!(code, Some(0 | 77)), "{}", self.said(&o));
-        self.commands.push((id, false));
+        assert!(!new.is_empty(), "no record: {}", self.said(&o));
+    }
+
+    /// Adds the records that are new in the store. Returns those that have
+    /// not ended.
+    fn read_records(&mut self) -> Vec<String> {
+        let o = run(self.s.saqta(&["log", "--json", "-n", "1000"]));
+        assert!(o.status.success(), "{}", self.said(&o));
+        let records: Vec<serde_json::Value> = serde_json::from_slice(&o.stdout).unwrap();
+        let mut open = Vec::new();
+        for record in records.iter().rev() {
+            let id = record["id"].as_u64().unwrap();
+            if self.commands.iter().all(|(known, _)| *known != id) {
+                self.commands.push((id, false));
+            }
+            if record["status"] != "finished" {
+                open.push(format!("{id}, {}: {}", record["status"], record["command"]));
+            }
+        }
+        open
+    }
+
+    /// Undo refuses while a command runs. The run marker of its supervisor
+    /// can stay for a moment after the record has ended.
+    fn wait_for_records(&mut self) {
+        let deadline = Instant::now() + RECORDS_END;
+        loop {
+            let open = self.read_records();
+            let supervisors = self.s.run_markers();
+            if open.is_empty() && supervisors.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "still running after {RECORDS_END:?}: records {open:#?}, supervisors {supervisors:?}\n{}",
+                self.log.join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Later than what the last command left: file times have a coarse clock.
@@ -270,12 +313,17 @@ impl Session {
         }
     }
 
-    /// `alone`: only agent commands, undone newest first.
-    fn undo(&mut self, how: Undo, alone: bool) -> Reached {
+    /// `alone`: only agent commands, undone newest first. None: every record
+    /// is undone already.
+    fn undo(&mut self, how: Undo, alone: bool) -> Option<Reached> {
+        self.wait_for_records();
         let open: Vec<usize> = (0..self.commands.len())
             .rev()
             .filter(|&at| !self.commands[at].1)
             .collect();
+        if open.is_empty() {
+            return None;
+        }
         let at = open[how.pick.unwrap_or(0) as usize % open.len()];
         let id = self.commands[at].0.to_string();
         let (before, wrong) = (tree(&self.p), self.fsck());
@@ -319,14 +367,14 @@ impl Session {
                 "a refusal changed something: {}",
                 self.said(&o)
             );
-            return Reached::Refused;
+            return Some(Reached::Refused);
         }
         self.commands[at].1 = true;
-        if how.force {
+        Some(if how.force {
             Reached::Forced
         } else {
             Reached::Undone
-        }
+        })
     }
 }
 
@@ -341,21 +389,19 @@ fn check(steps: &[Step], undos: &[Undo], alone: bool) -> [usize; 4] {
     let start = session.state();
     let mut reached = [0; 4];
     let mut undo = |session: &mut Session, mut how: Undo| {
-        if session.commands.iter().all(|(_, undone)| *undone) {
-            return;
-        }
         if alone {
             (how.pick, how.force) = (None, false);
         }
         reached[match session.undo(how, alone) {
-            Reached::Undone => 1,
-            Reached::Forced => 2,
-            Reached::Refused => 3,
+            None => return,
+            Some(Reached::Undone) => 1,
+            Some(Reached::Forced) => 2,
+            Some(Reached::Refused) => 3,
         }] += 1;
     };
     for step in steps {
         match step {
-            Step::Agent(ops) => session.agent(ops),
+            Step::Agent(ops) => session.agent(&Session::script(ops)),
             Step::Person(ops) if !alone => session.person(&Session::script(ops), "the person"),
             Step::Person(_) => {}
             Step::Origin(op) => {
@@ -366,6 +412,7 @@ fn check(steps: &[Step], undos: &[Undo], alone: bool) -> [usize; 4] {
             Step::Undo(how) => undo(&mut session, *how),
         }
     }
+    session.wait_for_records();
     let every = if alone { session.commands.len() } else { 0 };
     for how in undos.iter().cycle().take(undos.len().max(every)) {
         undo(&mut session, *how);
@@ -386,6 +433,47 @@ fn check(steps: &[Step], undos: &[Undo], alone: bool) -> [usize; 4] {
     }
     reached[0] = session.commands.len();
     reached
+}
+
+/// Newer versions of git leave `git maintenance` running. When the command
+/// is held, what goes on has a record of its own, with the next id.
+#[test]
+fn a_background_job_of_a_held_command_is_undone_like_the_others() {
+    let mut session = Session::new();
+    session.person("echo secret > .env", "the person");
+    let start = session.state();
+    // The job goes on when the test says so, or after some seconds.
+    session.agent(
+        "(n=0; while [ ! -f ../go ] && [ \"$n\" -lt 500 ]; do n=$((n+1)); sleep .02; done
+         sleep .3; git tag late; echo late >> a) </dev/null >/dev/null 2>&1 &
+         rm .env",
+    );
+    fs::write(session.p.join("../go"), "").unwrap();
+    session.agent("echo next > b");
+    session.wait_for_records();
+    let changed = session.state();
+    assert!(
+        changed.git.contains("refs/tags/late")
+            && changed.tree[Path::new("a")].1.ends_with(b"late\n"),
+        "the job changed nothing: {}",
+        changed.git
+    );
+
+    let plain = Undo {
+        pick: None,
+        force: false,
+        kill: None,
+    };
+    while session.undo(plain, true).is_some() {}
+    assert!(
+        session.state() == start,
+        "not as at the start:\n{}",
+        session.log.join("\n")
+    );
+    assert_eq!(shown(&session.s, 1)["held"], true);
+    let job = &shown(&session.s, 2)["meta"]["command"];
+    assert_eq!(job, "background of command 1");
+    assert_eq!(session.commands, [(1, true), (2, true), (3, true)]);
 }
 
 static REACHED: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
