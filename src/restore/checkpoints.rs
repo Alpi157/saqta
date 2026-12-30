@@ -55,8 +55,9 @@ impl Recovery {
             completed_through,
             origins,
             alias_parents,
-            // These three never change once the undo started.
+            // These four never change once the undo started.
             places: _,
+            left_out: _,
             changed_preimages: _,
             orphans: _,
             repaired_aliases,

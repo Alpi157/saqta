@@ -550,3 +550,45 @@ fn release_of_many_folders() {
         [release, t.undo(&["2"])]
     });
 }
+
+/// Git is asked once for all the objects that deleted branches named, and an
+/// index can name as many.
+#[test]
+fn undo_of_branches_whose_commits_git_deleted() {
+    grows_in_proportion("size-refs", 300, ["refusal", "force"], |t| {
+        t.committed();
+        let mut commits = String::new();
+        for i in 0..t.n {
+            commits += &format!(
+                "commit refs/heads/b{i}\ncommitter n <n@example.invalid> {i} +0000\ndata 1\nc\n"
+            );
+        }
+        fs::write(t.p.join("commits"), commits).unwrap();
+        for script in [
+            "git fast-import --quiet < commits",
+            "echo staged >> t/d0/f0; git ls-files t | xargs sed -i s/committed/staged/; git add t",
+        ] {
+            let mut c = t.s.command("sh");
+            c.args(["-c", script]).current_dir(&t.p);
+            assert_success(&finish(c));
+        }
+        t.exec(
+            "sh",
+            "git for-each-ref --format='delete %(refname)' 'refs/heads/b*' | git update-ref --stdin; git reset -q",
+        );
+        let mut c = t.s.command("sh");
+        c.args(["-c", "git repack -adq; git prune"])
+            .current_dir(&t.p);
+        assert_success(&finish(c));
+        let mut c = t.s.saqta(&["undo", "1"]);
+        c.current_dir(&t.p);
+        let started = Instant::now();
+        let o = finish(c);
+        let refusal = started.elapsed();
+        assert_eq!(o.status.code(), Some(125), "{o:?}");
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(said.contains("git has deleted objects"), "{said}");
+        assert!(said.contains(".git/index"), "{said}");
+        [refusal, t.undo(&["1", "--force"])]
+    });
+}

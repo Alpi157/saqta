@@ -18,6 +18,14 @@ alpha releases may change behavior between versions.
   `bad object` or `invalid sha1 pointer`, the missing objects are in undo's
   recovery folders (`q/main/undo-...` in Saqta's store) until cleanup removes
   them. `recovery.log` there says which path each one came from: copy them back.
+- **`saqta undo` could leave a branch, tag, stash or index that points at
+  nothing.** It happened when the command had dropped a stash, deleted a branch
+  or tag, or taken a file out of the index, and `git prune` or `git gc` then
+  deleted what only that named. Undo exited with 0, and `git gc` or
+  `git stash list` failed afterwards. Now plain undo refuses, changes nothing
+  and names the files. `--force` leaves these files as they are and undoes the
+  rest. After `git stash pop`, look at your files first: the change from the
+  stash may exist only there.
 - `saqta undo` no longer refuses with nobody else at work because git set the
   time of an object that it needed again. That happened after `git stash pop`,
   a second revert, `git gc` or two files with the same content.

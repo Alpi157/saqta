@@ -1,6 +1,7 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
 mod below;
 mod checkpoints;
+mod control;
 pub(crate) mod copies;
 pub mod dependencies;
 mod disk;
@@ -8,6 +9,7 @@ pub mod folders;
 pub(crate) mod kept;
 mod known;
 mod names;
+mod needs;
 pub mod newer;
 mod objects;
 #[cfg(test)]
@@ -154,6 +156,10 @@ struct Recovery {
     /// count the effect.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     noted: bool,
+    /// Effects that the start of this undo left out, because of what was on
+    /// the disk then. An older Saqta doesn't know them and reverses them.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    left_out: BTreeSet<u64>,
 }
 struct Undo {
     home: PathBuf,
@@ -2377,6 +2383,28 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
         }
     }
+    // The files of git that can't come back stay as they are. A resume keeps
+    // to what the start of this undo decided.
+    let mut left_out = match &resumed {
+        Some(recovery) => recovery.left_out.clone(),
+        None => BTreeSet::new(),
+    };
+    let lost = if automatic || resuming {
+        needs::Lost::default()
+    } else {
+        needs::Look {
+            root: root.as_raw_fd(),
+            home,
+            folder,
+            qpath: &qpath,
+        }
+        .lost(&r, &leave, &changed_preimages)
+    };
+    if !lost.files.is_empty() && !force && !dry_run {
+        bail!("{}", needs::refusal(id, &lost.files, &backup_path));
+    }
+    left_out.extend(&lost.effects);
+    r.effects.retain(|e| !left_out.contains(&e.seq));
     let objects_left = leave.count(&|p| {
         let p = places
             .get(&journal::display(p))
@@ -2400,7 +2428,19 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                 "--force cannot bypass directory traversal checks; repair the changed parents first"
             ));
         }
-        for name in &git_indexes {
+        if !lost.files.is_empty() {
+            let line = match force {
+                true => needs::left(&lost.files, true),
+                false => needs::refusal(id, &lost.files, &backup_path),
+            };
+            output.line(format_args!("{line}"));
+        }
+        let still = |name: &&String| {
+            r.effects
+                .iter()
+                .any(|e| e.path == **name || e.path2 == **name)
+        };
+        for name in git_indexes.iter().filter(still) {
             output.line(format_args!(
                 "would keep the newer git index {name} in {} before restoring",
                 journal::display(&backup_path)
@@ -2431,6 +2471,9 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         return Ok(0);
     }
     output.line(format_args!("undoing command {id}"));
+    if !lost.files.is_empty() {
+        output.line(format_args!("{}", needs::left(&lost.files, false)));
+    }
     if r.warning.is_some() {
         report_unreferenced(&mut output, &r, &qpath);
     }
@@ -2538,6 +2581,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             orphans,
             places,
             changed_preimages,
+            left_out,
             ..Recovery::default()
         }
     };

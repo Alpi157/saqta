@@ -158,6 +158,25 @@ impl<M: Mark> Tree<M> {
         found.into_iter().rev()
     }
 
+    /// The nearest mark that fits, at `path` or above it, and the way down
+    /// from there.
+    pub fn nearest(&self, path: &Path, fits: impl Fn(&M) -> bool) -> Option<(PathBuf, &M)> {
+        let mut found = None;
+        let mut at = 0;
+        let mut parts = path.components();
+        loop {
+            if let Some(mark) = self.nodes[at].mark.as_ref().filter(|mark| fits(mark)) {
+                found = Some((parts.as_path().to_owned(), mark));
+            }
+            let next = parts.next();
+            let Some(&next) = next.and_then(|part| self.nodes[at].below.get(part.as_os_str()))
+            else {
+                return found;
+            };
+            at = next;
+        }
+    }
+
     /// Every marked name, with its mark.
     pub fn into_marks(mut self) -> Vec<(PathBuf, M)> {
         let mut found = Vec::new();
