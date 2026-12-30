@@ -80,8 +80,8 @@ pub(super) fn things(r: &journal::Record) -> Vec<Thing> {
 
 /// The folders that an undo puts something back into and that are gone,
 /// each by the name that it should have now. Undo brings a folder back that
-/// the command removed or moved away. It doesn't bring back one that someone
-/// else removed.
+/// the command removed or moved away, also when the command then put something
+/// else there. It doesn't bring back one that someone else removed.
 pub(super) fn missing_folders(
     root: i32,
     things: &[Thing],
@@ -92,6 +92,14 @@ pub(super) fn missing_folders(
         .filter(|thing| thing.left == Kind::Gone)
         .map(|thing| thing.path.as_path())
         .collect();
+    let place = |thing: &Thing| match places.get(&thing.name).map(|place| journal::path(place)) {
+        Some(Ok(place)) => place,
+        _ => thing.path.clone(),
+    };
+    let put: HashSet<PathBuf> = (things.iter())
+        .filter(|thing| matches!(thing.left, Kind::Made | Kind::Moved))
+        .map(place)
+        .collect();
     let mut looked = HashSet::new();
     let mut missing = HashSet::new();
     for thing in things.iter().filter(|thing| thing.left == Kind::Gone) {
@@ -99,10 +107,7 @@ pub(super) fn missing_folders(
         if left || (thing.path.ancestors().skip(1)).any(|above| emptied.contains(above)) {
             continue;
         }
-        let path = match places.get(&thing.name).map(|place| journal::path(place)) {
-            Some(Ok(place)) => place,
-            _ => thing.path.clone(),
-        };
+        let path = place(thing);
         let Some(folder) = path.parent().map(Path::to_owned) else {
             continue;
         };
@@ -113,7 +118,11 @@ pub(super) fn missing_folders(
                 .last()
                 .and_then(Path::parent)
                 .unwrap_or(&folder);
-            missing.insert(journal::display(top));
+            // `Check::newer` compares what the command put there.
+            let there = || matches!(current_unfollowed(root, top), Ok(Some(_)));
+            if !(put.contains(top) && there()) {
+                missing.insert(journal::display(top));
+            }
         }
     }
     missing.into_iter().collect()

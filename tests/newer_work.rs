@@ -2336,6 +2336,51 @@ fn e_force_makes_the_folder_that_is_gone() {
     }
 }
 
+/// The command put something else in the place of the folder. Undo brings the
+/// folder back, so it isn't missing. Found by the harness.
+#[test]
+fn e_a_file_in_the_place_of_the_folder() {
+    let ready = || {
+        let t = folders_in_folders("file-for-folder");
+        t.person(
+            "git add -A; git -c user.name=n -c user.email=n@example.org \
+             -c commit.gpgsign=false commit -qm files",
+        );
+        t
+    };
+    for command in [
+        "rm -rf b; mv a/f b",
+        "rm -rf b; echo new > b",
+        "rm -rf b; ln -s a b",
+        "mv b/s/t/f g; rm -rf b/s; echo new > b/s",
+        "rm b/s/t/f; mv b u; echo new > b",
+        "mkdir u; mv b/f u/f; rm -rf u; echo new > u",
+    ] {
+        // 0: no kill.
+        for step in 0..=3 {
+            let t = ready();
+            let before = tree_hash(&t.p);
+            t.agent(command);
+            t.ok(&["undo", "1", "--dry-run"]);
+            if step > 0 {
+                let point = ("SAQTA_TEST_ABORT_AFTER", &*step.to_string());
+                assert!(t.killed(1, point), "{command}: {step}");
+                t.ok(&["undo", "1", "--resume"]);
+            } else {
+                t.undo([1]);
+            }
+            assert_tree(&before, &t.p);
+        }
+    }
+    // What the person changed there still refuses.
+    for work in ["echo mine > b", "rm b", "rm b; mkdir b; echo mine > b/m"] {
+        let t = ready();
+        t.agent("rm -rf b; echo new > b");
+        t.person(work);
+        t.refuses(1, &["b"]);
+    }
+}
+
 /// Found by the random sessions, seed 20261228102.
 #[test]
 fn e_a_later_command_moved_the_folder_away() {
