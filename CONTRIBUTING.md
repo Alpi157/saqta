@@ -61,11 +61,25 @@ PROPTEST_RNG_SEED=SEED SAQTA_HARNESS_CASES=5000 SAQTA_HARNESS_RULES_CASES=2000 \
   PROPTEST_MAX_SHRINK_ITERS=20000 cargo test --locked --test harness
 ```
 
-`tests/newer_sessions.rs` puts a person's work between the commands and checks
-that a plain undo never takes it away
+`tests/newer_sessions.rs` puts a person's work between the commands, releases
+some holds, and checks that a plain undo never takes newer work away
 ([decision 0074](docs/decisions/0074-what-counts-as-newer-work.md)). It has its
 own `DEFAULT_SEED` and runs 48 sessions, or `SAQTA_NEWER_CASES`. The nightly
 workflow runs 2,000 with the same fresh seed.
+
+`tests/git_sessions.rs` lets an agent and a person use git in one repository.
+After every undo `git fsck` must report nothing new, and with the agent alone
+no plain undo may refuse
+([decision 0075](docs/decisions/0075-undo-leaves-git-objects.md)). It runs 32
+sessions, or `SAQTA_GIT_CASES`, and 1,000 each night.
+
+`tests/held_commands.rs` runs random commands that a rule holds, each once more
+without Saqta. The hold must not take away content that the command had kept, a
+release must give what the command leaves on its own, and every plain undo must
+give the exact tree
+([decision 0048](docs/decisions/0048-a-hold-puts-back-the-held-file.md),
+[decision 0076](docs/decisions/0076-a-hold-puts-the-original-of-a-copy-back.md)).
+It runs 32 commands, or `SAQTA_HELD_CASES`, and 2,000 each night.
 
 A failing run keeps its fixtures, operations, system call results and journals
 in `target/saqta-tests/harness-*`. Running the harness workflow by hand with no

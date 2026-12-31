@@ -282,6 +282,19 @@ message says what. This is `rm -rf src && mv src.new src`:
 
 The message names up to three such paths. `saqta show ID` lists all of them.
 
+## Links and copies of a held file
+
+A file can have several names, made with `ln` or `cp -l`. A hold puts the old
+content back under all of them. The message then ends with `Also put back, as
+other names of the same files: ...`.
+
+A hold also takes away files that the command made in the place of yours. One of
+them can be a copy of another file that the command then deleted or changed.
+Saqta puts that file back too: `Also put back, because the restore took their
+copies away: ...`. It compares the content byte by byte, so it doesn't find a
+copy that `tar` or `sed` changed on the way. Files that tools rebuild and git's
+own files stay as the command left them.
+
 ## Files that a command moves
 
 If a command moves a file, or a folder above it, the rules and cleanup still go

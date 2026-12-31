@@ -5,6 +5,37 @@ alpha releases may change behavior between versions.
 
 ## Unreleased
 
+- **`saqta undo` could break a git repository.** It took away the git objects
+  that the command had added, also when a newer commit, branch, tag or merge of
+  yours needed them. It exited with 0 and said nothing. Now undo leaves these
+  objects where they are, with `--force` too, and says how many:
+  `left 3 new git objects in place: a commit may need them`. Everything else in
+  `.git` is undone as before. A repository that the command made still goes away
+  as a whole.
+
+  If you undid commands that ran `git add`, `git commit` or `git fetch` with an
+  earlier version, run `git fsck` in the project. When it says `missing blob`,
+  `bad object` or `invalid sha1 pointer`, the missing objects are in undo's
+  recovery folders (`q/main/undo-...` in Saqta's store) until cleanup removes
+  them. `recovery.log` there says which path each one came from: copy them back.
+- **`saqta undo` could leave a branch, tag, stash or index that points at
+  nothing.** It happened when the command had dropped a stash, deleted a branch
+  or tag, or taken a file out of the index, and `git prune` or `git gc` then
+  deleted what only that named. Undo exited with 0, and `git gc` or
+  `git stash list` failed afterwards. Now plain undo refuses, changes nothing
+  and names the files. `--force` leaves these files as they are and undoes the
+  rest. After `git stash pop`, look at your files first: the change from the
+  stash may exist only there.
+- `saqta undo` no longer refuses with nobody else at work because git set the
+  time of an object that it needed again. That happened after `git stash pop`,
+  a second revert, `git gc` or two files with the same content.
+- `saqta undo` no longer refuses because something that the command made is
+  gone. After `echo junk > junk.txt; echo x >> a.py`, it refused over
+  `junk.txt` once you had removed it. The same happened inside a new folder, and
+  when git's own background work removed its lock. A file from before that the
+  command moved, and that is gone from its new place, still makes undo refuse.
+- A file that the command made and deleted again never stops an undo any more,
+  whatever became of its kept copy or its folder.
 - **Plain `saqta undo` could take away work that was newer than the command.**
   It exited with 0 and said nothing. The work was still in undo's recovery
   folder (`q/main/undo-...` in Saqta's store), but gone from the project. It
@@ -19,6 +50,54 @@ alpha releases may change behavior between versions.
   Now undo refuses in all of them, changes nothing and names the newer paths.
   `--force` still moves them aside and says where. If you ran plain undos with
   an earlier version, look in those recovery folders for anything you miss.
+- Plain undo of a `saqta release` could take away your newer work inside a
+  folder that the release had put in place. Only a new entry directly in that
+  folder made it refuse. Now it compares everything below the folder. Such work
+  is in undo's recovery folder too.
+- Plain undo of a Claude Code file edit could take away your own change. It
+  happened when Claude Code never reported the edit, because it died or you
+  closed it while it asked for approval, and you then changed the file. Now undo
+  refuses, says so and names the file. `--force` puts the old version back and
+  keeps the current one. Edits that an earlier version recorded this way are
+  treated the same.
+- An automatic restore could take away a file that the command had only moved.
+  It happened when the command moved the file into a folder that it had made,
+  and the restore then removed that folder. It also happened when the command
+  linked the file there and deleted its old name. No message said so, and
+  cleanup could delete the last copy. Now the file goes back to its old name,
+  and the message names it.
+- An automatic restore could take the only copy of a file away. It happened when
+  the command copied a file into a place that the restore took back, and then
+  deleted, replaced or changed the original. The content was gone from the
+  project, no message said so, and only `saqta undo` brought it back. Now the
+  restore puts the original back too, and the message names it. It leaves out
+  files that tools rebuild and git's own files, and it doesn't find content that
+  the command changed on the way, with `tar` or `sed` for example.
+- An automatic restore changed a file at all of its names, but only told you
+  about some. After `ln .env u; echo new > u; rm .env` it put the old content
+  back in `u` too. The message said that everything else stays, plain
+  `saqta undo` refused over `u` with nobody else at work, and `saqta release`
+  left the old content in `u` and said nothing. Now the message and
+  `saqta show` name every such path in the project, undo works, and a release
+  gives what the command had left. Holds that an earlier version made keep the
+  old behavior.
+- `saqta undo` could stop halfway, with some paths back and some not, and then
+  `--resume` and `--force` failed too. It happened when the command had renamed
+  a folder after it deleted or moved something in it, and you removed the folder
+  where that has to go back. Now undo refuses before it changes anything and
+  names the missing folder. `--force` makes the folder, and `--resume` finishes
+  an undo that an earlier version left stuck.
+- After you undid a `saqta release` and the command that it belongs to, plain
+  undo of an earlier command could refuse with nobody else at work. It happened
+  when the earlier command had moved or made a folder that the release took
+  away. For releases that an earlier version made it still refuses: look at the
+  paths it names, then use `--force`.
+- After an undo that was killed in its first moments, `saqta undo` said only
+  `File exists (os error 17)`. Now it says that a previous undo stopped partway
+  and to run it with `--resume`.
+- Undo no longer says that it left a name as it is when nothing is missing.
+  `left .git/index.lock as it is: ...` came after an undo of `git add` and
+  `git commit` that had put everything back.
 - After you upgrade, a plain undo can refuse where an older version had put a
   folder back: nothing says that it is the same folder. Look at the paths it
   names, then use `--force`.

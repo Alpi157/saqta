@@ -463,6 +463,9 @@ impl Undo {
             .iter()
             .filter(|e| e.op == "size" && record.outcomes.get(&e.seq) != Some(&false))
         {
+            if self.leave.skips(e.seq) {
+                continue;
+            }
             let target = self.backup_path.join(format!("size-{}", e.seq));
             if target.exists() {
                 continue;

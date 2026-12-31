@@ -5,6 +5,9 @@ ClaudeFileCalls-decide-by-event.cfg        EveryWriteIsKept
 ClaudeFileCalls-prompt-closes-all.cfg      NeverDropWhileWritable
 ClaudeFileCalls-stop-closes-all.cfg        NeverDropWhileWritable
 ClaudeFileCalls-no-gone-sweep.cfg          NothingLeftOpen
+ClaudeFileCalls-any-close-reports.cfg      YourLateEditsStayYours
+ClaudeFileCalls-any-batch-reports.cfg      YourLateEditsStayYours
+ClaudeFileCalls-transcript-reports.cfg     YourLateEditsStayYours
 ClaudeMarkers.cfg                          pass
 ClaudeMarkers-no-markers.cfg               YourCommandsStayYours
 ClaudeMarkers-no-transcript-check.cfg      YourCommandsStayYours

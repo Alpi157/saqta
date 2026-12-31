@@ -630,6 +630,8 @@ pub enum Rule {
 pub struct Beyond {
     /// Other names of held files that the hold put back too (decision 0048).
     pub also: BTreeSet<String>,
+    /// Those of them that went back because the hold took a copy away.
+    pub copied: BTreeSet<String>,
     /// The other files of held databases. The hold returned them to their
     /// state before the command: put back, or removed when the command made
     /// them (decision 0065).
@@ -719,6 +721,7 @@ impl Rule {
             ),
             Self::R6 => "\n  Ask the user before changing files in these folders.",
         };
+        let only = if beyond.also.is_empty() { "only " } else { "" };
         // R1 stops the command, so only the other rules let it run to the end.
         let ran: &str = match self {
             Self::R1 if count == 0 => &format!(
@@ -728,26 +731,20 @@ impl Rule {
                 "\n  The command stopped partway. Saqta put back these files. To do that, it also undid the command's changes to: {undid}. Anything else it changed stays changed until the user runs saqta undo {id}."
             ),
             Self::R1 => &format!(
-                "\n  The command stopped partway. Saqta put back only these files; anything else it changed stays changed until the user runs saqta undo {id}."
+                "\n  The command stopped partway. Saqta put back {only}these files; anything else it changed stays changed until the user runs saqta undo {id}."
             ),
             _ if !undid.is_empty() => &format!(
                 "\n  The command ran to the end. Saqta then put back these files. To do that, it also undid the command's changes to: {undid}. The command's other changes stay."
             ),
-            _ => {
-                "\n  The command ran to the end. Saqta then put back only these files; the command's other changes stay."
-            }
+            _ => &format!(
+                "\n  The command ran to the end. Saqta then put back {only}these files; the command's other changes stay."
+            ),
         };
-        let also = also_put_back(&beyond.also, project);
-        // Beside the sentence about what else was undone, the other names
-        // get no line of their own: the message stays at five lines.
-        let (also_here, also) = if undid.is_empty() || also.is_empty() {
-            (String::new(), also)
-        } else {
-            (format!(" {}.", also.trim()), String::new())
-        };
+        // No line of its own: the message stays at five lines.
+        let also = also_put_back(beyond, project);
         let left = &beyond.left;
         format!(
-            "[saqta {id}] {title}{listed}{advice}{ran}{also_here}{left}\n{also}  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
+            "[saqta {id}] {title}{listed}{advice}{ran}{also}{left}\n  If the user really wants them discarded, they can run saqta release {id} in a separate terminal, not inside this agent session.\n"
         )
     }
 }
@@ -871,14 +868,21 @@ pub fn listed(names: &BTreeSet<PathBuf>, project: &Path) -> String {
     listed
 }
 
-/// The hold message's line for other names of a held file that the hold
-/// put back (decision 0048).
-fn also_put_back(also: &BTreeSet<String>, project: &Path) -> String {
-    if also.is_empty() {
-        return String::new();
+/// What the hold put back beyond the files that a rule named (decision 0048),
+/// in sentences that each start with a space.
+fn also_put_back(beyond: &Beyond, project: &Path) -> String {
+    let others = beyond.also.difference(&beyond.copied).cloned().collect();
+    let mut text = String::new();
+    for (why, names) in [
+        ("as other names of the same files", &others),
+        ("because the restore took their copies away", &beyond.copied),
+    ] {
+        if !names.is_empty() {
+            let listed = listed_names(names, project);
+            text.push_str(&format!(" Also put back, {why}: {listed}."));
+        }
     }
-    let listed = listed_names(also, project);
-    format!("  Also put back, as other names of the same files: {listed}\n")
+    text
 }
 
 /// Up to three recorded names relative to the project, then how many more.

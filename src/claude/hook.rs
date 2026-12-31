@@ -120,7 +120,7 @@ fn handle(v: &Value) -> Result<Option<Value>> {
                 &home()?,
                 text(v, "session_id")?,
                 text(v, "tool_use_id")?,
-                How::Event,
+                How::Over,
             );
             Ok(None)
         }
@@ -176,7 +176,7 @@ fn batch_closes_calls(home: &Path, v: &Value) -> Result<()> {
     for call in calls {
         let tool = call["tool_name"].as_str().unwrap_or_default();
         if let (true, Some(id)) = (FILE_TOOLS.contains(&tool), call["tool_use_id"].as_str()) {
-            calls::close_tool_use(home, session, id, How::Event);
+            calls::close_tool_use(home, session, id, How::listed(call));
         }
     }
     Ok(())

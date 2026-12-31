@@ -471,8 +471,19 @@ pub struct PostStates {
     /// Paths whose state was only read when Saqta first looked at a command
     /// that never ended. Someone else may have changed them before that.
     pub late: BTreeSet<String>,
+    /// Paths of a Claude Code edit that nobody reported, with what was there
+    /// when Saqta closed the call. They are in `unknown` too: a person may
+    /// have changed them before that (decision 0032).
+    pub unreported: BTreeMap<String, Option<State>>,
 }
 impl PostStates {
+    /// The call closed without a report: what it left is unknown.
+    fn doubt(&mut self) {
+        self.unreported = std::mem::take(&mut self.known);
+        let reason = "Claude Code never reported this edit";
+        let names = self.unreported.keys().cloned();
+        self.unknown.extend(names.map(|name| (name, reason.into())));
+    }
     fn insert(&mut self, post: Post) {
         match post.unknown {
             Some(reason) => {
@@ -1336,6 +1347,9 @@ pub fn post_states(folder: &Path) -> Result<PostStates> {
             states.insert(post);
         }
     }
+    if !states.known.is_empty() && crate::claude::calls::unreported(folder)? {
+        states.doubt();
+    }
     Ok(states)
 }
 pub fn mark_undone(folder: &Path) -> io::Result<()> {
@@ -1779,7 +1793,7 @@ pub fn show(id: u64, json: bool) -> Result<i32> {
             if !r.hold_also.is_empty() {
                 let also: Vec<&str> = r.hold_also.iter().map(String::as_str).collect();
                 println!(
-                    "also put back, as other names of the same files: {}",
+                    "also put back, as other names of the same files or because the restore took their copies away: {}",
                     also.join(", ")
                 );
             }

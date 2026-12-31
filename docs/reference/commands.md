@@ -105,6 +105,10 @@ first and refuses, changing nothing, if any changed since the command. Whatever
 undo removes or replaces goes to an undo folder in the store, listed in its
 `recovery.log`. See [Undo a command](../guides/undo-a-command.md).
 
+It also refuses when git has deleted objects that an old branch, stash, tag or
+index needs. `--force` leaves these files of git as they are and undoes the
+rest.
+
 | Option | Meaning |
 | --- | --- |
 | `--dry-run` | Show the conflicts and what undo would do. Change nothing. |

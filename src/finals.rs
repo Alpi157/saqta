@@ -143,6 +143,40 @@ impl<M: Mark> Tree<M> {
         }
     }
 
+    /// The marks of the folders above `path`, the nearest one first.
+    pub fn above(&self, path: &Path) -> impl Iterator<Item = &M> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        let above = path.parent().unwrap_or(Path::new(""));
+        for part in above.components().map(|part| part.as_os_str()) {
+            let Some(&next) = self.nodes[at].below.get(part) else {
+                break;
+            };
+            at = next;
+            found.extend(self.nodes[at].mark.as_ref());
+        }
+        found.into_iter().rev()
+    }
+
+    /// The nearest mark that fits, at `path` or above it, and the way down
+    /// from there.
+    pub fn nearest(&self, path: &Path, fits: impl Fn(&M) -> bool) -> Option<(PathBuf, &M)> {
+        let mut found = None;
+        let mut at = 0;
+        let mut parts = path.components();
+        loop {
+            if let Some(mark) = self.nodes[at].mark.as_ref().filter(|mark| fits(mark)) {
+                found = Some((parts.as_path().to_owned(), mark));
+            }
+            let next = parts.next();
+            let Some(&next) = next.and_then(|part| self.nodes[at].below.get(part.as_os_str()))
+            else {
+                return found;
+            };
+            at = next;
+        }
+    }
+
     /// Every marked name, with its mark.
     pub fn into_marks(mut self) -> Vec<(PathBuf, M)> {
         let mut found = Vec::new();
@@ -282,6 +316,9 @@ pub struct End<'r> {
     /// The last effect that named this thing, and which of its names it is.
     pub last: Side,
     pub left: Left<'r>,
+    /// Whether something from before the command had this name. The undo puts
+    /// it back there. None as long as no effect says it.
+    pub older: Option<bool>,
 }
 
 impl Mark for End<'_> {
@@ -295,8 +332,13 @@ impl Mark for End<'_> {
                 moved.last
             },
             left: moved.left,
+            older: either(there.older, moved.older),
         }
     }
+}
+
+fn either(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    a.zip(b).map(|(a, b)| a || b).or(a).or(b)
 }
 
 /// The names that `effects`, a command's successful ones in order, have when
@@ -312,6 +354,8 @@ pub fn ends<'r>(effects: impl IntoIterator<Item = &'r Effect>) -> Vec<(PathBuf, 
         let mut set = |path: &Path, last: Side, left: Option<Left<'r>>| {
             let end = tree.at(path);
             end.last = last;
+            // The first effect on a name says what was there.
+            end.older.get_or_insert(left != Some(Left::Made));
             if let Some(left) = left {
                 end.left = left;
             }
@@ -328,10 +372,14 @@ pub fn ends<'r>(effects: impl IntoIterator<Item = &'r Effect>) -> Vec<(PathBuf, 
                 };
                 let exchange = e.op == "exchange";
                 let (this, other) = (made(&mut tree, &path), made(&mut tree, &path2));
+                let from = *tree.at(&path).older.get_or_insert(true);
+                // A rename that replaces something has a deletion before it.
+                let to = *tree.at(&path2).older.get_or_insert(exchange);
                 tree.moved(&path, &path2, exchange);
                 *tree.at(&path2) = End {
                     last: second,
                     left: as_moved(this, before),
+                    older: Some(to),
                 };
                 *tree.at(&path) = End {
                     last: first,
@@ -340,6 +388,7 @@ pub fn ends<'r>(effects: impl IntoIterator<Item = &'r Effect>) -> Vec<(PathBuf, 
                     } else {
                         Left::Empty(before)
                     },
+                    older: Some(from),
                 };
             }
             // Its content changed, or Saqta could not say what happened.
@@ -455,6 +504,8 @@ mod tests {
         for e in effects {
             let path = journal::path(&e.path).unwrap();
             let before = e.note.before.as_ref();
+            let known = names.get(&path).and_then(|end| end.older);
+            let older = known.or(Some(e.op != "create"));
             let left = match e.op.as_str() {
                 "create" => Left::Made,
                 "delete" | "rmdir" => Left::Empty(before),
@@ -463,13 +514,23 @@ mod tests {
                     let exchange = e.op == "exchange";
                     let a = names.get(&path).map(|end| end.left);
                     let b = names.get(&path2).map(|end| end.left);
+                    let known = names.get(&path2).and_then(|end| end.older);
+                    let older = known.or(Some(exchange));
                     names = plain_moved(names, &path, &path2, exchange, |there, moved| {
                         match (there, moved) {
                             (Some(there), None) => End {
                                 last: there.last,
                                 left: Left::Unknown,
+                                older: there.older,
                             },
-                            (_, Some(moved)) => moved,
+                            (Some(there), Some(moved)) => End {
+                                older: match (there.older, moved.older) {
+                                    (Some(a), Some(b)) => Some(a || b),
+                                    (a, b) => a.or(b),
+                                },
+                                ..moved
+                            },
+                            (None, Some(moved)) => moved,
                             (None, None) => unreachable!(),
                         }
                     });
@@ -482,6 +543,7 @@ mod tests {
                         End {
                             last: (e.seq, true),
                             left: came(a, before),
+                            older,
                         },
                     );
                     if exchange {
@@ -497,6 +559,7 @@ mod tests {
                 End {
                     last: (e.seq, false),
                     left,
+                    older,
                 },
             );
         }

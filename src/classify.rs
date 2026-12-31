@@ -136,6 +136,7 @@ impl Change<'_> {
 }
 
 pub struct Decision {
+    pub policy: Policy,
     pub groups: BTreeMap<Rule, BTreeSet<PathBuf>>,
     pub valuable: usize,
     /// Files like the `valuable` ones, but whose old version Saqta couldn't
@@ -164,6 +165,13 @@ impl Decision {
     }
     pub fn names(&self) -> BTreeSet<PathBuf> {
         self.groups.values().flatten().cloned().collect()
+    }
+
+    /// Whether the file that `e` took away or changed at `path` is one that
+    /// the rules could hold. Tools rebuild the others, and one file of a git
+    /// repository alone would change the repository.
+    pub fn could_hold(&self, e: &Effect, path: &Path) -> bool {
+        !rebuilt(e, path, &self.policy) && !git_database(path)
     }
 
     /// Take the database `base` out of the hold: no rule names a file of it
@@ -471,6 +479,7 @@ pub fn evaluate(
     }
     sets::drop_no_loss(&mut changes, &ends);
     let mut decision = Decision {
+        policy: policy.clone(),
         groups: BTreeMap::new(),
         valuable: 0,
         not_kept: 0,
@@ -744,6 +753,32 @@ fn git(root: &Path, folder: &Path, args: &[&str], input: &[u8]) -> Result<(i32, 
     git_with(root, folder, None, args, input)
 }
 
+/// Ask git about the repository in `git_dir`, wherever its work tree is.
+pub(crate) fn ask_repository(
+    git_dir: &Path,
+    folder: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Result<(i32, Vec<u8>)> {
+    let args: Vec<&str> = ["--git-dir=."].iter().chain(args).copied().collect();
+    let answer = git(git_dir, folder, &args, input);
+    if answer.is_err() {
+        for name in ["git-query", "git-result"] {
+            let _ = fs::remove_file(folder.join(name));
+        }
+    }
+    answer
+}
+
+/// How long git may take to answer.
+fn query_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SAQTA_TEST_SLOW_GIT").is_some_and(|s| s == "1") {
+        return Duration::ZERO;
+    }
+    Duration::from_secs(5)
+}
+
 /// Ask git, with another file as its index when `index` names one.
 fn git_with(
     root: &Path,
@@ -788,7 +823,7 @@ fn git_with(
         .stdout(Stdio::from(output))
         .stderr(Stdio::null())
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + query_limit();
     let code = loop {
         if let Some(status) = cmd.try_wait()? {
             break status.code().unwrap_or(125);

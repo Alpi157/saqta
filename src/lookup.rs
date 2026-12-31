@@ -2,7 +2,7 @@
 //! by the file itself. Each gives what the loop gave, in the same order.
 use crate::journal::{Effect, State};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -45,6 +45,10 @@ impl<T> Files<T> {
     pub fn add(&mut self, file: State, value: T) {
         let found = self.0.entry((file.dev, file.ino)).or_default();
         found.push((file, value));
+    }
+    /// The inode numbers alone, for a first look at a folder's entries.
+    pub fn numbers(&self) -> HashSet<u64> {
+        self.0.keys().map(|(_, ino)| *ino).collect()
     }
     /// The value of the first one added that is the same file as `state`.
     pub fn find(&self, state: &State) -> Option<&T> {

@@ -1,5 +1,5 @@
-//! Random sessions of agent commands, a person's work in between, and undos
-//! (decision 0074). A plain undo never takes away what is newer than its
+//! Random sessions of agent commands, a person's work in between, releases of
+//! holds, and undos (decision 0074). A plain undo never takes away what is newer than its
 //! command, and with nobody else at work it never refuses.
 mod common;
 use common::*;
@@ -52,6 +52,9 @@ enum Step {
     /// One command.
     Agent(Vec<Op>),
     Person(Op),
+    /// The person lets the result of a held command stand after all: which of
+    /// the open holds. It is a command that can be undone too.
+    Release(u8),
     /// An undo between the commands.
     Undo(Undo),
 }
@@ -73,6 +76,7 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => proptest::collection::vec(op(0..14), 1..=4).prop_map(Step::Agent),
         4 => op(0..7).prop_map(Step::Person),
+        3 => any::<u8>().prop_map(Step::Release),
         1 => undo_step().prop_map(Step::Undo),
     ]
 }
@@ -142,6 +146,8 @@ struct Ran {
     before: Tree,
     after: Tree,
     undone: bool,
+    /// It has a hold that nobody closed.
+    held: bool,
 }
 
 struct Session {
@@ -170,6 +176,13 @@ impl Session {
             destroyed: BTreeSet::new(),
             log: Vec::new(),
         };
+        let config = Path::new(&session.s.env[OsStr::new("HOME")]).join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "release_without_terminal = true\n",
+        )
+        .unwrap();
         let mut git = session.s.command("git");
         git.args(["--no-optional-locks", "init", "-q", "."])
             .current_dir(&session.p);
@@ -343,6 +356,50 @@ impl Session {
             before,
             after,
             undone: false,
+            held: code == Some(77),
+        });
+    }
+
+    /// `alone`: only agent commands and releases.
+    fn release(&mut self, pick: u8, alone: bool) {
+        let held: Vec<usize> = (0..self.commands.len())
+            .filter(|&at| self.commands[at].held && !self.commands[at].undone)
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        let at = held[pick as usize % held.len()];
+        let id = self.commands[at].id;
+        let before = tree(&self.p);
+        let mut c = self.s.saqta(&["release", &id.to_string()]);
+        c.current_dir(&self.p);
+        let o = run(c);
+        let after = tree(&self.p);
+        if !o.status.success() {
+            self.log.push(format!("release {id}: refused"));
+            assert!(
+                !alone || at + 1 < self.commands.len(),
+                "refused with nobody else at work: {}",
+                self.said(&o)
+            );
+            assert!(
+                before == after,
+                "a refusal changed something: {}",
+                self.said(&o)
+            );
+            return;
+        }
+        let released = last_id(&self.s);
+        self.log
+            .push(format!("release {id}, as command {released}: done"));
+        self.commands[at].held = false;
+        self.commands.push(Ran {
+            id: released,
+            script: format!("saqta release {id}"),
+            before,
+            after,
+            undone: false,
+            held: false,
         });
     }
 
@@ -527,9 +584,9 @@ enum Reached {
     Refused,
 }
 
-fn check(steps: &[Step], undos: &[Undo], alone: bool) -> [usize; 5] {
+fn check(steps: &[Step], undos: &[Undo], alone: bool) -> [usize; 6] {
     let mut session = Session::new();
-    let mut reached = [0; 5];
+    let mut reached = [0; 6];
     let mut undo = |session: &mut Session, mut how: Undo| {
         if session.commands.iter().all(|command| command.undone) {
             return;
@@ -548,6 +605,7 @@ fn check(steps: &[Step], undos: &[Undo], alone: bool) -> [usize; 5] {
             Step::Agent(ops) => session.agent(ops),
             Step::Person(op) if !alone => session.person(*op),
             Step::Person(_) => {}
+            Step::Release(pick) => session.release(*pick, alone),
             Step::Undo(how) => undo(&mut session, *how),
         }
     }
@@ -555,16 +613,17 @@ fn check(steps: &[Step], undos: &[Undo], alone: bool) -> [usize; 5] {
     for how in undos.iter().cycle().take(undos.len().max(every)) {
         undo(&mut session, *how);
     }
-    reached[0] = session.commands.len();
-    reached[4] = session
-        .log
-        .iter()
-        .filter(|line| line.contains("exit Some(77)"))
-        .count();
+    let lines = |with: &str| {
+        let lines = session.log.iter();
+        lines.filter(|line| line.contains(with)).count()
+    };
+    reached[4] = lines("exit Some(77)");
+    reached[5] = lines(", as command ");
+    reached[0] = session.commands.len() - reached[5];
     reached
 }
 
-static REACHED: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+static REACHED: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 proptest! {
     #![proptest_config(config())]
@@ -575,14 +634,14 @@ proptest! {
         alone in prop::bool::weighted(0.3),
     ) {
         let reached = check(&steps, &undos, alone);
-        let mut total = [0; 6];
+        let mut total = [0; 7];
         for (at, count) in std::iter::once(1).chain(reached).enumerate() {
             total[at] = REACHED[at].fetch_add(count, Relaxed) + count;
         }
         if total[0].is_multiple_of(50) || total[0] == config().cases as usize {
             eprintln!(
-                "newer work: {} sessions, {} agent commands, {} held; {} plain undos, {} with --force, {} refused",
-                total[0], total[1], total[5], total[2], total[3], total[4]
+                "newer work: {} sessions, {} agent commands, {} held, {} released; {} plain undos, {} with --force, {} refused",
+                total[0], total[1], total[5], total[6], total[2], total[3], total[4]
             );
         }
     }
@@ -639,6 +698,27 @@ fn a_hold_takes_a_new_folder_away() {
             agent(&[(5, 136, 0, 0)]),
             agent(&[(10, 0, 56, 0), (8, 6, 65, 0), last]),
         ];
+        check(&steps, &[newest(false)], true);
+    }
+}
+
+/// Seeds 11 and 12 of the sessions with releases: the undo of a release made
+/// folders again that an earlier command had moved.
+#[test]
+fn a_release_makes_a_moved_folder_again() {
+    for steps in [
+        vec![
+            agent(&[(8, 45, 86, 4)]),
+            agent(&[(5, 0, 0, 0), (0, 0, 0, 0)]),
+            Step::Release(0),
+        ],
+        vec![
+            agent(&[(4, 76, 0, 0)]),
+            agent(&[(8, 136, 148, 0)]),
+            agent(&[(7, 38, 105, 94), (8, 235, 20, 1)]),
+            Step::Release(0),
+        ],
+    ] {
         check(&steps, &[newest(false)], true);
     }
 }

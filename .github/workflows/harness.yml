@@ -32,6 +32,10 @@ jobs:
       SAQTA_HARNESS_RULES_CASES: '2000'
       # tests/newer_sessions.rs (decision 0074): about 0.2 s a case locally.
       SAQTA_NEWER_CASES: '2000'
+      # tests/git_sessions.rs (decision 0075): about 0.4 s a case locally.
+      SAQTA_GIT_CASES: '1000'
+      # tests/held_commands.rs (decision 0048): about 0.3 s a case locally.
+      SAQTA_HELD_CASES: '2000'
       PROPTEST_MAX_SHRINK_ITERS: '20000'
     steps:
       - uses: actions/checkout@v4
@@ -78,6 +82,20 @@ jobs:
           replay="PROPTEST_RNG_SEED=${PROPTEST_RNG_SEED:-$(sed -n 's/^const DEFAULT_SEED: u64 = \([0-9]*\);$/\1/p' tests/newer_sessions.rs)} SAQTA_NEWER_CASES=$SAQTA_NEWER_CASES PROPTEST_MAX_SHRINK_ITERS=$PROPTEST_MAX_SHRINK_ITERS cargo test --locked --test newer_sessions"
           printf '### Newer work\n\nReplay: `%s`\n' "$replay" >> "$GITHUB_STEP_SUMMARY"
           { echo "replay: $replay"; cargo test --locked --test newer_sessions -- --nocapture; } 2>&1 | tee target/newer-nightly.log
+      - name: Run the git sessions
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          replay="PROPTEST_RNG_SEED=${PROPTEST_RNG_SEED:-$(sed -n 's/^const DEFAULT_SEED: u64 = \([0-9]*\);$/\1/p' tests/git_sessions.rs)} SAQTA_GIT_CASES=$SAQTA_GIT_CASES PROPTEST_MAX_SHRINK_ITERS=$PROPTEST_MAX_SHRINK_ITERS cargo test --locked --test git_sessions"
+          printf '### Git sessions\n\nReplay: `%s`\n' "$replay" >> "$GITHUB_STEP_SUMMARY"
+          { echo "replay: $replay"; cargo test --locked --test git_sessions -- --nocapture; } 2>&1 | tee target/git-nightly.log
+      - name: Run the held commands
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          replay="PROPTEST_RNG_SEED=${PROPTEST_RNG_SEED:-$(sed -n 's/^const DEFAULT_SEED: u64 = \([0-9]*\);$/\1/p' tests/held_commands.rs)} SAQTA_HELD_CASES=$SAQTA_HELD_CASES PROPTEST_MAX_SHRINK_ITERS=$PROPTEST_MAX_SHRINK_ITERS cargo test --locked --test held_commands"
+          printf '### Held commands\n\nReplay: `%s`\n' "$replay" >> "$GITHUB_STEP_SUMMARY"
+          { echo "replay: $replay"; cargo test --locked --test held_commands -- --nocapture; } 2>&1 | tee target/held-nightly.log
       - name: Keep failing seeds, syscall results and fixtures
         if: failure()
         uses: actions/upload-artifact@v4
@@ -92,4 +110,10 @@ jobs:
             tests/newer_sessions.proptest-regressions
             target/newer-nightly.log
             target/saqta-tests/newer-sessions*/
+            tests/git_sessions.proptest-regressions
+            target/git-nightly.log
+            target/saqta-tests/git-sessions*/
+            tests/held_commands.proptest-regressions
+            target/held-nightly.log
+            target/saqta-tests/held-commands*/
             target/saqta-tests/harness-*/

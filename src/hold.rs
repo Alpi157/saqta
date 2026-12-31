@@ -1,6 +1,8 @@
 //! Durable hold and release plans. Filesystem changes go through the M5 undo engine.
+mod copies;
 mod folders;
 mod leave;
+mod links;
 mod taken;
 mod undid;
 use crate::{
@@ -17,7 +19,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{CString, OsString},
     fs::{self, OpenOptions},
     io::{self, IsTerminal},
@@ -439,12 +441,19 @@ fn guarded_posts(root: i32, names: impl IntoIterator<Item = String>) -> Result<P
     Ok(posts)
 }
 
-pub fn seal_posts(root: i32, effects: &[Effect], output: &Path) -> Result<()> {
+/// What a restore left at the names of its `effects` and at the `others`.
+pub fn seal_posts(
+    root: i32,
+    effects: &[Effect],
+    others: &BTreeSet<String>,
+    output: &Path,
+) -> Result<()> {
     if !output.exists() {
         let names = effects
             .iter()
             .flat_map(|e| [&e.path, &e.path2])
             .filter(|p| !p.is_empty())
+            .chain(others)
             .cloned();
         let posts = guarded_posts(root, names)?;
         journal::synced_json_write(output, &posts)?;
@@ -452,13 +461,14 @@ pub fn seal_posts(root: i32, effects: &[Effect], output: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The effects that put copies of `base` back, and the folders in them.
 fn snapshot_plan(
     root: i32,
     target: &Path,
     base: &BTreeSet<String>,
     posts: &Posts,
     in_place: &BTreeSet<String>,
-) -> Result<Vec<Effect>> {
+) -> Result<(Vec<Effect>, Vec<restore::Copied>)> {
     let dir = open_dir(target)?;
     let mut ordered = base
         .iter()
@@ -467,6 +477,7 @@ fn snapshot_plan(
     ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut parents = BTreeSet::new();
     let mut result = Vec::new();
+    let mut copied = Vec::new();
     for (path, name) in ordered {
         if path.ancestors().skip(1).any(|p| parents.contains(p)) {
             continue;
@@ -506,7 +517,12 @@ fn snapshot_plan(
         };
         if present {
             e.quarantine = format!("version-{}", result.len() + 1);
-            restore::snapshot_entry(root, &path, dir.as_raw_fd(), &e.quarantine)?;
+            copied.extend(restore::snapshot_entry(
+                root,
+                &path,
+                dir.as_raw_fd(),
+                &e.quarantine,
+            )?);
             e.note.before = if in_place.contains(name) {
                 expected.clone()
             } else {
@@ -523,16 +539,37 @@ fn snapshot_plan(
     for (i, e) in result.iter_mut().enumerate() {
         e.seq = i as u64 + 1;
     }
-    Ok(result)
+    Ok((result, copied))
 }
 
-/// The effects a hold reverses, and those among them it holds only because
-/// they changed a held file through another name.
+/// The effects a hold reverses.
+#[derive(Default)]
+struct Selected {
+    effects: BTreeSet<u64>,
+    /// Those held only because they changed a held file through another name.
+    by_file: BTreeSet<u64>,
+    /// Those of a file that goes back because the hold takes a copy away.
+    copied: BTreeSet<u64>,
+}
+
+/// What a hold reverses.
+///
+/// A folder that the command made goes away when its creation is reversed.
+/// Then everything that the command did below it is reversed too: something
+/// from before can have moved into it. Only the folders in `stay` don't go
+/// (decision 0069). A name that the command had linked to a file from before
+/// goes away the same way. Then the file gets its other names back, so it
+/// never loses its last one (decision 0048). A file whose content was in a
+/// copy that goes away goes back too, like a held one.
 fn select(
+    j: &Journal,
     record: &Record,
     decision: &Decision,
     after: u64,
-) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
+    left: &Posts,
+    stay: &BTreeSet<PathBuf>,
+) -> Result<Selected> {
+    let older_hold = as_an_older_hold();
     let all = decision.rule() == Some(Rule::R1);
     let mut paths = decision.names();
     // Every file of a held database goes back, or none (decision 0065).
@@ -559,12 +596,39 @@ fn select(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let files = held_files(&effects, &paths);
-    let same_file = |e: &Effect| {
+    let mut files = held_files(&effects, &paths);
+    let same_file = |e: &Effect, files: &Files<()>| {
         [e.note.before.as_ref(), e.note.before2.as_ref()]
             .into_iter()
             .flatten()
             .any(|state| files.find(state).is_some())
+    };
+    let followed = if older_hold {
+        links::Followed::default()
+    } else {
+        links::follow(record, left)?
+    };
+    let root = root()?;
+    let mut originals = copies::Originals::new(
+        root.as_raw_fd(),
+        &j.quarantine,
+        &effects.iter().map(|(e, ..)| *e).collect::<Vec<_>>(),
+        decision,
+        left,
+        followed.made,
+        &followed.older,
+    )?;
+    // The files whose copies go away.
+    let mut copied: Files<()> = Files::default();
+    // The files that lose one of these links.
+    let mut unlinked: Files<()> = Files::default();
+    // Whether the effect took a name away from one of them.
+    let took_a_name = |e: &Effect, unlinked: &Files<()>| {
+        matches!(e.op.as_str(), "delete" | "rename" | "exchange")
+            && [&e.note.before, &e.note.before2]
+                .into_iter()
+                .flatten()
+                .any(|state| unlinked.find(state).is_some())
     };
     loop {
         let previous = selected.len();
@@ -576,9 +640,10 @@ fn select(
             // swap a file with the directory that held a selected path.
             let first_directory = e.note.before.as_ref().is_some_and(State::directory);
             let second_directory = e.note.before2.as_ref().is_some_and(State::directory);
+            let below = |p: &Path| p.ancestors().skip(1).any(|p| subtrees.contains(p));
             let overlaps = |p: &Path, directory: bool| {
                 paths.contains(p)
-                    || p.ancestors().skip(1).any(|p| subtrees.contains(p))
+                    || below(p)
                     || (directory
                         && paths
                             .range(p.to_owned()..)
@@ -590,11 +655,23 @@ fn select(
                 || second
                     .as_ref()
                     .is_some_and(|p| overlaps(p, second_directory));
-            if named || same_file(e) {
+            if named || same_file(e, &files) || took_a_name(e, &unlinked) {
                 if !named {
                     by_file.insert(e.seq);
                 }
                 selected.insert(e.seq);
+                if let Some(file) = followed.links.get(&e.seq) {
+                    unlinked.add(file.clone(), ());
+                }
+                for file in originals.of(e) {
+                    if files.find(file).is_none() {
+                        files.add(file.clone(), ());
+                        copied.add(file.clone(), ());
+                    }
+                }
+                if e.op == "create" && !older_hold && !stay.contains(first) {
+                    subtrees.insert(first.clone());
+                }
                 paths.insert(first.clone());
                 paths.extend(second.iter().cloned());
                 if (first_directory || second_directory)
@@ -609,7 +686,22 @@ fn select(
             break;
         }
     }
-    Ok((selected, by_file))
+    let of_a_copy = |(e, ..): &&(&Effect, PathBuf, Option<PathBuf>)| same_file(e, &copied);
+    Ok(Selected {
+        copied: effects
+            .iter()
+            .filter(of_a_copy)
+            .map(|(e, ..)| e.seq)
+            .collect(),
+        effects: selected,
+        by_file,
+    })
+}
+
+/// For tests of old records: make the hold as a Saqta did that left what is
+/// below a new folder out of it.
+fn as_an_older_hold() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SAQTA_TEST_OLDER_HOLD").is_some()
 }
 
 /// The files the held paths named before the command: the first state the
@@ -642,6 +734,15 @@ fn held_files(
         }
     }
     files
+}
+
+impl Hold {
+    /// The names in `also` that no reversed effect names: there the file
+    /// only changes with its other names.
+    fn others(&self, record: &Record) -> BTreeSet<String> {
+        let named = names(record, &self.effects);
+        self.also.difference(&named).cloned().collect()
+    }
 }
 
 fn names(record: &Record, effects: &BTreeSet<u64>) -> BTreeSet<String> {
@@ -744,6 +845,9 @@ pub fn start(
     // The files are back. A record that can't be read again only costs the
     // message this one sentence.
     prepared.beyond.undid = undid(&j.home, &record).unwrap_or_default();
+    if let Ok(also) = also_restored(&j.home, j.meta.id) {
+        prepared.beyond.also = also;
+    }
     Ok(Outcome::Held(prepared.beyond))
 }
 
@@ -859,12 +963,18 @@ fn narrow(
         return Ok(false);
     }
     let gone: BTreeSet<String> = left.names.keys().map(|p| journal::display(p)).collect();
+    let others = plan.others(record);
     plan.effects.retain(|seq| !left.effects.contains(seq));
     plan.names.retain(|name| !gone.contains(name));
     if plan.effects.is_empty() || plan.names.is_empty() {
         return Ok(false);
     }
-    let named = names(record, &plan.effects);
+    let mut named = names(record, &plan.effects);
+    let files = links::written(record, &plan.effects);
+    named.extend(others.into_iter().filter(|name| {
+        let state = plan.posts.get(name).and_then(Option::as_ref);
+        state.is_some_and(|state| files.find(state).is_some())
+    }));
     plan.posts.retain(|name, _| named.contains(name));
     plan.agent.retain(|agent| named.contains(&agent.path));
     plan.also.retain(|name| named.contains(name));
@@ -872,6 +982,7 @@ fn narrow(
         .retain(|name| plan.posts.contains_key(name));
     journal::synced_json_write(&file, &plan)?;
     prepared.beyond.also.retain(|name| named.contains(name));
+    prepared.beyond.copied.retain(|name| named.contains(name));
     prepared.beyond.rest.retain(|name| named.contains(name));
     prepared.roots.extend(left.roots);
     for (name, why) in left.names {
@@ -1072,15 +1183,20 @@ fn prepare(
     let Some(rule) = decision.rule() else {
         return Ok(Prepared::default());
     };
-    let (selected, by_file) = select(record, decision, after)?;
+    let observed = journal::post_states(&j.folder)?;
+    let root = root()?;
+    let stay = folders::staying(root.as_raw_fd(), record, &observed)?;
+    let Selected {
+        effects: selected,
+        by_file,
+        copied,
+    } = select(j, record, decision, after, &observed.known, &stay)?;
     // the index. The undo engine keeps the locks in the recovery directory.
     let interrupted_locks = names(record, &decision.interrupted_locks);
     let all: BTreeSet<u64> = selected
         .union(&decision.interrupted_locks)
         .copied()
         .collect();
-    let root = root()?;
-    let observed = journal::post_states(&j.folder)?;
     // What can't go back safely stays, with what belongs to it. Leaving a
     // path out changes which names the plan looks at, so look until nothing
     // new turns up.
@@ -1088,7 +1204,7 @@ fn prepare(
     let removed = folders::removed(record, &all)?;
     let mut standing = BTreeMap::new();
     let mut effects = all.clone();
-    let (posts, left) = loop {
+    let (mut posts, left) = loop {
         // A folder that stands needs nothing but its permissions. Its own
         // effects are no part of the hold (decision 0069).
         standing.extend(folders::standing(root.as_raw_fd(), &removed, &observed)?);
@@ -1115,7 +1231,7 @@ fn prepare(
         }
     };
     let held: BTreeSet<u64> = selected.intersection(&effects).copied().collect();
-    let agent_names = names(record, &held);
+    let mut agent_names = names(record, &held);
     let ruled: BTreeSet<String> = decision
         .names()
         .iter()
@@ -1130,10 +1246,25 @@ fn prepare(
         }
         .into());
     }
-    let also: BTreeSet<String> = names(record, &by_file.intersection(&held).copied().collect())
-        .difference(&ruled)
-        .cloned()
-        .collect();
+    let others: Posts = if as_an_older_hold() {
+        Posts::new()
+    } else {
+        let left = &observed.known;
+        links::other_names(
+            root.as_raw_fd(),
+            j,
+            &decision.policy.project,
+            record,
+            &held,
+            &agent_names,
+            left,
+        )?
+    };
+    agent_names.extend(others.keys().cloned());
+    let mut also = names(record, &by_file.intersection(&held).copied().collect());
+    also.extend(others.keys().cloned());
+    let also: BTreeSet<String> = also.difference(&ruled).cloned().collect();
+    let copied = names(record, &copied.intersection(&held).copied().collect());
     let members = decision
         .sets
         .iter()
@@ -1166,7 +1297,9 @@ fn prepare(
         }
     }
     in_place.retain(|name| !replaced.contains(name));
-    let agent = snapshot_plan(
+    in_place.extend(others.keys().cloned());
+    posts.extend(others);
+    let (agent, _) = snapshot_plan(
         root.as_raw_fd(),
         &agent_dir,
         &agent_names,
@@ -1202,6 +1335,7 @@ fn prepare(
     )?;
     Ok(Prepared {
         beyond: Beyond {
+            copied: also.intersection(&copied).cloned().collect(),
             also,
             rest,
             undid: BTreeSet::new(),
@@ -1230,6 +1364,7 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
     };
     had.add(plan.posts.values().flatten());
     record.effects.retain(|e| plan.effects.contains(&e.seq));
+    let others = plan.others(&record);
     let folders = plan.permissions();
     let (result, began) = restore::apply_tracked(
         record,
@@ -1245,21 +1380,33 @@ fn resume_tracked(home: &Path, mut record: Record, force: bool) -> (Result<()>, 
             verbose: false,
             resume: true,
             automatic: true,
-            seal: Some(&dir.join("restored-posts")),
+            seal: Some((&dir.join("restored-posts"), &plan.also)),
             folders: folders.clone(),
             ended: restore::newer::Ended::default(),
             had,
         },
     );
     let result = result.and_then(|_| {
-        // For `saqta show`: permissions that Saqta may not change.
+        // For `saqta show`: permissions that Saqta may not change, and only
+        // names that changed. A name keeps its content when its file went
+        // back as a copy, from a store on another file system.
         let refused = restore::folders::close(&folders)?;
-        if !refused.is_empty() {
+        let restored: Posts = read(&dir.join("restored-posts"))?;
+        let kept =
+            |name: &String| others.contains(name) && plan.posts.get(name) == restored.get(name);
+        let same: Vec<String> = plan
+            .also
+            .iter()
+            .filter(|name| kept(name))
+            .cloned()
+            .collect();
+        if !refused.is_empty() || !same.is_empty() {
             for (name, mode) in refused {
                 if let Some(folder) = plan.folders.get_mut(&name) {
                     folder.refused = Some(mode);
                 }
             }
+            plan.also.retain(|name| !same.contains(name));
             journal::synced_json_write(&dir.join("plan"), &plan)?;
         }
         plan.note_standing(home, id, &again);
@@ -1417,13 +1564,23 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
             .filter(|e| e.op == "modify")
             .map(|e| e.path.clone())
             .collect();
-        for mut e in snapshot_plan(
+        let (effects, copied) = snapshot_plan(
             root.as_raw_fd(),
             &j.quarantine,
             &names,
             &restored,
             &in_place,
-        )? {
+        )?;
+        // Without the note a later plain undo refuses, and nothing is lost.
+        let tops: Vec<_> = effects
+            .iter()
+            .filter(|e| !e.quarantine.is_empty())
+            .map(|e| j.quarantine.join(&e.quarantine))
+            .collect();
+        if let Err(e) = restore::copies::note(home, id, &tops, &copied) {
+            journal::warn_at(&j.folder, &format!("folder record: {e:#}"));
+        }
+        for mut e in effects {
             e.note.ordinary = ordinary.contains(&e.path);
             j.append(e)?;
         }
@@ -1451,7 +1608,7 @@ fn release_open(home: &Path, id: u64, folders: restore::folders::Folders) -> Res
             verbose: false,
             resume: true,
             automatic: true,
-            seal: Some(&release.join("released-posts")),
+            seal: Some((&release.join("released-posts"), &BTreeSet::new())),
             folders,
             ended: restore::newer::Ended::default(),
             had,

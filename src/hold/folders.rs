@@ -99,6 +99,24 @@ pub(super) fn standing(
     Ok(standing)
 }
 
+/// The folders that the command removed and made again and that a hold doesn't
+/// take away, whatever it takes back: they stand, or the command itself
+/// removed them last.
+pub(super) fn staying(
+    root: i32,
+    record: &Record,
+    observed: &PostStates,
+) -> Result<BTreeSet<PathBuf>> {
+    let every = record.effects.iter().map(|e| e.seq).collect();
+    let again = removed(record, &every)?;
+    let standing = standing(root, &again, observed)?;
+    let gone = |path: &Path| observed.known.get(&journal::display(path)) == Some(&None);
+    Ok(again
+        .into_keys()
+        .filter(|path| standing.contains_key(path) || gone(path))
+        .collect())
+}
+
 /// Whether one of `names` lies below `folder`.
 pub(super) fn holds_one(folder: &Path, names: &BTreeSet<PathBuf>) -> bool {
     names

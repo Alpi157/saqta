@@ -2,25 +2,27 @@
 
 ## Context
 
-Plain undo took newer work away. It trusted folders another undo had looked at. It never compared what a command had renamed with a folder. After a kill it took everything until Saqta's next look.
+Plain undo took newer work away: it trusted folders another undo had looked at, never compared what had moved with a folder, and took too much after a kill.
 
 ## Decision
 
-- When a command ends, Saqta follows each touched thing and each emptied name through the command's renames (`src/finals.rs`). `post.log` gets the state at the last name too.
-- `undo-folders.log` in the store says which new folder stands for which old one, by identity: an undo or a hold made it again, or a hold left it standing (0069). gc drops unneeded lines.
-- What an undo saw of a folder (0015) counts only for the recorded folder or one that stands for it.
-- A folder the command made, no longer exactly as left, may hold only the command's names, at any depth.
-- Without a recorded state, a change over 20 ms after the end is newer. A command that never ended ends with its last effect.
-- Undo refuses first and names each path. `--force` works as before. At a last name, git setting an object file's time is nothing newer.
-- Other commands' failed calls, and what their holds took back, count for nothing.
-- What a command made in a folder that its hold took away is gone: undo skips it. If things moved across that folder's border, undo makes it again meanwhile.
+- At the end of a command, Saqta follows each touched thing and emptied name through its renames (`src/finals.rs`) and records the state there.
+- What an undo saw of a folder (0015) counts only for the recorded folder or one that stands for it (`undo-folders.log`, 0069).
+- A folder that a release copied stands for the one that was read, unless it holds something newer.
+- A changed folder that the command made may hold only the command's names, at any depth.
+- All below a folder that a release put in place is compared.
+- Without a recorded state, a change over 20 ms after the end is newer. A killed command ends with its last effect.
+- Something the command made at a free name, and that is gone, is no conflict, also inside a folder it made. If the name or the thing is older, it is. In a release it is too.
+- A missing folder that undo needs and won't bring back counts.
+- Undo refuses first and names each path. Git: 0075.
+- Other commands' failed calls and held changes don't count.
+- Undo skips what a command made in a folder that its hold took away.
 
 ## Alternatives considered
 
 - Follow folders by name: later renames break it.
-- List every folder a command touched: files added to a renamed folder stay anyway.
-- Read the log again at the end: slow.
+- List every touched folder: files added to a renamed one stay anyway.
 
 ## Consequences
 
-A folder that an older Saqta made again has no line, so plain undo of its maker refuses. So does undo of a killed command that went on writing.
+Plain undo refuses for a folder that an older Saqta made again or copied, for a killed command that went on writing, and for a new entry missing from an older folder that the command moved. Known limit: after a hold or release, an older file that a person put into a folder that the command only moved isn't seen. It moves back with it.

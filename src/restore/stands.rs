@@ -38,7 +38,7 @@ impl Folder {
             && agree(self.birth, other.birth)
             && agree(self.generation, other.generation)
     }
-    fn number(&self) -> (u64, u64) {
+    pub(super) fn number(&self) -> (u64, u64) {
         (self.dev, self.ino)
     }
 }
@@ -71,21 +71,31 @@ impl Stands {
     pub(super) fn has(&self, folder: &State) -> bool {
         self.olds(Folder::of(folder)).next().is_some()
     }
-    /// Whether `now` is the folder `left`, or stands for it, also through
-    /// several steps.
-    pub(super) fn leads(&self, now: &State, left: &State) -> bool {
-        let left = Folder::of(left);
+    /// `now` and every folder that it stands for, also through several steps.
+    pub(super) fn all(&self, now: &State) -> impl Iterator<Item = Folder> {
         let mut open = vec![Folder::of(now)];
         let mut seen = HashSet::new();
-        while let Some(folder) = open.pop() {
-            if folder.is(&left) {
-                return true;
+        std::iter::from_fn(move || {
+            while let Some(folder) = open.pop() {
+                if seen.insert(folder) {
+                    open.extend(self.olds(folder));
+                    return Some(folder);
+                }
             }
-            if seen.insert(folder) {
-                open.extend(self.olds(folder));
-            }
-        }
-        false
+            None
+        })
+    }
+    /// Whether `now` is the folder `left`, or stands for it.
+    pub(super) fn leads(&self, now: &State, left: &State) -> bool {
+        let left = Folder::of(left);
+        self.all(now).any(|folder| folder.is(&left))
+    }
+    /// When the first of these folders was made, in nanoseconds.
+    pub(super) fn first_made(&self, now: &State) -> Option<i128> {
+        let made = self.all(now).map(|folder| folder.birth);
+        let made: Option<Vec<_>> = made.collect();
+        let ns = |(sec, ns): (i64, u32)| i128::from(sec) * 1_000_000_000 + i128::from(ns);
+        made?.into_iter().map(ns).min()
     }
 }
 

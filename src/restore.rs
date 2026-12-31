@@ -1,12 +1,17 @@
 //! Undo checks conflicts, plans reverse effects and keeps alias lineage.
+mod below;
 mod checkpoints;
+mod control;
+pub(crate) mod copies;
 pub mod dependencies;
 mod disk;
 pub mod folders;
 pub(crate) mod kept;
 mod known;
 mod names;
+mod needs;
 pub mod newer;
+mod objects;
 #[cfg(test)]
 pub(crate) use names::tests as random;
 mod origins;
@@ -151,6 +156,10 @@ struct Recovery {
     /// count the effect.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     noted: bool,
+    /// Effects that the start of this undo left out, because of what was on
+    /// the disk then. An older Saqta doesn't know them and reverses them.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    left_out: BTreeSet<u64>,
 }
 struct Undo {
     home: PathBuf,
@@ -184,6 +193,13 @@ struct Undo {
     known: Option<Known>,
     alias_keys: BTreeSet<(u64, u64)>,
     output: Progress<io::Stdout>,
+    /// What it leaves as it is (decision 0075).
+    leave: objects::Leave,
+    /// The names at which the command had something that it made itself.
+    made: HashSet<PathBuf>,
+    /// The effects on what someone else removed already: not counted, also
+    /// when the undo made a folder again to go through it.
+    gone: BTreeSet<u64>,
     /// Size-only growth whose original bytes are gone: the file was replaced
     /// after the command. Only --force leaves these as they are.
     lost_prefixes: BTreeSet<u64>,
@@ -402,25 +418,29 @@ impl Undo {
                 }
                 making = true;
             }
-            let now = journal::now();
-            let name = journal::display(&a);
-            if let Some(bits) = self.folders.get(&name) {
-                mode = libc::S_IFDIR | folders::working(*bits);
-            }
-            self.recovery.pending.push(Action::Directory {
-                path: name,
-                before: State {
-                    mode,
-                    dev: 0,
-                    ino: 0,
-                    size: 0,
-                    mtime: i64::try_from(now / 1_000_000_000).unwrap_or(0),
-                    mtime_ns: i64::try_from(now % 1_000_000_000).unwrap_or(0),
-                    incarnation: sys::Incarnation::default(),
-                },
-            });
+            let path = journal::display(&a);
+            let before = self.new_folder(&path, mode);
+            mode = before.mode;
+            self.recovery
+                .pending
+                .push(Action::Directory { path, before });
         }
         Ok(())
+    }
+    /// The state for a folder that stands for no older one. It is in a
+    /// folder with this `mode`.
+    fn new_folder(&self, name: &str, mode: u32) -> State {
+        let now = journal::now();
+        let bits = self.folders.get(name);
+        State {
+            mode: bits.map_or(mode, |bits| libc::S_IFDIR | folders::working(*bits)),
+            dev: 0,
+            ino: 0,
+            size: 0,
+            mtime: i64::try_from(now / 1_000_000_000).unwrap_or(0),
+            mtime_ns: i64::try_from(now % 1_000_000_000).unwrap_or(0),
+            incarnation: sys::Incarnation::default(),
+        }
     }
     fn regular_file(&self, p: &Path) -> Option<Inode> {
         let state = self.state(p).ok().flatten()?;
@@ -626,26 +646,58 @@ impl Undo {
         }
         Ok(())
     }
+    /// Whether this undo leaves `e` out. In a resume, one that an older
+    /// Saqta began can have reversed a part of what this one leaves out.
+    fn leaves(&self, e: &Effect) -> bool {
+        self.leave.skips(e.seq)
+            && !(self.resuming && self.leave.returned(e, &|p| self.state(p).ok().flatten()))
+    }
+    /// Whether nothing has to be done for `e`.
+    fn passes(&self, e: &Effect) -> bool {
+        // An older Saqta planned this one, and it began.
+        let begun = self.recovery.effect == e.seq && !self.recovery.pending.is_empty();
+        !begun && self.leaves(e) && !self.recovery.conflicts.contains(objects::name_after(e))
+    }
     fn plan(&mut self, e: &Effect) -> io::Result<()> {
         if self.recovery.changed_preimages.contains(&e.seq) {
             return self.keep_changed_preimage(e);
         }
+        if self.leaves(e) {
+            // Something newer has the name of a file that the command made
+            // and that is not there any more.
+            return self
+                .save_current(&journal::path(objects::name_after(e))?)
+                .map(|_| ());
+        }
         let p = journal::path(&e.path)?;
+        // An object that is there again at its name stays, whoever put it
+        // there.
+        let there_again = self.leave.is_free((e.seq, false))
+            && self.state(&p)?.is_some_and(|now| !now.directory());
         // Decided now, after the later effects were reversed: a folder the
         // preflight expected back may have been moved aside by another undo.
         let parent_missing = |this: &Self, p: &Path| {
             p.parent()
                 .is_some_and(|parent| !matches!(this.state(parent), Ok(Some(s)) if s.directory()))
         };
+        // Something came through a folder that the command made and that
+        // someone removed since. It goes back through it: the undo makes the
+        // folder again, and takes it away when it gets to its `create`.
+        let may_make = |this: &Self, p: &Path| {
+            this.force || p.parent().is_some_and(|parent| this.made.contains(parent))
+        };
         if e.op != "create"
-            && (self.recovery.orphans.contains(&e.path) || (self.force && parent_missing(self, &p)))
+            && (self.recovery.orphans.contains(&e.path)
+                || (may_make(self, &p) || self.leave.is_free((e.seq, false)))
+                    && parent_missing(self, &p))
         {
             self.make_parents(&p)?;
         }
         // An exchange puts something back at both names.
         if e.op == "exchange" {
             let p2 = journal::path(&e.path2)?;
-            if self.recovery.orphans.contains(&e.path2) || (self.force && parent_missing(self, &p2))
+            if self.recovery.orphans.contains(&e.path2)
+                || (may_make(self, &p2) && parent_missing(self, &p2))
             {
                 self.make_parents(&p2)?;
             }
@@ -664,6 +716,7 @@ impl Undo {
                     }
                 }
             }
+            "delete" if there_again => self.recovery.noted = true,
             "delete" if !e.quarantine.is_empty() => {
                 if !self.absent.contains(&p) {
                     self.save_current(&p)?;
@@ -671,9 +724,8 @@ impl Undo {
                 let source = self.qpath.join(&e.quarantine);
                 self.push_move(&source, &p);
             }
-            "create" => {
-                self.save_current(&p)?;
-            }
+            // Someone else can have removed it already.
+            "create" => self.recovery.noted = self.save_current(&p)?.is_none(),
             "rmdir" => {
                 self.recovery.begin_unit(None);
                 if self.recovery.take_conflict(&e.path) {
@@ -705,10 +757,21 @@ impl Undo {
                     }
                 }
             }
+            "rename" if there_again || self.leave.drops(e.seq) => {
+                self.recovery.noted = true;
+                self.recovery.begin_unit(None);
+                self.recovery.take_conflict(&e.path2);
+                self.save_current(&journal::path(&e.path2)?)?;
+            }
             "rename" => {
                 let dest = journal::path(&e.path2)?;
                 let Some(now) = self.state(&dest)? else {
-                    // What the command moved is gone: nothing goes back.
+                    // What the command moved is gone: nothing goes back. Its
+                    // own file was not there before, so nothing is missing.
+                    if self.leave.moved_own((e.seq, false)) {
+                        self.recovery.noted = true;
+                        return Ok(());
+                    }
                     return self.note(format!(
                         "left {} as it is: {}, where command {} moved it, is gone",
                         e.path, e.path2, self.id
@@ -741,7 +804,11 @@ impl Undo {
                 self.keep_move_input(&dest)?;
                 self.save_current(&p)?;
                 self.recovery.begin_unit(None);
-                self.push_move(&dest, &p);
+                if self.leave.copies(e.seq) {
+                    self.push_copy(&dest, &p);
+                } else {
+                    self.push_move(&dest, &p);
+                }
             }
             "exchange" => {
                 let dest = journal::path(&e.path2)?;
@@ -749,25 +816,29 @@ impl Undo {
                 let second = self.state(&dest)?;
                 // A side that is gone can't go back: the other name, which
                 // should get it, ends up empty.
+                let id = self.id;
                 let gone = |empty: &str, gone: &str| {
                     format!(
-                        "left {empty} empty: {gone}, which command {} exchanged with it, is gone",
-                        self.id
+                        "left {empty} empty: {gone}, which command {id} exchanged with it, is gone"
                     )
                 };
                 let (first, second) = match (first, second) {
                     (Some(a), Some(b)) => (a, b),
                     (None, Some(_)) => {
-                        let note = gone(&e.path2, &e.path);
                         self.recovery.begin_unit(None);
                         self.push_move(&dest, &p);
-                        return self.note(note);
+                        if self.leave.moved_own((e.seq, true)) {
+                            return Ok(());
+                        }
+                        return self.note(gone(&e.path2, &e.path));
                     }
                     (Some(_), None) => {
-                        let note = gone(&e.path, &e.path2);
                         self.recovery.begin_unit(None);
                         self.push_move(&p, &dest);
-                        return self.note(note);
+                        if self.leave.moved_own((e.seq, false)) {
+                            return Ok(());
+                        }
+                        return self.note(gone(&e.path, &e.path2));
                     }
                     (None, None) => {
                         return self.note(format!(
@@ -791,12 +862,24 @@ impl Undo {
         }
         Ok(())
     }
+    /// The folder at `p`, as it is once its last permission bits are set.
+    fn closed_folder(&self, p: &Path) -> io::Result<Option<State>> {
+        let mut folder = self.state(p)?.filter(State::directory);
+        if let Some(st) = &mut folder
+            && let Some(bits) = self.folders.get(&journal::display(p))
+            && st.mode & 0o7777 == folders::working(*bits)
+        {
+            st.mode = libc::S_IFDIR | bits;
+        }
+        Ok(folder)
+    }
     fn save_directory_observations(
         &self,
         home: &Path,
         r: &journal::Record,
         restored: &BTreeMap<String, State>,
         observations: BTreeMap<String, Option<State>>,
+        seen: Vec<PathBuf>,
     ) -> io::Result<()> {
         let earlier: BTreeMap<PathBuf, Option<State>> = observations
             .into_iter()
@@ -840,18 +923,10 @@ impl Undo {
             };
             newer::add_folders(folder, &mut parents);
         }
+        parents.extend(seen);
         for p in parents {
-            if let Ok(Some(mut st)) = self.state(&p)
-                && st.directory()
-            {
-                let name = journal::display(&p);
-                // As it is once its last permission bits are set.
-                if let Some(bits) = self.folders.get(&name)
-                    && st.mode & 0o7777 == folders::working(*bits)
-                {
-                    st.mode = libc::S_IFDIR | bits;
-                }
-                observations.insert(name, Some(st));
+            if let Ok(Some(st)) = self.closed_folder(&p) {
+                observations.insert(journal::display(&p), Some(st));
             }
         }
         for (p, before) in self.recovery.alias_parents.iter() {
@@ -1023,7 +1098,20 @@ impl Undo {
     }
 }
 
-pub fn snapshot_entry(root: i32, path: &Path, target: i32, name: &str) -> io::Result<()> {
+/// A folder, and the one that it is a copy of.
+pub(crate) struct Copied {
+    pub(crate) new: State,
+    pub(crate) old: State,
+}
+
+/// Copy what is at `path` to `name` in the folder `target`. Returns the
+/// folders that it made.
+pub(crate) fn snapshot_entry(
+    root: i32,
+    path: &Path,
+    target: i32,
+    name: &str,
+) -> io::Result<Vec<Copied>> {
     let parent = path
         .parent()
         .and_then(|p| p.strip_prefix("/").ok())
@@ -1038,12 +1126,15 @@ pub fn snapshot_entry(root: i32, path: &Path, target: i32, name: &str) -> io::Re
         path.file_name()
             .ok_or_else(|| io::Error::other("missing snapshot name"))?,
     )?;
-    Undo::copy_tree(
+    let mut made = Vec::new();
+    Undo::copy_folders(
         source.as_raw_fd(),
         &source_name,
         target,
         &CString::new(name)?,
-    )
+        &mut made,
+    )?;
+    Ok(made)
 }
 
 /// `current_secure` for a hold's post-states: a symlink where a folder
@@ -1309,10 +1400,48 @@ fn is_git_index(p: &Path) -> bool {
         })
 }
 
-fn conflict_message(id: u64, conflicts: &[String], backup: &Path) -> String {
-    conflict_message_naming(id, conflicts, backup, &undo_command(id, false, true))
+/// An undo of the command in `folder` began and didn't finish. One that was
+/// killed in its first moments left its plan in `backup` and no marker.
+fn stopped_partway(folder: &Path, backup: &Path) -> bool {
+    folder.join("undo-in-progress").exists() || backup.join("state.json").exists()
 }
-/// `conflict_message`, naming `command` as the way on.
+
+/// Why a plain undo changes nothing. `unreported` are the files of a Claude
+/// Code edit that nobody reported.
+fn refusal(id: u64, conflicts: &[String], unreported: &[String], backup: &Path) -> String {
+    let command = undo_command(id, false, true);
+    if unreported.is_empty() {
+        return conflict_message_naming(id, conflicts, backup, &command);
+    }
+    format!(
+        "Claude Code never reported this edit, so the file may hold your own change:\n{}\nRun `{command}` to put the old version back. The current file is moved to {} first.",
+        unreported.join("\n"),
+        journal::display(backup)
+    )
+}
+
+/// The files that undo would change in a Claude Code edit that nobody
+/// reported: at most a link and its target. What Saqta kept no version of
+/// stays as it is, so there the state from the end of the call will do.
+fn unreported_files(
+    r: &journal::Record,
+    states: BTreeMap<String, Option<State>>,
+    posts: &mut BTreeMap<String, Option<State>>,
+    unknown: &mut BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    for (name, state) in states {
+        let mut effects = r.effects.iter().filter(|e| e.path == name);
+        if effects.all(|e| e.op == "not protected") {
+            unknown.remove(&name);
+            posts.insert(name, state);
+        } else if state.as_ref().is_none_or(|state| !state.directory()) {
+            files.push(name);
+        }
+    }
+    files
+}
+/// Plain undo refuses over newer work, and `command` is the way on.
 fn conflict_message_naming(id: u64, conflicts: &[String], backup: &Path, command: &str) -> String {
     let mut message = format!(
         "paths changed after command {id}; refusing to overwrite newer work:\n{}",
@@ -1514,6 +1643,9 @@ fn restore_effects(
         {
             continue;
         }
+        if undo.passes(e) {
+            continue;
+        }
         if undo.recovery.effect != e.seq {
             undo.recovery.pending.clear();
             undo.recovery.units.clear();
@@ -1545,6 +1677,8 @@ fn restore_effects(
         if undo.recovery.changed_preimages.contains(&e.seq)
             || undo.lost_prefixes.contains(&e.seq)
             || undo.recovery.noted
+            || undo.leave.skips(e.seq)
+            || undo.gone.contains(&e.seq)
         {
             continue;
         }
@@ -1740,6 +1874,12 @@ fn undo(
         }
         return Err(AlreadyUndone(id).into());
     }
+    if !resume && stopped_partway(&folder, &backup_path) {
+        bail!(
+            "a previous undo stopped partway; run `saqta undo {id} --resume`; recovery files: {}",
+            folder.display()
+        );
+    }
     if resume && crate::hold::pending(&home, id) {
         // This finishes an automatic restore. It isn't an undo.
         *refusable = false;
@@ -1765,9 +1905,11 @@ fn undo(
     }
     let journal::PostStates {
         known: mut posts,
-        unknown,
+        mut unknown,
         late,
+        unreported,
     } = journal::post_states(&folder)?;
+    let unreported = unreported_files(&r, unreported, &mut posts, &mut unknown);
     let mut had = Versions::new(&r.effects);
     let last = newer::last_ns(&r);
     // What was only read after a kill can be a person's version.
@@ -1808,7 +1950,12 @@ fn undo(
         } else {
             BTreeSet::new()
         };
-        newer::Ended { late, own }
+        newer::Ended {
+            late,
+            own,
+            release: (held != id).then_some(held),
+            unreported,
+        }
     };
     // A path a hold put back has the state it sealed then.
     let unknown = unknown
@@ -1855,7 +2002,8 @@ pub struct Apply<'a> {
     pub verbose: bool,
     pub resume: bool,
     pub automatic: bool,
-    pub seal: Option<&'a Path>,
+    /// Where to write what it left at its names, and at which other ones.
+    pub seal: Option<(&'a Path, &'a BTreeSet<String>)>,
     /// Folders that stand and get files back, with the permission bits that
     /// they end with (decision 0069).
     pub folders: Folders,
@@ -1935,16 +2083,15 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             undo_command(id, resume, true)
         );
     }
-    let resuming = folder.join("undo-in-progress").exists()
-        || (resume && backup_path.join("state.json").exists());
-    if resuming && !resume {
-        bail!(
-            "a previous undo stopped partway; run `saqta undo {id} --resume`; recovery files: {}",
-            folder.display()
-        );
-    }
+    let resuming = resume && stopped_partway(folder, &backup_path);
+    // Decided from the record, before its names follow earlier undos.
+    let leave = if automatic {
+        objects::Leave::default()
+    } else {
+        objects::Leave::of(&r, &posts)
+    };
     let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY, 0)?;
-    let resumed = if resuming {
+    let mut resumed = if resuming {
         let mut recovery = checkpoints::load(&backup_path)?;
         // A crash while planning logged serials no checkpoint counts: never
         // reuse them.
@@ -1988,8 +2135,19 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     // anything; --force plans the unit it stopped at again, when that unit
     // never started, and otherwise replays it.
     let mut stale = None;
-    if let Some(recovery) = &resumed {
-        let check = units::resume_check(root.as_raw_fd(), home, &backup_path, recovery);
+    if let Some(recovery) = &mut resumed {
+        let mut check = units::resume_check(root.as_raw_fd(), home, &backup_path, recovery);
+        if leave.skips(recovery.effect) && !recovery.pending.is_empty() {
+            // An older Saqta stopped at something that is left now.
+            if check.unstarted && recovery.cursor == 0 {
+                // It is looked at again, like one that was never planned.
+                recovery.give_up_unstarted()?;
+                recovery.effect = 0;
+                check.changed.clear();
+            } else if leave.stays(recovery.effect) {
+                check.changed.clear();
+            }
+        }
         if force {
             stale = (check.unstarted && !check.changed.is_empty()).then_some(check.changed);
         } else {
@@ -2027,7 +2185,25 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     } else {
         stands::Stands::read(home)?
     };
-    let check = newer::Check::new(root.as_raw_fd(), &r, &posts, &ended, &observations, &stands);
+    // What a release put in place is compared as a whole, and an automatic
+    // restore compares its names itself.
+    let gone = if ended.release.is_some() {
+        newer::Gone::default()
+    } else {
+        newer::Gone::of(root.as_raw_fd(), &things, &places, &leave)
+    };
+    let check = newer::Check::new(
+        root.as_raw_fd(),
+        &r,
+        &posts,
+        &ended,
+        newer::Store {
+            home,
+            observations: &observations,
+            stands: &stands,
+            leave: &leave,
+        },
+    );
     let mut compared = HashSet::new();
     let mut unrecorded = Vec::new();
     let mut conflicts = Vec::new();
@@ -2054,15 +2230,28 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         {
             continue;
         }
-        for name in [&e.path, &e.path2] {
+        for (name, second) in [(&e.path, false), (&e.path2, true)] {
             if name.is_empty() {
                 continue;
             }
-            compared.insert(name.as_str());
             let p = journal::path(name)?;
+            if leave.is_free((e.seq, second)) && objects::has_repository(root.as_raw_fd(), &p) {
+                continue;
+            }
+            compared.insert(name.clone());
             let current = current_secure(root.as_raw_fd(), &p);
+            if matches!(current, Ok(None)) && gone.has(&p) {
+                continue;
+            }
+            if let Ok(now) = &current
+                && gone.is_from(&p)
+                && check.same_folder(posts.get(name).and_then(Option::as_ref), now.as_ref())
+            {
+                continue;
+            }
             if matches!(current, Ok(None))
                 && e.op != "create"
+                && !leave.skips(e.seq)
                 && parent_missing(root.as_raw_fd(), &p)
             {
                 orphans.push((name.clone(), p.clone()));
@@ -2111,11 +2300,18 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
         }
     }
-    conflicts.extend(check.newer(&things, &places, &|name| compared.contains(name)));
+    conflicts.extend(check.newer(&things, &places, &gone, &|name| compared.contains(name)));
     posts.extend(unrecorded);
     // A path undo must make again under a folder that is gone or is now a
     // file, unless this command brings that folder back: a conflict. --force
     // moves a blocking file aside and makes the folders (`make_parents`).
+    conflicts.extend(newer::missing_folders(
+        root.as_raw_fd(),
+        &things,
+        &places,
+        &leave,
+        &gone,
+    ));
     let orphans: HashSet<String> = orphans
         .into_iter()
         .filter(|(_, p)| !p.ancestors().skip(1).any(|a| named.contains(a)))
@@ -2149,7 +2345,10 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
             .into());
         }
-        bail!("{}", conflict_message(id, &conflicts, &backup_path));
+        bail!(
+            "{}",
+            refusal(id, &conflicts, &ended.unreported, &backup_path)
+        );
     }
     if !inaccessible.is_empty() && !dry_run {
         bail!(
@@ -2168,13 +2367,27 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         0,
     )?;
+    // What this undo leaves out. A resume keeps to what the start decided.
+    let mut left_out = match &resumed {
+        Some(recovery) => recovery.left_out.clone(),
+        None => gone.left_out.clone(),
+    };
+    r.effects.retain(|e| !left_out.contains(&e.seq));
     let mut changed_preimages = BTreeSet::new();
     let mut versions = kept::Versions::new(&qpath, &r.effects);
+    versions.objects.clone_from(leave.files());
     for e in r.effects.iter().filter(|_| !resuming) {
         if r.outcomes.get(&e.seq) == Some(&false) {
             continue;
         }
-        if !e.quarantine.is_empty() && e.op != "expired" {
+        // This file is not put back.
+        let left = leave.skips(e.seq)
+            || leave.is_free((e.seq, false))
+                && leave.is_quiet(&e.path)
+                && journal::path(&e.path)
+                    .and_then(|p| current_secure(root.as_raw_fd(), &p))
+                    .is_ok_and(|now| now.is_some_and(|now| !now.directory()));
+        if !left && !e.quarantine.is_empty() && e.op != "expired" {
             match versions.now(e)? {
                 kept::Kept::Same => {}
                 // The file has no name outside the store, so only a program
@@ -2206,12 +2419,36 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             }
         }
     }
+    // The files of git that can't come back stay as they are.
+    let lost = if automatic || resuming {
+        needs::Lost::default()
+    } else {
+        needs::Look {
+            root: root.as_raw_fd(),
+            home,
+            folder,
+            qpath: &qpath,
+        }
+        .lost(&r, &leave, &changed_preimages)
+    };
+    if !lost.files.is_empty() && !force && !dry_run {
+        bail!("{}", needs::refusal(id, &lost.files, &backup_path));
+    }
+    left_out.extend(&lost.effects);
+    r.effects.retain(|e| !left_out.contains(&e.seq));
+    let objects_left = leave.count(&|p| {
+        let p = places
+            .get(&journal::display(p))
+            .and_then(|place| journal::path(place).ok())
+            .unwrap_or_else(|| p.to_owned());
+        matches!(current_secure(root.as_raw_fd(), &p), Ok(Some(_)))
+    });
     if dry_run {
         output.line(format_args!("would undo command {id} (dry run)"));
         if !conflicts.is_empty() {
             output.line(format_args!(
                 "{}",
-                conflict_message(id, &conflicts, &backup_path)
+                refusal(id, &conflicts, &ended.unreported, &backup_path)
             ));
             output.line(format_args!(
                 "with --force, would keep newer entries there before restoring"
@@ -2222,7 +2459,19 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
                 "--force cannot bypass directory traversal checks; repair the changed parents first"
             ));
         }
-        for name in &git_indexes {
+        if !lost.files.is_empty() {
+            let line = match force {
+                true => needs::left(&lost.files, true),
+                false => needs::refusal(id, &lost.files, &backup_path),
+            };
+            output.line(format_args!("{line}"));
+        }
+        let still = |name: &&String| {
+            r.effects
+                .iter()
+                .any(|e| e.path == **name || e.path2 == **name)
+        };
+        for name in git_indexes.iter().filter(still) {
             output.line(format_args!(
                 "would keep the newer git index {name} in {} before restoring",
                 journal::display(&backup_path)
@@ -2235,12 +2484,16 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             .iter()
             .rev()
             .filter(|e| r.outcomes.get(&e.seq) != Some(&false))
-            .filter(|e| !changed_preimages.contains(&e.seq))
+            .filter(|e| !changed_preimages.contains(&e.seq) && !leave.skips(e.seq))
+            .filter(|e| !gone.effects.contains(&e.seq))
         {
             summary.record(e);
             if verbose && !matches!(e.op.as_str(), "blocked" | "not protected" | "expired") {
                 output.line(format_args!("would undo {} {}", e.op, e.path));
             }
+        }
+        if let Some(line) = objects::Leave::message(objects_left, true) {
+            output.line(format_args!("{line}"));
         }
         summary.print(&mut output, true, verbose, started);
         output.line(format_args!(
@@ -2250,6 +2503,9 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         return Ok(0);
     }
     output.line(format_args!("undoing command {id}"));
+    if !lost.files.is_empty() {
+        output.line(format_args!("{}", needs::left(&lost.files, false)));
+    }
     if r.warning.is_some() {
         report_unreferenced(&mut output, &r, &qpath);
     }
@@ -2357,6 +2613,7 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
             orphans,
             places,
             changed_preimages,
+            left_out,
             ..Recovery::default()
         }
     };
@@ -2407,6 +2664,13 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
         folders,
         checked: None,
         output,
+        leave,
+        made: if automatic {
+            HashSet::new()
+        } else {
+            newer::made_names(&r)
+        },
+        gone: gone.effects,
         lost_prefixes: BTreeSet::new(),
         force,
         id,
@@ -2476,11 +2740,15 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     let result = restore_effects(&mut undo, &r, verbose, &mut summary).and_then(|()| {
         undo.settle(&r)?;
         let restored = restored_origins(&r)?;
-        undo.save_directory_observations(home, &r, &restored, observations)?;
+        let seen = match ended.release {
+            Some(held) => undo.seen_by_the_hold(held),
+            None => Vec::new(),
+        };
+        undo.save_directory_observations(home, &r, &restored, observations, seen)?;
         let (alias_posts, alias_times) = reverse_alias_names(&r, alias_posts, &alias_times)?;
         undo.save_alias_observations(home, &r, restored, alias_posts, alias_times)?;
-        if let Some(path) = seal {
-            crate::hold::seal_posts(undo.root.as_raw_fd(), &r.effects, path)?;
+        if let Some((path, others)) = seal {
+            crate::hold::seal_posts(undo.root.as_raw_fd(), &r.effects, others, path)?;
         }
         // Last of all, and before anything says that the restore is done.
         folders::close(&undo.folders)?;
@@ -2502,6 +2770,8 @@ fn apply_inner(mut r: journal::Record, options: Apply<'_>, began: Rc<Cell<bool>>
     });
     if result.is_err() {
         let _ = undo.moved.sync();
+    } else if let Some(line) = objects::Leave::message(objects_left, false) {
+        undo.output.line(format_args!("{line}"));
     }
     summary.print(&mut undo.output, false, verbose, started);
     if undo.recovery.serial > 0 {

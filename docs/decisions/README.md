@@ -51,6 +51,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0071](0071-undo-syncs-in-groups.md) An undo syncs in groups
 - [0073](0073-copies-within-the-store-have-no-marker.md) Copies within the store have no marker
 - [0074](0074-what-counts-as-newer-work.md) What counts as newer work
+- [0075](0075-undo-leaves-git-objects.md) Undo leaves git objects
 
 ## Rules and holds
 
@@ -73,6 +74,7 @@ first, then 0001, 0004, 0005, 0006 and 0023.
 - [0067](0067-one-bad-kept-version-costs-one-entry.md) One bad kept version costs one entry
 - [0068](0068-a-path-that-changes-during-a-restore.md) A path that changes during a restore is left out
 - [0069](0069-a-folder-made-again-stays.md) A folder made again stays where it is
+- [0076](0076-a-hold-puts-the-original-of-a-copy-back.md) A hold puts the original of a copy back
 - [0072](0072-notices-have-a-list.md) A list of the notices still to give
 
 ## Claude Code

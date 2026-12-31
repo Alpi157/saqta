@@ -36,7 +36,8 @@ use std::{
 pub const FILE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const CALL_FILE: &str = "claude-call.json";
 const LOCK_FILE: &str = "claude-call.lock";
-/// Exit status 1: Claude Code didn't report success.
+/// Exit status 1: Claude Code didn't report success. An older Saqta also ended
+/// a call this way when a batch reported it.
 const NOT_REPORTED: i32 = 1 << 8;
 
 /// One path a call watches, with the version kept at PreToolUse.
@@ -70,11 +71,46 @@ pub struct Call {
     pub paths: Vec<Watched>,
 }
 
-/// Which event closes a call. PostToolUse carries its `tool_response`.
+/// Why a call closes.
 #[derive(Clone, Copy)]
 pub enum How<'a> {
+    /// PostToolUse, with its `tool_response`: the call finished.
     Post(&'a Value),
-    Event,
+    /// A batch says that the call finished.
+    Batch,
+    /// The call is over. Nothing says in time that it finished, so what is
+    /// there now can be a person's change (decision 0032).
+    Over,
+}
+
+impl How<'_> {
+    /// What a batch says about one of its calls. An entry has no field for an
+    /// error, only the text that Claude gets, so just the texts of recorded
+    /// calls that worked count.
+    pub fn listed(call: &Value) -> Self {
+        let input = |key: &str| call["tool_input"][key].as_str().unwrap_or_default();
+        let path = input("file_path");
+        let worked = [
+            format!("The file {path} has been updated successfully"),
+            format!("File created successfully at: {path}"),
+            format!("Updated cell {} with ", input("cell_id")),
+        ];
+        let result = call["tool_response"].as_str().unwrap_or_default();
+        if worked.iter().any(|text| result.starts_with(text)) {
+            Self::Batch
+        } else {
+            Self::Over
+        }
+    }
+}
+
+/// Whether the command in `folder` is a call that closed without a report.
+pub fn unreported(folder: &Path) -> Result<bool> {
+    if !folder.join(CALL_FILE).exists() {
+        return Ok(false);
+    }
+    let end: Option<journal::End> = journal::read_json_optional(&folder.join("end"))?;
+    Ok(end.is_some_and(|end| end.status == NOT_REPORTED))
 }
 
 pub fn calls_root(home: &Path) -> PathBuf {
@@ -386,8 +422,8 @@ pub fn close(home: &Path, id: u64, how: How<'_>) -> Result<Option<Value>> {
     }
     write_births(&folder, &call)?;
     journal.finish(match how {
-        How::Post(_) => 0,
-        How::Event => NOT_REPORTED,
+        How::Post(_) | How::Batch => 0,
+        How::Over => NOT_REPORTED,
     })?;
     remove_entry(&entry, id);
     drop_unused_copies(&folder, &journal.quarantine, &call);
@@ -797,7 +833,7 @@ fn sweep_entry(home: &Path, entry: &Path, closes: &impl Fn(&Call) -> bool) {
         }
     };
     if closes(&call)
-        && let Err(e) = close(home, id, How::Event)
+        && let Err(e) = close(home, id, How::Over)
     {
         log(&format!("claude hook: cannot close command {id}: {e:#}"));
     }
@@ -805,7 +841,8 @@ fn sweep_entry(home: &Path, entry: &Path, closes: &impl Fn(&Call) -> bool) {
 
 /// True when the call already has a result in its transcript, or in its
 /// subagent's transcript. Any result counts: file tools never run in the
-/// background.
+/// background. It proves that the call is over, but it is read too late to be
+/// a report.
 pub fn answered(call: &Call) -> bool {
     let id = call.tool_use_id.as_str();
     let main = call
@@ -869,7 +906,7 @@ pub fn close_gone(home: &Path, only: Option<u64>) {
         if only.is_some_and(|o| o != id) || !gone(&call) {
             continue;
         }
-        if let Err(e) = close(home, id, How::Event) {
+        if let Err(e) = close(home, id, How::Over) {
             log(&format!("claude calls: cannot close command {id}: {e:#}"));
         }
     }

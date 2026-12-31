@@ -376,3 +376,219 @@ fn databases_that_a_hold_puts_back() {
         [took]
     });
 }
+
+/// The undo of a release compares everything below the folder.
+#[test]
+fn undo_of_a_release_that_put_a_folder_in_place() {
+    grows_in_proportion("size-release", 1_500, ["refusal", "undo"], |t| {
+        let config = PathBuf::from(&t.s.env[OsStr::new("HOME")]).join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "release_without_terminal = true\n",
+        )
+        .unwrap();
+        t.write("data", "old");
+        t.write("new", "new");
+        // Git has all of these, so only `.env` is held.
+        t.commit();
+        fs::write(t.p.join("data/.env"), "KEY=1\n").unwrap();
+        let mut c = t.s.exec(&["--", "sh", "-c", "rm -rf data; mv new data"]);
+        c.current_dir(&t.p);
+        assert_eq!(finish(c).status.code(), Some(77));
+        let mut c = t.s.saqta(&["release", "1"]);
+        c.current_dir(&t.p);
+        assert_success(&finish(c));
+        std::thread::sleep(Duration::from_millis(50));
+        let mine = t.p.join("data/d0/mine");
+        fs::write(&mine, "mine\n").unwrap();
+        let mut c = t.s.saqta(&["undo", "2"]);
+        c.current_dir(&t.p);
+        let started = Instant::now();
+        let o = finish(c);
+        assert_eq!(o.status.code(), Some(125), "{o:?}");
+        let refusal = started.elapsed();
+        fs::remove_file(mine).unwrap();
+        [refusal, t.undo(&["2"])]
+    });
+}
+
+/// A hold follows each link to its file, and gives the files their old names
+/// back.
+#[test]
+fn hold_of_a_folder_with_many_links() {
+    const LINK: &str = "os.system('mv k w; rm -rf w')
+os.mkdir('k')
+for i, p in enumerate(names):
+    os.link('t/' + p, f'k/l{i}')
+    os.unlink('t/' + p)";
+    grows_in_proportion("size-links", 200, ["command", "undo"], |t| {
+        t.committed();
+        fs::create_dir_all(t.p.join("k")).unwrap();
+        fs::write(t.p.join("k/.env"), "KEY=1\n").unwrap();
+        let script = format!(
+            "import os\nnames = [f'd{{i // 100}}/f{{i}}' for i in range({})]\n{LINK}",
+            t.n
+        );
+        let mut c =
+            t.s.exec(&["--session", "size", "--", "python3", "-c", &script]);
+        c.current_dir(&t.p);
+        let started = Instant::now();
+        let o = finish(c);
+        let command = started.elapsed();
+        assert_eq!(o.status.code(), Some(77), "{o:?}");
+        assert!(t.files("t").all(|path| path.exists()));
+        [command, t.undo(&["1"])]
+    });
+}
+
+/// A hold of a python script, and its undo.
+fn held(t: &Project, script: &str) -> [Duration; 2] {
+    let script = format!("import os, shutil\nn = {}\n{script}", t.n);
+    let mut c =
+        t.s.exec(&["--session", "size", "--", "python3", "-c", &script]);
+    c.current_dir(&t.p);
+    let started = Instant::now();
+    let o = finish(c);
+    let command = started.elapsed();
+    assert_eq!(o.status.code(), Some(77), "{o:?}");
+    [command, t.undo(&["1"])]
+}
+
+/// Files of one size, each with other bytes, in one folder.
+fn of_one_size(t: &Project) {
+    fs::create_dir_all(t.p.join("k")).unwrap();
+    fs::create_dir_all(t.p.join("t")).unwrap();
+    fs::write(t.p.join("k/.env"), "KEY=1\n").unwrap();
+    for i in 0..t.n {
+        fs::write(t.p.join(format!("t/f{i}")), format!("{i:08}\n")).unwrap();
+    }
+    t.commit();
+}
+
+/// A hold looks for the original of each copy that it takes away. Every file
+/// has the same size, and half of the copies have no original.
+#[test]
+fn hold_of_many_copies() {
+    grows_in_proportion("size-copies", 250, ["command", "undo"], |t| {
+        of_one_size(t);
+        let times = held(
+            t,
+            "os.system('mv k w; rm -rf w')
+os.mkdir('k')
+for i in range(n):
+    if i % 2: shutil.copyfile(f't/f{i}', f'k/c{i}')
+    else: open(f'k/c{i}', 'w').write(f'{i + n:08}\\n')
+    os.unlink(f't/f{i}')",
+        );
+        assert!((0..t.n).all(|i| t.p.join(format!("t/f{i}")).exists()));
+        times
+    });
+}
+
+/// Each file that goes back takes the copy of the next one away.
+#[test]
+fn hold_of_a_chain_of_copies() {
+    grows_in_proportion("size-chain", 250, ["command", "undo"], |t| {
+        of_one_size(t);
+        held(
+            t,
+            "shutil.copyfile('t/f0', 'k/.env')
+for i in range(1, n): shutil.copyfile(f't/f{i}', f't/f{i - 1}')
+os.unlink(f't/f{n - 1}')",
+        )
+    });
+}
+
+/// The content of a held file goes back at all of its names. The command
+/// never uses half of them.
+#[test]
+fn hold_of_a_file_with_many_names() {
+    grows_in_proportion("size-names", 250, ["command", "undo"], |t| {
+        of_one_size(t);
+        for i in 0..t.n {
+            fs::hard_link(t.p.join("k/.env"), t.p.join(format!("t/old{i}"))).unwrap();
+        }
+        let times = held(
+            t,
+            "for i in range(n): os.link('k/.env', f't/new{i}')
+open('k/.env', 'w').write('new\\n')
+os.unlink('k/.env')",
+        );
+        let old = fs::read(t.p.join(format!("t/old{}", t.n - 1))).unwrap();
+        assert_eq!(old, b"KEY=1\n");
+        times
+    });
+}
+
+/// A release copies the folders that it takes away, and says for each which
+/// one it stands for. Its undo looks at all of them again. Below about 500
+/// folders each one costs half as much, so a smaller start proves nothing.
+#[test]
+fn release_of_many_folders() {
+    grows_in_proportion("size-release-folders", 500, ["release", "undo"], |t| {
+        let config = PathBuf::from(&t.s.env[OsStr::new("HOME")]).join(".config/saqta");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "release_without_terminal = true\n",
+        )
+        .unwrap();
+        for i in 0..t.n {
+            let folder = t.p.join(format!("data/d{}/s{i}", i % 10));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(".env"), "KEY=1\n").unwrap();
+        }
+        let mut c = t.s.exec(&["--", "sh", "-c", "mv data all; rm -rf all"]);
+        c.current_dir(&t.p);
+        assert_eq!(finish(c).status.code(), Some(77));
+        let mut c = t.s.saqta(&["release", "1"]);
+        c.current_dir(&t.p);
+        let started = Instant::now();
+        assert_success(&finish(c));
+        let release = started.elapsed();
+        [release, t.undo(&["2"])]
+    });
+}
+
+/// Git is asked once for all the objects that deleted branches named, and an
+/// index can name as many.
+#[test]
+fn undo_of_branches_whose_commits_git_deleted() {
+    grows_in_proportion("size-refs", 300, ["refusal", "force"], |t| {
+        t.committed();
+        let mut commits = String::new();
+        for i in 0..t.n {
+            commits += &format!(
+                "commit refs/heads/b{i}\ncommitter n <n@example.invalid> {i} +0000\ndata 1\nc\n"
+            );
+        }
+        fs::write(t.p.join("commits"), commits).unwrap();
+        for script in [
+            "git fast-import --quiet < commits",
+            "echo staged >> t/d0/f0; git ls-files t | xargs sed -i s/committed/staged/; git add t",
+        ] {
+            let mut c = t.s.command("sh");
+            c.args(["-c", script]).current_dir(&t.p);
+            assert_success(&finish(c));
+        }
+        t.exec(
+            "sh",
+            "git for-each-ref --format='delete %(refname)' 'refs/heads/b*' | git update-ref --stdin; git reset -q",
+        );
+        let mut c = t.s.command("sh");
+        c.args(["-c", "git repack -adq; git prune"])
+            .current_dir(&t.p);
+        assert_success(&finish(c));
+        let mut c = t.s.saqta(&["undo", "1"]);
+        c.current_dir(&t.p);
+        let started = Instant::now();
+        let o = finish(c);
+        let refusal = started.elapsed();
+        assert_eq!(o.status.code(), Some(125), "{o:?}");
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(said.contains("git has deleted objects"), "{said}");
+        assert!(said.contains(".git/index"), "{said}");
+        [refusal, t.undo(&["1", "--force"])]
+    });
+}
